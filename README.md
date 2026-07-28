@@ -83,3 +83,9 @@ Reader typeface: [Atkinson Hyperlegible](https://www.brailleinstitute.org/freefo
 (Braille Institute, SIL Open Font License — see `ear-desk/assets/OFL.txt`),
 embedded in the desk binary. TTS engines: [Piper](https://github.com/rhasspy/piper)
 and [Kokoro](https://github.com/thewh1teagle/kokoro-onnx). Playback: mpv.
+
+## Troubleshooting
+
+**Build fails with "no default toolchain" (rustup users):** the AUR package
+needs a working `cargo`. If you use rustup rather than the `rust` package,
+run `rustup default stable` once, then rebuild.
