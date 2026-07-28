@@ -1,0 +1,312 @@
+use crate::config::{self, Config};
+use anyhow::{bail, Context, Result};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tier {
+    Fast,
+    Rich,
+}
+
+pub fn pick_tier(total_chars: usize, threshold: usize, force: Option<Tier>) -> Tier {
+    if let Some(f) = force {
+        return f;
+    }
+    if total_chars < threshold {
+        Tier::Fast
+    } else {
+        Tier::Rich
+    }
+}
+
+pub trait Synth {
+    fn name(&self) -> &'static str;
+    fn voice(&self) -> &str;
+    fn synth_chunk(&mut self, text: &str, out_wav: &Path) -> Result<()>;
+}
+
+pub struct Piper {
+    pub model: PathBuf,
+    pub voice_name: String,
+}
+
+pub fn piper_engine(cfg: &Config, voice_override: Option<&str>) -> Piper {
+    let voice = voice_override.unwrap_or(&cfg.piper_voice).to_string();
+    Piper {
+        model: config::data_dir().join("piper").join(format!("{voice}.onnx")),
+        voice_name: voice,
+    }
+}
+
+impl Synth for Piper {
+    fn name(&self) -> &'static str {
+        "piper"
+    }
+    fn voice(&self) -> &str {
+        &self.voice_name
+    }
+    fn synth_chunk(&mut self, text: &str, out_wav: &Path) -> Result<()> {
+        let mut child = Command::new("piper")
+            .arg("--model")
+            .arg(&self.model)
+            .arg("--output_file")
+            .arg(out_wav)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("piper not found — install: pipx install piper-tts (or: yay -S piper-tts-bin)")?;
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(text.as_bytes())
+            .context("writing text to piper")?;
+        let status = child.wait().context("waiting for piper")?;
+        if !status.success() {
+            bail!(
+                "piper exited with {status} — is the voice model at {} (run: ear-cli setup)?",
+                self.model.display()
+            );
+        }
+        if !out_wav.exists() {
+            bail!("piper produced no output for chunk");
+        }
+        Ok(())
+    }
+}
+
+/// Minimal valid 16-bit mono 22050 Hz PCM wav of `secs` silence.
+pub fn write_silence_wav(path: &Path, secs: f32) -> Result<()> {
+    let sr: u32 = 22050;
+    let n_samples = (secs * sr as f32) as u32;
+    let data_len = n_samples * 2;
+    let mut buf = Vec::with_capacity(44 + data_len as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&sr.to_le_bytes());
+    buf.extend_from_slice(&(sr * 2).to_le_bytes()); // byte rate
+    buf.extend_from_slice(&2u16.to_le_bytes()); // block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // bits
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.resize(44 + data_len as usize, 0);
+    std::fs::write(path, buf).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Test double: records synthesized texts, writes tiny silent wavs.
+pub struct FakeSynth {
+    pub texts: Vec<String>,
+    pub fail_on: Option<usize>,
+    pub fake_name: &'static str,
+}
+
+impl FakeSynth {
+    pub fn new() -> Self {
+        FakeSynth { texts: Vec::new(), fail_on: None, fake_name: "fake" }
+    }
+}
+
+impl Default for FakeSynth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Synth for FakeSynth {
+    fn name(&self) -> &'static str {
+        self.fake_name
+    }
+    fn voice(&self) -> &str {
+        "fake_voice"
+    }
+    fn synth_chunk(&mut self, text: &str, out_wav: &Path) -> Result<()> {
+        if self.fail_on == Some(self.texts.len()) {
+            bail!("fake synth failure");
+        }
+        self.texts.push(text.to_string());
+        write_silence_wav(out_wav, 0.05)
+    }
+}
+
+pub const KOKORO_HELPER_SRC: &str = include_str!("../helper/ear-kokoro.py");
+
+pub struct Kokoro {
+    pub python: PathBuf,
+    pub helper: PathBuf,
+    pub model_dir: PathBuf,
+    pub voice_name: String,
+    child: Option<std::process::Child>,
+    child_in: Option<std::process::ChildStdin>,
+    child_out: Option<std::io::BufReader<std::process::ChildStdout>>,
+}
+
+pub fn kokoro_engine(cfg: &Config, voice_override: Option<&str>) -> Kokoro {
+    let base = config::data_dir().join("kokoro");
+    Kokoro {
+        python: base.join("venv/bin/python"),
+        helper: base.join("ear-kokoro.py"),
+        model_dir: base.join("models"),
+        voice_name: voice_override.unwrap_or(&cfg.kokoro_voice).to_string(),
+        child: None,
+        child_in: None,
+        child_out: None,
+    }
+}
+
+impl Kokoro {
+    /// Test constructor: any python + any helper script.
+    pub fn with_paths(python: PathBuf, helper: PathBuf, model_dir: PathBuf, voice: &str) -> Self {
+        Kokoro {
+            python,
+            helper,
+            model_dir,
+            voice_name: voice.into(),
+            child: None,
+            child_in: None,
+            child_out: None,
+        }
+    }
+
+    fn ensure_child(&mut self) -> Result<()> {
+        use std::io::BufRead;
+        if self.child.is_some() {
+            return Ok(());
+        }
+        if !self.python.exists() {
+            bail!("kokoro venv missing at {} — run: ear-cli setup", self.python.display());
+        }
+        let mut child = Command::new(&self.python)
+            .arg(&self.helper)
+            .arg(&self.model_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("spawning kokoro helper")?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let mut reader = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut ready = String::new();
+        reader.read_line(&mut ready).context("kokoro helper died during model load")?;
+        if !ready.contains("\"ready\"") {
+            bail!("kokoro helper failed to start: {ready}");
+        }
+        self.child = Some(child);
+        self.child_in = Some(stdin);
+        self.child_out = Some(reader);
+        Ok(())
+    }
+}
+
+impl Drop for Kokoro {
+    fn drop(&mut self) {
+        self.child_in.take(); // close stdin -> helper exits
+        if let Some(mut c) = self.child.take() {
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Synth for Kokoro {
+    fn name(&self) -> &'static str {
+        "kokoro"
+    }
+    fn voice(&self) -> &str {
+        &self.voice_name
+    }
+    fn synth_chunk(&mut self, text: &str, out_wav: &Path) -> Result<()> {
+        use std::io::BufRead;
+        self.ensure_child()?;
+        let job = serde_json::json!({
+            "text": text,
+            "voice": self.voice_name,
+            "out": out_wav,
+        });
+        let stdin = self.child_in.as_mut().expect("child stdin");
+        writeln!(stdin, "{job}").context("writing job to kokoro helper")?;
+        let mut line = String::new();
+        self.child_out
+            .as_mut()
+            .expect("child stdout")
+            .read_line(&mut line)
+            .context("reading kokoro helper reply")?;
+        let reply: serde_json::Value =
+            serde_json::from_str(&line).context("parsing kokoro helper reply")?;
+        if let Some(err) = reply.get("err") {
+            bail!("kokoro synth failed: {err}");
+        }
+        if !out_wav.exists() {
+            bail!("kokoro helper reported ok but wrote no file");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier_by_threshold() {
+        assert_eq!(pick_tier(100, 1500, None), Tier::Fast);
+        assert_eq!(pick_tier(1500, 1500, None), Tier::Rich);
+        assert_eq!(pick_tier(100, 1500, Some(Tier::Rich)), Tier::Rich);
+    }
+
+    #[test]
+    fn silence_wav_is_valid_riff() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.wav");
+        write_silence_wav(&p, 0.1).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert!(bytes.len() > 44);
+    }
+
+    #[test]
+    fn fake_synth_records_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = FakeSynth::new();
+        let p = dir.path().join("c.wav");
+        f.synth_chunk("hello", &p).unwrap();
+        assert_eq!(f.texts, vec!["hello"]);
+        assert!(p.exists());
+    }
+
+    #[test]
+    fn kokoro_protocol_with_stub_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("stub.py");
+        std::fs::write(
+            &stub,
+            r#"
+import json, struct, sys
+print(json.dumps({"ready": True}), flush=True)
+for line in sys.stdin:
+    job = json.loads(line)
+    sr = 22050
+    data = b"\x00\x00" * 100
+    with open(job["out"], "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt ")
+        f.write(struct.pack("<IHHIIHH", 16, 1, 1, sr, sr * 2, 2, 16))
+        f.write(b"data" + struct.pack("<I", len(data)) + data)
+    print(json.dumps({"ok": job["out"]}), flush=True)
+"#,
+        )
+        .unwrap();
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut k = Kokoro::with_paths(python, stub, dir.path().to_path_buf(), "bm_lewis");
+        let out = dir.path().join("chunk-0000.wav");
+        k.synth_chunk("hello there", &out).unwrap();
+        assert!(out.exists());
+        let out2 = dir.path().join("chunk-0001.wav");
+        k.synth_chunk("second chunk", &out2).unwrap();
+        assert!(out2.exists());
+    }
+}

@@ -1,0 +1,359 @@
+use crate::config::Config;
+use crate::engine::{self, Synth};
+use crate::ingest::Ingested;
+use crate::mpv::Mpv;
+use crate::session;
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub fn slugify(title: &str) -> String {
+    let mut out: String = title
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    while out.contains("--") {
+        out = out.replace("--", "-");
+    }
+    if out.len() > 48 {
+        out.truncate(48);
+        if let Some(i) = out.rfind('-') {
+            out.truncate(i);
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() {
+        "item".into()
+    } else {
+        out
+    }
+}
+
+fn shelf_dir(base: &Path) -> PathBuf {
+    base.join("shelf")
+}
+
+/// The background render worker must always be the `ear` CLI binary —
+/// NOT whatever binary is calling this (ear-desk links this lib too, and
+/// spawning ear-desk as a worker opens a phantom GUI window instead of
+/// rendering). Prefer the sibling binary next to the current executable,
+/// fall back to PATH.
+pub fn render_worker_exe() -> PathBuf {
+    if let Ok(me) = std::env::current_exe() {
+        let sibling = me.with_file_name("ear-cli");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("ear-cli")
+}
+
+pub fn add(base: &Path, ings: Vec<Ingested>, cfg: &Config) -> Result<()> {
+    std::fs::create_dir_all(shelf_dir(base))?;
+    let exe = render_worker_exe();
+    for ing in ings {
+        // shelf renders are always rich quality (kokoro, piper fallback at render time)
+        let m = session::new_session(
+            base,
+            &ing.title,
+            &ing.source_desc,
+            "kokoro",
+            &cfg.kokoro_voice,
+            &ing.paragraphs,
+        )?;
+        let slug = slugify(&ing.title);
+        std::fs::write(shelf_dir(base).join(format!("{slug}.rendering")), &m.id)?;
+        let log = std::fs::File::create(m.dir(base).join("render.log"))?;
+        Command::new("setsid")
+            .arg("-f")
+            .arg(&exe)
+            .arg("render-shelf")
+            .arg(&m.id)
+            .arg(&slug)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .context("setsid not found — install util-linux")?;
+        println!("rendering to shelf: {} ({slug})", ing.title);
+    }
+    Ok(())
+}
+
+pub fn build_sidecar(base: &Path, m: &session::Manifest) -> Result<serde_json::Value> {
+    let mut paras = Vec::with_capacity(m.chunks.len());
+    let mut t = 0.0f64;
+    for (i, text) in m.chunks.iter().enumerate() {
+        let d = crate::wav::wav_duration_secs(&m.chunk_path(base, i))?;
+        paras.push(serde_json::json!({"start": t, "end": t + d, "text": text}));
+        t += d;
+    }
+    Ok(serde_json::json!({
+        "title": m.title, "source": m.source, "created_at": m.created_at,
+        "session": m.id, "duration": t, "paragraphs": paras,
+    }))
+}
+
+pub fn render_shelf(base: &Path, id: &str, slug: &str, cfg: &Config) -> Result<()> {
+    let m = session::load_manifest(base, id)?;
+    let missing: Vec<usize> =
+        (0..m.chunks.len()).filter(|i| !m.chunk_path(base, *i).exists()).collect();
+    if !missing.is_empty() {
+        let render = |eng: &mut dyn Synth| -> Result<()> {
+            for i in &missing {
+                eng.synth_chunk(&m.chunks[*i], &m.chunk_path(base, *i))?;
+            }
+            Ok(())
+        };
+        let mut kokoro = engine::kokoro_engine(cfg, Some(&m.voice));
+        if let Err(e) = render(&mut kokoro) {
+            eprintln!("ear-cli: kokoro failed ({e}); shelf-rendering with piper");
+            let mut piper = engine::piper_engine(cfg, None);
+            render(&mut piper)?;
+        }
+    }
+
+    let sidecar = build_sidecar(base, &m)?; // before any cleanup
+
+    // concat -> opus ogg
+    let list_path = m.dir(base).join("concat.txt");
+    let mut list = String::new();
+    for i in 0..m.chunks.len() {
+        list.push_str(&format!("file '{}'\n", m.chunk_path(base, i).display()));
+    }
+    std::fs::write(&list_path, list)?;
+    let ogg = shelf_dir(base).join(format!("{slug}.ogg"));
+    let out = Command::new("ffmpeg")
+        .args(["-y", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list_path)
+        .args(["-c:a", "libopus", "-b:a", "64k", "-ac", "1"])
+        .arg(&ogg)
+        .output()
+        .context("ffmpeg not found — install: sudo pacman -S ffmpeg")?;
+    if !out.status.success() {
+        bail!("ffmpeg concat failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    std::fs::write(shelf_dir(base).join(format!("{slug}.json")), sidecar.to_string())?;
+    std::fs::remove_file(shelf_dir(base).join(format!("{slug}.rendering"))).ok();
+    for i in 0..m.chunks.len() {
+        std::fs::remove_file(m.chunk_path(base, i)).ok();
+    }
+    std::fs::remove_file(&list_path).ok();
+    Ok(())
+}
+
+fn shelf_oggs(base: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(shelf_dir(base))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "ogg"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+pub fn ls(base: &Path) -> String {
+    let mut out = String::new();
+    let st = session::load_state(base);
+    for (i, ogg) in shelf_oggs(base).iter().enumerate() {
+        let stem = ogg.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+        let title = std::fs::read_to_string(ogg.with_extension("json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v["title"].as_str().map(String::from))
+            .unwrap_or_else(|| stem.to_string());
+        let pos = st
+            .shelf_resume
+            .get(stem)
+            .map(|s| format!("  (at {:.0}m{:02.0}s)", s / 60.0, s % 60.0))
+            .unwrap_or_default();
+        out.push_str(&format!("{:2}  {title}{pos}\n", i + 1));
+    }
+    if let Ok(rd) = std::fs::read_dir(shelf_dir(base)) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "rendering") {
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+                out.push_str(&format!(" …  {stem} (rendering)\n"));
+            }
+        }
+    }
+    for rp in &st.resume {
+        out.push_str(&format!(
+            " ⏸  {} (paragraph {}) — ear-cli resume\n",
+            rp.title,
+            rp.chunk_idx + 1
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("shelf is empty — try: ear-cli add <file-or-url>\n");
+    }
+    out
+}
+
+pub fn play_item(base: &Path, slug: &str) -> Result<()> {
+    let ogg = shelf_dir(base).join(format!("{slug}.ogg"));
+    if !ogg.exists() {
+        bail!("no shelf item '{slug}'");
+    }
+    let mpv = Mpv::connect_or_spawn()?;
+    let _ = crate::play::save_interrupt_resume(base, &mpv);
+    let mut st = session::load_state(base);
+    st.active_session = None;
+    st.active_shelf = Some(slug.to_string());
+    let saved = st.shelf_resume.get(slug).copied();
+    session::save_state(base, &st)?;
+    mpv.loadfile(&ogg, "replace")?;
+    let _ = mpv.unpause();
+    if let Some(secs) = saved {
+        let _ = mpv.seek_absolute(secs);
+    }
+    Ok(())
+}
+
+/// Delete a shelf item (ogg + sidecar), forget its resume position, and stop
+/// playback first if it's the item currently playing. Returns the title.
+pub fn remove_item(base: &Path, slug: &str) -> Result<String> {
+    let ogg = shelf_dir(base).join(format!("{slug}.ogg"));
+    if !ogg.exists() {
+        bail!("no shelf item '{slug}'");
+    }
+    let title = std::fs::read_to_string(ogg.with_extension("json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["title"].as_str().map(String::from))
+        .unwrap_or_else(|| slug.to_string());
+    let mut st = session::load_state(base);
+    if st.active_shelf.as_deref() == Some(slug) {
+        if let Ok(mpv) = Mpv::connect() {
+            let _ = mpv.stop();
+        }
+        st.active_shelf = None;
+    }
+    st.shelf_resume.remove(slug);
+    session::save_state(base, &st)?;
+    std::fs::remove_file(&ogg).with_context(|| format!("removing {}", ogg.display()))?;
+    std::fs::remove_file(ogg.with_extension("json")).ok();
+    Ok(title)
+}
+
+/// Remove by the 1-based number shown in `ear ls`.
+pub fn rm(base: &Path, n: usize) -> Result<String> {
+    let oggs = shelf_oggs(base);
+    if n == 0 || n > oggs.len() {
+        bail!("no shelf item {n} (have {})", oggs.len());
+    }
+    let slug = oggs[n - 1].file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    remove_item(base, &slug)
+}
+
+pub fn play(base: &Path, n: usize) -> Result<()> {
+    let oggs = shelf_oggs(base);
+    if n == 0 || n > oggs.len() {
+        bail!("no shelf item {n} (have {})", oggs.len());
+    }
+    let slug = oggs[n - 1].file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    play_item(base, &slug)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugify_basic() {
+        assert_eq!(slugify("My Great Article!"), "my-great-article");
+        assert_eq!(slugify("---"), "item");
+    }
+
+    #[test]
+    fn render_worker_is_always_the_cli_binary() {
+        // In tests current_exe is the test harness binary; its sibling
+        // "ear-cli" doesn't exist, so we must fall back to PATH — but the
+        // resolved name must always be "ear-cli", never the caller.
+        let exe = render_worker_exe();
+        assert_eq!(exe.file_name().and_then(|s| s.to_str()), Some("ear-cli"));
+    }
+
+    #[test]
+    fn slugify_truncates_at_word_boundary() {
+        let s = slugify("Cryptography Engineering Cryptography Engineering Design Principles");
+        assert!(s.len() <= 48);
+        assert!(!s.ends_with('-'));
+        assert!(["cryptography", "engineering", "design", "principles"]
+            .contains(&s.rsplit('-').next().unwrap()));
+    }
+
+    #[test]
+    fn ls_lists_oggs_and_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join("shelf")).unwrap();
+        std::fs::write(base.join("shelf/a-thing.ogg"), b"x").unwrap();
+        std::fs::write(base.join("shelf/a-thing.json"), r#"{"title":"A Thing"}"#).unwrap();
+        std::fs::write(base.join("shelf/b-cooking.rendering"), b"id").unwrap();
+        let out = ls(base);
+        assert!(out.contains(" 1  A Thing"));
+        assert!(out.contains("b-cooking (rendering)"));
+    }
+
+    #[test]
+    fn sidecar_has_cumulative_timings() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = crate::session::new_session(base, "T", "s", "kokoro", "v",
+            &["one".into(), "two".into(), "three".into()]).unwrap();
+        for i in 0..3 {
+            crate::engine::write_silence_wav(&m.chunk_path(base, i), 0.5).unwrap();
+        }
+        let sc = build_sidecar(base, &m).unwrap();
+        let paras = sc["paragraphs"].as_array().unwrap();
+        assert_eq!(paras.len(), 3);
+        assert!((paras[1]["start"].as_f64().unwrap() - 0.5).abs() < 0.02);
+        assert!((sc["duration"].as_f64().unwrap() - 1.5).abs() < 0.05);
+        assert_eq!(paras[2]["text"], "three");
+    }
+
+    #[test]
+    fn remove_item_deletes_files_and_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join("shelf")).unwrap();
+        std::fs::write(base.join("shelf/book.ogg"), b"x").unwrap();
+        std::fs::write(base.join("shelf/book.json"), r#"{"title":"Book"}"#).unwrap();
+        let mut st = crate::session::load_state(base);
+        st.shelf_resume.insert("book".into(), 42.0);
+        crate::session::save_state(base, &st).unwrap();
+
+        let title = remove_item(base, "book").unwrap();
+
+        assert_eq!(title, "Book");
+        assert!(!base.join("shelf/book.ogg").exists());
+        assert!(!base.join("shelf/book.json").exists());
+        assert!(crate::session::load_state(base).shelf_resume.is_empty());
+    }
+
+    #[test]
+    fn rm_by_index_and_range_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join("shelf")).unwrap();
+        std::fs::write(base.join("shelf/a.ogg"), b"x").unwrap();
+        assert!(rm(base, 2).is_err());
+        assert!(rm(base, 0).is_err());
+        rm(base, 1).unwrap();
+        assert!(!base.join("shelf/a.ogg").exists());
+    }
+
+    #[test]
+    fn play_out_of_range_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("shelf")).unwrap();
+        assert!(play(dir.path(), 1).is_err());
+    }
+}

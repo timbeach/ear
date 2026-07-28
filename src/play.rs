@@ -1,0 +1,394 @@
+use crate::config::Config;
+use crate::engine::{self, pick_tier, Synth, Tier};
+use crate::ingest::Ingested;
+use crate::mpv::Mpv;
+use crate::session::{self, ResumePoint};
+use anyhow::{bail, Result};
+use std::path::Path;
+
+#[derive(Debug, Default)]
+pub struct SpeakOpts {
+    pub force: Option<Tier>,
+    pub voice: Option<String>,
+}
+
+pub fn run_session(
+    base: &Path,
+    mpv: &Mpv,
+    engine: &mut dyn Synth,
+    paras: &[String],
+    title: &str,
+    source: &str,
+) -> Result<String> {
+    let m = session::new_session(base, title, source, engine.name(), engine.voice(), paras)?;
+    let mut st = session::load_state(base);
+    st.active_session = Some(m.id.clone());
+    st.active_offset = 0;
+    session::save_state(base, &st)?;
+    for (i, p) in paras.iter().enumerate() {
+        let wav = m.chunk_path(base, i);
+        engine.synth_chunk(p, &wav)?;
+        mpv.loadfile(&wav, if i == 0 { "replace" } else { "append-play" })?;
+    }
+    Ok(m.id)
+}
+
+/// If the active session is kokoro-tier (long-form), record where playback is
+/// so `ear resume` can pick it back up.
+pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
+    let mut st = session::load_state(base);
+    if let Some(slug) = st.active_shelf.clone() {
+        let secs = mpv
+            .get_prop("time-pos")
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if secs > 1.0 {
+            st.shelf_resume.insert(slug, secs);
+        }
+        st.active_shelf = None;
+        return session::save_state(base, &st);
+    }
+    let Some(active) = st.active_session.clone() else {
+        return Ok(());
+    };
+    let Ok(m) = session::load_manifest(base, &active) else {
+        st.active_session = None;
+        return session::save_state(base, &st);
+    };
+    if m.engine != "kokoro" {
+        return Ok(());
+    }
+    let pos = mpv
+        .get_prop("playlist-pos")
+        .ok()
+        .and_then(|v| v.as_i64())
+        .unwrap_or(-1);
+    if pos < 0 {
+        return Ok(());
+    }
+    let secs = mpv
+        .get_prop("time-pos")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    st.resume.retain(|r| r.session != active);
+    st.resume.push(ResumePoint {
+        session: active,
+        chunk_idx: st.active_offset + pos as usize,
+        secs,
+        title: m.title.clone(),
+    });
+    session::save_state(base, &st)
+}
+
+pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -> Result<()> {
+    let paras: Vec<String> = ings.iter().flat_map(|i| i.paragraphs.clone()).collect();
+    if paras.is_empty() {
+        bail!("nothing to speak");
+    }
+    let title = ings[0].title.clone();
+    let source = ings
+        .iter()
+        .map(|i| i.source_desc.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let total: usize = paras.iter().map(|p| p.chars().count()).sum();
+    let tier = pick_tier(total, cfg.threshold_chars, opts.force);
+
+    let mpv = Mpv::connect_or_spawn()?;
+    let _ = save_interrupt_resume(base, &mpv);
+    let _ = mpv.stop();
+    let _ = mpv.set_speed(cfg.default_speed);
+    let _ = mpv.unpause();
+
+    let result = match tier {
+        Tier::Fast => {
+            let mut piper = engine::piper_engine(cfg, opts.voice.as_deref());
+            run_session(base, &mpv, &mut piper, &paras, &title, &source).map(|_| ())
+        }
+        Tier::Rich => {
+            let mut kokoro = engine::kokoro_engine(cfg, opts.voice.as_deref());
+            match run_session(base, &mpv, &mut kokoro, &paras, &title, &source) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    eprintln!("ear-cli: kokoro failed ({e}); falling back to piper");
+                    let mut piper = engine::piper_engine(cfg, None);
+                    run_session(base, &mpv, &mut piper, &paras, &title, &source).map(|_| ())
+                }
+            }
+        }
+    };
+    let _ = session::prune_sessions(base, cfg.max_sessions);
+    result
+}
+
+pub fn resume(base: &Path, cfg: &Config) -> Result<()> {
+    let st = session::load_state(base);
+    let Some(rp) = st.resume.last().cloned() else {
+        bail!("nothing to resume");
+    };
+    resume_session(base, cfg, &rp.session)
+}
+
+pub fn resume_session(base: &Path, cfg: &Config, session_id: &str) -> Result<()> {
+    let mut st = session::load_state(base);
+    let Some(rp) = st.resume.iter().find(|r| r.session == session_id).cloned() else {
+        bail!("no resume point for that session");
+    };
+    let m = session::load_manifest(base, &rp.session)?;
+    for i in rp.chunk_idx..m.chunks.len() {
+        if !m.chunk_path(base, i).exists() {
+            bail!("session audio pruned — chunks missing for {}", m.title);
+        }
+    }
+    let mpv = Mpv::connect_or_spawn()?;
+    let _ = mpv.stop();
+    let _ = mpv.set_speed(cfg.default_speed);
+    let _ = mpv.unpause();
+    for i in rp.chunk_idx..m.chunks.len() {
+        let mode = if i == rp.chunk_idx { "replace" } else { "append" };
+        mpv.loadfile(&m.chunk_path(base, i), mode)?;
+    }
+    if rp.secs > 1.0 {
+        let _ = mpv.seek_absolute(rp.secs);
+    }
+    st.active_session = Some(rp.session.clone());
+    st.active_shelf = None;
+    st.active_offset = rp.chunk_idx;
+    st.resume.retain(|r| r.session != rp.session);
+    session::save_state(base, &st)?;
+    println!("resuming: {} (paragraph {})", rp.title, rp.chunk_idx + 1);
+    Ok(())
+}
+
+/// Drop a saved resume point. The session it pointed at becomes eligible for
+/// normal pruning again.
+pub fn clear_resume(base: &Path, session_id: &str) -> Result<()> {
+    let mut st = session::load_state(base);
+    let before = st.resume.len();
+    st.resume.retain(|r| r.session != session_id);
+    if st.resume.len() == before {
+        bail!("no resume point for that session");
+    }
+    session::save_state(base, &st)
+}
+
+/// Jump playback to an absolute paragraph of the active session. Fast path:
+/// the paragraph is in mpv's current playlist tail. Slow path (before the
+/// resume offset): rebuild the playlist from that chunk.
+pub fn seek_to_paragraph(
+    base: &Path,
+    mpv: &Mpv,
+    m: &session::Manifest,
+    idx: usize,
+) -> Result<()> {
+    if idx >= m.chunks.len() {
+        bail!("paragraph {idx} out of range");
+    }
+    let mut st = session::load_state(base);
+    if st.active_session.as_deref() != Some(m.id.as_str()) {
+        bail!("session is not active");
+    }
+    if idx >= st.active_offset {
+        return mpv.playlist_play_index(idx - st.active_offset);
+    }
+    for i in idx..m.chunks.len() {
+        if !m.chunk_path(base, i).exists() {
+            bail!("chunk audio missing — session was cleaned up");
+        }
+    }
+    let _ = mpv.stop();
+    for i in idx..m.chunks.len() {
+        mpv.loadfile(&m.chunk_path(base, i), if i == idx { "replace" } else { "append" })?;
+    }
+    let _ = mpv.unpause();
+    st.active_offset = idx;
+    session::save_state(base, &st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::FakeSynth;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    fn fake_mpv(sock: &Path) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        let listener = UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let tx = tx.clone();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                    tx.send(line.trim().to_string()).unwrap();
+                    let mut s = stream;
+                    s.write_all(b"{\"error\":\"success\",\"data\":null}\n").unwrap();
+                }
+            }
+        });
+        rx
+    }
+
+    #[test]
+    fn run_session_synthesizes_all_and_feeds_mpv() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let mut fake = FakeSynth::new();
+        let paras = vec!["first".to_string(), "second".to_string()];
+
+        let id = run_session(dir.path(), &mpv, &mut fake, &paras, "T", "test").unwrap();
+
+        assert_eq!(fake.texts, vec!["first", "second"]);
+        let m = session::load_manifest(dir.path(), &id).unwrap();
+        assert!(m.chunk_path(dir.path(), 0).exists());
+        assert!(m.chunk_path(dir.path(), 1).exists());
+        let c1 = rx.recv().unwrap();
+        assert!(c1.contains("replace"));
+        let c2 = rx.recv().unwrap();
+        assert!(c2.contains("append-play"));
+        let st = session::load_state(dir.path());
+        assert_eq!(st.active_session.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn synth_failure_bubbles_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let mut fake = FakeSynth { fail_on: Some(1), ..FakeSynth::new() };
+        let paras = vec!["a".to_string(), "b".to_string()];
+        assert!(run_session(dir.path(), &mpv, &mut fake, &paras, "T", "t").is_err());
+    }
+
+    /// Fake mpv that answers get_property with data (playlist-pos=2,
+    /// time-pos=3.5) and success for everything else.
+    fn fake_mpv_with_props(sock: &Path) {
+        let listener = UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                    let reply = if line.contains("playlist-pos") {
+                        "{\"error\":\"success\",\"data\":2}\n"
+                    } else if line.contains("time-pos") {
+                        "{\"error\":\"success\",\"data\":3.5}\n"
+                    } else {
+                        "{\"error\":\"success\",\"data\":null}\n"
+                    };
+                    let mut s = stream;
+                    s.write_all(reply.as_bytes()).unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn clear_resume_drops_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = session::load_state(dir.path());
+        st.resume.push(ResumePoint {
+            session: "s1".into(), chunk_idx: 3, secs: 1.0, title: "T".into(),
+        });
+        session::save_state(dir.path(), &st).unwrap();
+        clear_resume(dir.path(), "s1").unwrap();
+        assert!(session::load_state(dir.path()).resume.is_empty());
+        assert!(clear_resume(dir.path(), "s1").is_err());
+    }
+
+    #[test]
+    fn seek_forward_uses_playlist_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let chunks: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let m = session::new_session(dir.path(), "T", "s", "kokoro", "v", &chunks).unwrap();
+        let mut st = session::load_state(dir.path());
+        st.active_session = Some(m.id.clone());
+        session::save_state(dir.path(), &st).unwrap();
+        seek_to_paragraph(dir.path(), &mpv, &m, 3).unwrap();
+        assert!(rx.recv().unwrap().contains("playlist-play-index"));
+    }
+
+    #[test]
+    fn seek_before_offset_rebuilds_playlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let chunks: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let m = session::new_session(dir.path(), "T", "s", "kokoro", "v", &chunks).unwrap();
+        for i in 0..5 {
+            crate::engine::write_silence_wav(&m.chunk_path(dir.path(), i), 0.05).unwrap();
+        }
+        let mut st = session::load_state(dir.path());
+        st.active_session = Some(m.id.clone());
+        st.active_offset = 3;
+        session::save_state(dir.path(), &st).unwrap();
+        seek_to_paragraph(dir.path(), &mpv, &m, 1).unwrap();
+        let first = rx.recv().unwrap();
+        assert!(first.contains("stop"));
+        assert_eq!(session::load_state(dir.path()).active_offset, 1);
+    }
+
+    #[test]
+    fn interrupt_saves_shelf_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        fake_mpv_with_props(&sock);
+        let mpv = Mpv::at(sock);
+        let mut st = session::load_state(dir.path());
+        st.active_shelf = Some("crypto".into());
+        session::save_state(dir.path(), &st).unwrap();
+        save_interrupt_resume(dir.path(), &mpv).unwrap();
+        let st = session::load_state(dir.path());
+        assert!(st.active_shelf.is_none());
+        assert!((st.shelf_resume["crypto"] - 3.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn interrupt_resume_offsets_by_active_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        fake_mpv_with_props(&sock);
+        let mpv = Mpv::at(sock);
+        let chunks: Vec<String> = (0..17).map(|i| format!("p{i}")).collect();
+        let m = session::new_session(dir.path(), "T", "s", "kokoro", "v", &chunks).unwrap();
+        let mut st = session::load_state(dir.path());
+        st.active_session = Some(m.id.clone());
+        st.active_offset = 10; // playlist holds chunks 10..17 after a resume
+        session::save_state(dir.path(), &st).unwrap();
+
+        save_interrupt_resume(dir.path(), &mpv).unwrap();
+
+        let st = session::load_state(dir.path());
+        assert_eq!(st.resume.len(), 1);
+        assert_eq!(st.resume[0].chunk_idx, 12); // offset 10 + playlist-pos 2
+        assert!((st.resume[0].secs - 3.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn interrupt_resume_skips_non_kokoro() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        // active session with piper engine -> no resume point saved
+        let m = session::new_session(dir.path(), "T", "s", "piper", "v", &["a".into()]).unwrap();
+        let mut st = session::load_state(dir.path());
+        st.active_session = Some(m.id);
+        session::save_state(dir.path(), &st).unwrap();
+        save_interrupt_resume(dir.path(), &mpv).unwrap();
+        assert!(session::load_state(dir.path()).resume.is_empty());
+    }
+}

@@ -1,0 +1,83 @@
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub threshold_chars: usize,
+    pub piper_voice: String,
+    pub kokoro_voice: String,
+    pub default_speed: f64,
+    pub max_sessions: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            threshold_chars: 1500,
+            piper_voice: "en_GB-alan-medium".into(),
+            kokoro_voice: "bm_lewis".into(),
+            default_speed: 1.0,
+            max_sessions: 20,
+        }
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    dirs::data_dir().expect("no XDG data dir").join("ear")
+}
+
+pub fn config_path() -> PathBuf {
+    dirs::config_dir().expect("no XDG config dir").join("ear/config.toml")
+}
+
+pub fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ear")
+}
+
+pub fn load_from(path: &Path) -> Result<Config> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+pub fn load() -> Config {
+    let p = config_path();
+    if p.exists() {
+        match load_from(&p) {
+            Ok(c) => return c,
+            Err(e) => eprintln!("ear: bad config ({e}); using defaults"),
+        }
+    }
+    Config::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_spec() {
+        let c = Config::default();
+        assert_eq!(c.threshold_chars, 1500);
+        assert_eq!(c.piper_voice, "en_GB-alan-medium");
+        assert_eq!(c.kokoro_voice, "bm_lewis");
+        assert_eq!(c.max_sessions, 20);
+    }
+
+    #[test]
+    fn partial_toml_keeps_defaults() {
+        let c: Config = toml::from_str("threshold_chars = 900").unwrap();
+        assert_eq!(c.threshold_chars, 900);
+        assert_eq!(c.kokoro_voice, "bm_lewis");
+    }
+
+    #[test]
+    fn load_from_missing_file_errors() {
+        assert!(load_from(Path::new("/nonexistent/ear.toml")).is_err());
+    }
+}

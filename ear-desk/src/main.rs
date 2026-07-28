@@ -1,0 +1,525 @@
+mod data;
+
+use data::{current_paragraph, load_doc, scan_library, snapshot, Library, ReaderDoc, Snapshot};
+use ear::config::{self, Config};
+use ear::mpv::Mpv;
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 750.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ear",
+        options,
+        Box::new(|cc| {
+            setup_fonts(&cc.egui_ctx);
+            Ok(Box::new(Desk::new()))
+        }),
+    )
+}
+
+const ATKINSON: &str = "atkinson";
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        ATKINSON.into(),
+        egui::FontData::from_static(include_bytes!("../assets/AtkinsonHyperlegible-Regular.ttf"))
+            .into(),
+    );
+    // atkinson family = atkinson first, default proportional fonts as fallback
+    let mut fam = vec![ATKINSON.to_string()];
+    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
+        fam.extend(prop.iter().cloned());
+    }
+    fonts.families.insert(egui::FontFamily::Name(ATKINSON.into()), fam);
+    ctx.set_fonts(fonts);
+}
+
+struct Desk {
+    base: PathBuf,
+    cfg: Config,
+    snap: Snapshot,
+    lib: Library,
+    last_lib_scan: Instant,
+    doc: Option<ReaderDoc>,
+    current: Option<usize>,
+    last_current: Option<usize>,
+    follow: bool,
+    use_atkinson: bool,
+    capture_text: String,
+    capture_path: String,
+    status: String,
+    rm_armed: Option<(String, Instant)>,
+    in_flight: usize,
+    file_dialog: egui_file_dialog::FileDialog,
+    bg_tx: mpsc::Sender<String>,
+    bg_rx: mpsc::Receiver<String>,
+}
+
+impl Desk {
+    fn new() -> Self {
+        let base = config::data_dir();
+        let (bg_tx, bg_rx) = mpsc::channel();
+        Desk {
+            snap: snapshot(&base),
+            lib: scan_library(&base),
+            last_lib_scan: Instant::now(),
+            doc: None,
+            current: None,
+            last_current: None,
+            follow: true,
+            use_atkinson: true,
+            capture_text: String::new(),
+            capture_path: String::new(),
+            status: String::new(),
+            rm_armed: None,
+            in_flight: 0,
+            file_dialog: egui_file_dialog::FileDialog::new(),
+            cfg: config::load(),
+            bg_tx,
+            bg_rx,
+            base,
+        }
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+    }
+
+    fn mpv_do(&mut self, f: impl FnOnce(&Mpv) -> anyhow::Result<()>) {
+        match Mpv::connect() {
+            Ok(mpv) => {
+                if let Err(e) = f(&mpv) {
+                    self.set_status(format!("mpv: {e}"));
+                }
+            }
+            Err(_) => self.set_status("nothing playing"),
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.snap = snapshot(&self.base);
+        if self.last_lib_scan.elapsed() > Duration::from_secs(1) {
+            self.lib = scan_library(&self.base);
+            self.last_lib_scan = Instant::now();
+        }
+        let key = self
+            .snap
+            .state
+            .active_session
+            .clone()
+            .or_else(|| self.snap.state.active_shelf.clone());
+        match (&self.doc, &key) {
+            (_, None) => self.doc = None,
+            (Some(d), Some(k)) if &d.key == k => {}
+            (_, Some(_)) => self.doc = load_doc(&self.base, &self.snap.state),
+        }
+        self.last_current = self.current;
+        self.current = match &self.doc {
+            Some(doc) => current_paragraph(&self.snap, doc),
+            None => None,
+        };
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            self.status = msg;
+            self.in_flight = self.in_flight.saturating_sub(1);
+        }
+    }
+
+    fn seek_paragraph(&mut self, idx: usize) {
+        let Some(doc) = &self.doc else { return };
+        if doc.session {
+            let m = match ear::session::load_manifest(&self.base, &doc.key) {
+                Ok(m) => m,
+                Err(e) => return self.set_status(format!("{e}")),
+            };
+            let base = self.base.clone();
+            self.mpv_do(move |mpv| ear::play::seek_to_paragraph(&base, mpv, &m, idx));
+        } else {
+            let start = doc.times.get(idx).map(|t| t.0).unwrap_or(0.0);
+            self.mpv_do(move |mpv| {
+                mpv.cmd(vec![
+                    serde_json::json!("seek"),
+                    serde_json::json!(start),
+                    serde_json::json!("absolute"),
+                ])
+                .map(|_| ())
+            });
+        }
+    }
+
+    fn spawn_text(&mut self, text: String, to_shelf: bool) {
+        let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
+        self.in_flight += 1;
+        self.set_status(if to_shelf { "rendering to shelf…" } else { "synthesizing…" });
+        std::thread::spawn(move || {
+            let ing = ear::ingest::ingest_text_plain(&text, "desk paste");
+            let title = ing.title.clone();
+            let r = if to_shelf {
+                ear::shelf::add(&base, vec![ing], &cfg)
+            } else {
+                ear::play::speak(&base, vec![ing], &Default::default(), &cfg)
+            };
+            let _ = tx.send(match r {
+                Ok(()) => format!("ok: {title}"),
+                Err(e) => format!("error: {e}"),
+            });
+        });
+    }
+
+    fn spawn_inputs(&mut self, inputs: Vec<String>, to_shelf: bool) {
+        let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
+        self.in_flight += 1;
+        self.set_status(if to_shelf { "rendering to shelf…" } else { "ingesting…" });
+        std::thread::spawn(move || {
+            let mut ings = Vec::new();
+            for arg in &inputs {
+                match ear::ingest::ingest(&ear::ingest::classify(arg)) {
+                    Ok(i) => ings.push(i),
+                    Err(e) => {
+                        let _ = tx.send(format!("error: {arg}: {e}"));
+                        return;
+                    }
+                }
+            }
+            let desc = ings.first().map(|i| i.title.clone()).unwrap_or_default();
+            let r = if to_shelf {
+                ear::shelf::add(&base, ings, &cfg)
+            } else {
+                ear::play::speak(&base, ings, &Default::default(), &cfg)
+            };
+            let _ = tx.send(match r {
+                Ok(()) => format!("ok: {desc}"),
+                Err(e) => format!("error: {e}"),
+            });
+        });
+    }
+}
+
+impl eframe::App for Desk {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.refresh();
+
+        // Ctrl+= / Ctrl+- / Ctrl+0: zoom the whole UI (fonts included).
+        let (zin, zout, zreset) = ctx.input_mut(|i| {
+            let m = egui::Modifiers::COMMAND;
+            (
+                i.consume_key(m, egui::Key::Plus) || i.consume_key(m, egui::Key::Equals),
+                i.consume_key(m, egui::Key::Minus),
+                i.consume_key(m, egui::Key::Num0),
+            )
+        });
+        if zin {
+            ctx.set_zoom_factor((ctx.zoom_factor() + 0.1).min(3.0));
+        }
+        if zout {
+            ctx.set_zoom_factor((ctx.zoom_factor() - 0.1).max(0.5));
+        }
+        if zreset {
+            ctx.set_zoom_factor(1.0);
+        }
+
+        egui::TopBottomPanel::top("player").show(ctx, |ui| ui_player_bar(ui, self));
+        egui::TopBottomPanel::bottom("status")
+            .show(ctx, |ui| ui.label(egui::RichText::new(&self.status).weak()));
+        egui::TopBottomPanel::bottom("capture").show(ctx, |ui| ui_capture(ui, self));
+        egui::SidePanel::left("library")
+            .default_width(260.0)
+            .width_range(120.0..=600.0)
+            .show(ctx, |ui| ui_library(ui, self));
+        egui::CentralPanel::default().show(ctx, |ui| ui_reader(ui, self));
+
+        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
+            if let Some(p) = f.path {
+                self.spawn_inputs(vec![p.display().to_string()], false);
+            }
+        }
+
+        self.file_dialog.update(ctx);
+        if let Some(path) = self.file_dialog.take_picked() {
+            self.capture_path = path.display().to_string();
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+fn ui_player_bar(ui: &mut egui::Ui, app: &mut Desk) {
+    // horizontal_wrapped: at high zoom the bar flows onto a second line
+    // instead of pushing controls off the window edge.
+    ui.horizontal_wrapped(|ui| {
+        let icon = if app.snap.paused || app.snap.pos < 0 { "▶" } else { "⏸" };
+        if ui.button(icon).clicked() {
+            app.mpv_do(|m| m.toggle());
+        }
+        if ui.button("⏮¶").clicked() {
+            app.mpv_do(|m| m.prev());
+        }
+        if ui.button("⏭¶").clicked() {
+            app.mpv_do(|m| m.next());
+        }
+        match (&app.doc, app.current) {
+            (Some(doc), cur) => {
+                ui.scope(|ui| {
+                    ui.set_max_width(280.0);
+                    ui.add(egui::Label::new(egui::RichText::new(&doc.title).strong()).truncate())
+                        .on_hover_text(&doc.title);
+                });
+                if let Some(c) = cur {
+                    ui.label(format!("¶ {}/{}", c + 1, doc.texts.len()));
+                }
+            }
+            (None, _) => {
+                ui.label(egui::RichText::new("idle").weak());
+            }
+        }
+        ui.separator();
+        let mut speed = app.snap.speed as f32;
+        if ui
+            .add(egui::Slider::new(&mut speed, 0.5..=3.0).text("speed"))
+            .drag_stopped()
+        {
+            app.mpv_do(move |m| m.set_speed(speed as f64));
+        }
+        let mut vol = app.snap.volume as f32;
+        if ui
+            .add(egui::Slider::new(&mut vol, 0.0..=130.0).text("vol"))
+            .drag_stopped()
+        {
+            app.mpv_do(move |m| m.set_volume(vol as f64));
+        }
+        ui.checkbox(&mut app.follow, "follow");
+        ui.checkbox(&mut app.use_atkinson, "Aa");
+    });
+}
+
+fn ui_reader(ui: &mut egui::Ui, app: &mut Desk) {
+    let Some(doc) = app.doc.as_ref() else {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                egui::RichText::new("nothing playing — capture below, or pick from the library")
+                    .weak(),
+            );
+        });
+        return;
+    };
+    let texts = doc.texts.clone();
+    let cur = app.current;
+    let moved = app.current != app.last_current;
+    let family = if app.use_atkinson {
+        egui::FontFamily::Name(ATKINSON.into())
+    } else {
+        egui::FontFamily::Proportional
+    };
+    let mut clicked: Option<usize> = None;
+    let scrolled = ui.input(|i| i.raw_scroll_delta.y.abs() > 0.0);
+    if scrolled {
+        app.follow = false;
+    }
+    egui::ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.add_space(8.0);
+            for (i, text) in texts.iter().enumerate() {
+                let is_cur = Some(i) == cur;
+                let rt = egui::RichText::new(text).font(egui::FontId::new(17.0, family.clone()));
+                let rt = if is_cur { rt.strong() } else { rt.weak() };
+                let label = egui::Label::new(rt).wrap().sense(egui::Sense::click());
+                let resp = if is_cur {
+                    egui::Frame::new()
+                        .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.25))
+                        .inner_margin(6.0)
+                        .corner_radius(4.0)
+                        .show(ui, |ui| ui.add(label))
+                        .inner
+                } else {
+                    ui.add(label)
+                };
+                if is_cur && app.follow && moved {
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                }
+                if resp.clicked() {
+                    clicked = Some(i);
+                }
+                ui.add_space(10.0);
+            }
+        });
+    if let Some(i) = clicked {
+        app.seek_paragraph(i);
+    }
+}
+
+fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
+    ui.add_space(6.0);
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        if !app.lib.rendering.is_empty() {
+            ui.label(egui::RichText::new("RENDERING").small().strong());
+            let jobs: Vec<(String, usize, usize)> = app
+                .lib
+                .rendering
+                .iter()
+                .map(|r| (r.slug.clone(), r.done, r.total))
+                .collect();
+            for (slug, done, total) in jobs {
+                ui.add(egui::Label::new(&slug).truncate());
+                let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                ui.add(egui::ProgressBar::new(frac).text(format!("{done}/{total}")));
+            }
+            ui.separator();
+        }
+        ui.label(egui::RichText::new("SHELF").small().strong());
+        let items: Vec<(String, String, Option<f64>)> = app
+            .lib
+            .shelf
+            .iter()
+            .map(|s| (s.slug.clone(), s.title.clone(), s.resume_secs))
+            .collect();
+        if items.is_empty() {
+            ui.label(egui::RichText::new("empty — add files below").weak());
+        }
+        for (slug, title, resume) in items {
+            let label = match resume {
+                Some(s) => format!("{title}  ({:.0}m{:02.0}s)", s / 60.0, s % 60.0),
+                None => title,
+            };
+            ui.horizontal(|ui| {
+                // Truncating fixed-width title button: the panel's drag width
+                // rules the titles, never the other way around.
+                if left_title_button(ui, &label) {
+                    match ear::shelf::play_item(&app.base, &slug) {
+                        Ok(()) => app.set_status(format!("playing shelf: {slug}")),
+                        Err(e) => app.set_status(format!("{e}")),
+                    }
+                }
+                let key = format!("shelf:{slug}");
+                if armed_remove_button(ui, app, &key) {
+                    match ear::shelf::remove_item(&app.base, &slug) {
+                        Ok(t) => {
+                            app.set_status(format!("removed: {t}"));
+                            app.last_lib_scan = Instant::now() - Duration::from_secs(2);
+                        }
+                        Err(e) => app.set_status(format!("{e}")),
+                    }
+                }
+            });
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("RESUME").small().strong());
+        let points: Vec<(String, String, usize)> = app
+            .lib
+            .resume
+            .iter()
+            .map(|r| (r.session.clone(), r.title.clone(), r.chunk_idx))
+            .collect();
+        if points.is_empty() {
+            ui.label(egui::RichText::new("no resume points").weak());
+        }
+        for (sid, title, idx) in points {
+            ui.horizontal(|ui| {
+                let label = format!("⏸ {title} ¶{}", idx + 1);
+                if left_title_button(ui, &label) {
+                    match ear::play::resume_session(&app.base, &app.cfg, &sid) {
+                        Ok(()) => app.set_status(format!("resumed {title}")),
+                        Err(e) => app.set_status(format!("{e}")),
+                    }
+                }
+                let key = format!("resume:{sid}");
+                if armed_remove_button(ui, app, &key) {
+                    match ear::play::clear_resume(&app.base, &sid) {
+                        Ok(()) => {
+                            app.set_status(format!("cleared resume point: {title}"));
+                            app.last_lib_scan = Instant::now() - Duration::from_secs(2);
+                        }
+                        Err(e) => app.set_status(format!("{e}")),
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Fixed-width, truncating, LEFT-aligned title button. egui deliberately
+/// centers button text in horizontal layouts (Layout::left_to_right sets
+/// main_align: Center), so we allocate the row slot with main_align: Min.
+fn left_title_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let w = (ui.available_width() - 46.0).max(40.0);
+    let h = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, h),
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+        |ui| {
+            let btn = egui::Button::new(label)
+                .wrap_mode(egui::TextWrapMode::Truncate)
+                .min_size(egui::vec2(w, h));
+            ui.add(btn).on_hover_text(label).clicked()
+        },
+    )
+    .inner
+}
+
+/// Two-click remove button ("x" -> "x sure?"). Returns true on the confirmed
+/// second click. ASCII on purpose: the default egui fonts lack the ✕ glyph
+/// and render tofu squares.
+fn armed_remove_button(ui: &mut egui::Ui, app: &mut Desk, key: &str) -> bool {
+    let armed = matches!(&app.rm_armed,
+        Some((k, t)) if k == key && t.elapsed() < Duration::from_secs(3));
+    let label = if armed { "x sure?" } else { "x" };
+    if ui.small_button(label).on_hover_text("remove").clicked() {
+        if armed {
+            app.rm_armed = None;
+            return true;
+        }
+        app.rm_armed = Some((key.to_string(), Instant::now()));
+    }
+    false
+}
+
+fn ui_capture(ui: &mut egui::Ui, app: &mut Desk) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::multiline(&mut app.capture_text)
+                .hint_text("paste text to hear…")
+                .desired_rows(2)
+                .desired_width(ui.available_width() - 220.0),
+        );
+        ui.vertical(|ui| {
+            if ui.button("🔊 Speak now").clicked() && !app.capture_text.trim().is_empty() {
+                let text = std::mem::take(&mut app.capture_text);
+                app.spawn_text(text, false);
+            }
+            if ui.button("📚 Add to shelf").clicked() && !app.capture_text.trim().is_empty() {
+                let text = std::mem::take(&mut app.capture_text);
+                app.spawn_text(text, true);
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        if ui.button("📂").on_hover_text("pick a file to read").clicked() {
+            app.file_dialog.pick_file();
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut app.capture_path)
+                .hint_text("URL or file path…")
+                .desired_width(ui.available_width() - 260.0),
+        );
+        if app.in_flight > 0 {
+            ui.spinner();
+            ui.label(egui::RichText::new("working…").weak());
+        }
+        if ui.button("🔊 Speak").clicked() && !app.capture_path.trim().is_empty() {
+            let arg = std::mem::take(&mut app.capture_path);
+            app.spawn_inputs(vec![arg], false);
+        }
+        if ui.button("📚 Shelf").clicked() && !app.capture_path.trim().is_empty() {
+            let arg = std::mem::take(&mut app.capture_path);
+            app.spawn_inputs(vec![arg], true);
+        }
+    });
+    ui.add_space(4.0);
+}
