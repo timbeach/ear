@@ -287,6 +287,71 @@ pub fn play(base: &Path, n: usize) -> Result<()> {
     play_item(base, &slug)
 }
 
+/// Slugs of shelf items in an `ls` listing (one filename per line).
+fn parse_ogg_slugs(listing: &str) -> Vec<String> {
+    let mut slugs: Vec<String> = listing
+        .lines()
+        .filter_map(|l| l.trim().strip_suffix(".ogg"))
+        .map(String::from)
+        .collect();
+    slugs.sort();
+    slugs
+}
+
+const REMOTE_SHELF: &str = ".local/share/ear/shelf";
+
+/// List another machine's shelf over ssh (host as in ~/.ssh/config).
+pub fn pull_list(host: &str) -> Result<Vec<String>> {
+    let out = Command::new("ssh")
+        .arg(host)
+        .arg(format!("ls {REMOTE_SHELF} 2>/dev/null"))
+        .output()
+        .context("running ssh — is openssh installed and the host reachable?")?;
+    if !out.status.success() {
+        bail!("ssh {host} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(parse_ogg_slugs(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Pull shelf items (1-based indices from `pull_list`) from another machine.
+/// With no indices, just prints the numbered remote listing.
+pub fn pull(base: &Path, host: &str, ns: &[usize]) -> Result<()> {
+    let slugs = pull_list(host)?;
+    if slugs.is_empty() {
+        bail!("{host} has no shelf items");
+    }
+    if ns.is_empty() {
+        for (i, s) in slugs.iter().enumerate() {
+            println!("{:2}  {s}", i + 1);
+        }
+        println!("\npull with: ear-cli pull {host} <n> [n…]");
+        return Ok(());
+    }
+    std::fs::create_dir_all(shelf_dir(base))?;
+    for &n in ns {
+        if n == 0 || n > slugs.len() {
+            bail!("no remote item {n} (have {})", slugs.len());
+        }
+        let slug = &slugs[n - 1];
+        if shelf_dir(base).join(format!("{slug}.ogg")).exists() {
+            println!("have     {slug} — skipping");
+            continue;
+        }
+        let status = Command::new("scp")
+            .arg("-q")
+            .arg(format!("{host}:{REMOTE_SHELF}/{slug}.ogg"))
+            .arg(format!("{host}:{REMOTE_SHELF}/{slug}.json"))
+            .arg(shelf_dir(base))
+            .status()
+            .context("running scp")?;
+        if !status.success() {
+            bail!("scp failed for {slug}");
+        }
+        println!("pulled   {slug}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +369,12 @@ mod tests {
         // resolved name must always be "ear-cli", never the caller.
         let exe = render_worker_exe();
         assert_eq!(exe.file_name().and_then(|s| s.to_str()), Some("ear-cli"));
+    }
+
+    #[test]
+    fn parse_ogg_slugs_filters_and_sorts() {
+        let listing = "b-item.ogg\na-item.json\na-item.ogg\nnotes.txt\nc.rendering\n";
+        assert_eq!(parse_ogg_slugs(listing), vec!["a-item", "b-item"]);
     }
 
     #[test]
