@@ -50,6 +50,9 @@ pub fn render_worker_exe() -> PathBuf {
 }
 
 pub fn add(base: &Path, ings: Vec<Ingested>, cfg: &Config) -> Result<()> {
+    if !engine::engine_available(base) {
+        bail!("no TTS engine available — run: ear-cli setup (and install piper)");
+    }
     std::fs::create_dir_all(shelf_dir(base))?;
     let exe = render_worker_exe();
     for ing in ings {

@@ -56,6 +56,8 @@ struct Desk {
     capture_path: String,
     status: String,
     rm_armed: Option<(String, Instant)>,
+    setup_ok: bool,
+    setup_running: bool,
     in_flight: usize,
     file_dialog: egui_file_dialog::FileDialog,
     bg_tx: mpsc::Sender<String>,
@@ -79,6 +81,8 @@ impl Desk {
             capture_path: String::new(),
             status: String::new(),
             rm_armed: None,
+            setup_ok: ear::engine::engine_available(&base),
+            setup_running: false,
             in_flight: 0,
             file_dialog: egui_file_dialog::FileDialog::new(),
             cfg: config::load(),
@@ -108,6 +112,10 @@ impl Desk {
         if self.last_lib_scan.elapsed() > Duration::from_secs(1) {
             self.lib = scan_library(&self.base);
             self.last_lib_scan = Instant::now();
+            if !self.setup_ok && !self.setup_running {
+                // catches the user running ear-cli setup in a terminal instead
+                self.setup_ok = ear::engine::engine_available(&self.base);
+            }
         }
         let key = self
             .snap
@@ -126,8 +134,13 @@ impl Desk {
             None => None,
         };
         while let Ok(msg) = self.bg_rx.try_recv() {
+            if msg.starts_with("setup") {
+                self.setup_running = false;
+                self.setup_ok = ear::engine::engine_available(&self.base);
+            } else {
+                self.in_flight = self.in_flight.saturating_sub(1);
+            }
             self.status = msg;
-            self.in_flight = self.in_flight.saturating_sub(1);
         }
     }
 
@@ -225,6 +238,9 @@ impl eframe::App for Desk {
         }
 
         egui::TopBottomPanel::top("player").show(ctx, |ui| ui_player_bar(ui, self));
+        if !self.setup_ok {
+            egui::TopBottomPanel::top("setup_banner").show(ctx, |ui| ui_setup_banner(ui, self));
+        }
         egui::TopBottomPanel::bottom("status")
             .show(ctx, |ui| ui.label(egui::RichText::new(&self.status).weak()));
         egui::TopBottomPanel::bottom("capture").show(ctx, |ui| ui_capture(ui, self));
@@ -247,6 +263,41 @@ impl eframe::App for Desk {
 
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+/// First-run banner: shown until a TTS engine exists. GUI-first users may
+/// never read a terminal — give them the setup button right here.
+fn ui_setup_banner(ui: &mut egui::Ui, app: &mut Desk) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new("⚠ voice engines aren't set up yet — ear can't speak")
+                .strong()
+                .color(ui.visuals().warn_fg_color),
+        );
+        if app.setup_running {
+            ui.spinner();
+            ui.label(egui::RichText::new("running ear-cli setup… (downloads ~400 MB of voice models)").weak());
+        } else if ui.button("Run setup now").clicked() {
+            app.setup_running = true;
+            let tx = app.bg_tx.clone();
+            std::thread::spawn(move || {
+                let exe = std::env::current_exe()
+                    .ok()
+                    .map(|me| me.with_file_name("ear-cli"))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| "ear-cli".into());
+                let out = std::process::Command::new(exe).arg("setup").output();
+                let _ = tx.send(match out {
+                    Ok(o) if o.status.success() => "setup complete — engines ready".into(),
+                    Ok(o) => format!(
+                        "setup failed: {}",
+                        String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("unknown error")
+                    ),
+                    Err(e) => format!("setup failed to launch: {e}"),
+                });
+            });
+        }
+    });
 }
 
 fn ui_player_bar(ui: &mut egui::Ui, app: &mut Desk) {

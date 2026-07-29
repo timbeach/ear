@@ -48,6 +48,19 @@ pub fn piper_program() -> &'static str {
     })
 }
 
+/// Is any TTS engine actually usable? True if the kokoro venv exists under
+/// `base` or a piper binary is on PATH. The pre-flight for anything that
+/// would otherwise fail in a background worker nobody is watching.
+pub fn engine_available(base: &Path) -> bool {
+    base.join("kokoro/venv/bin/python").exists()
+        || Command::new("sh")
+            .arg("-c")
+            .arg(format!("command -v {} >/dev/null 2>&1", piper_program()))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+}
+
 pub struct Piper {
     pub model: PathBuf,
     pub voice_name: String,
@@ -283,6 +296,17 @@ mod tests {
     #[test]
     fn piper_program_resolves_to_known_name() {
         assert!(["piper", "piper-tts"].contains(&piper_program()));
+    }
+
+    #[test]
+    fn engine_available_sees_kokoro_venv() {
+        let dir = tempfile::tempdir().unwrap();
+        // no venv (piper may or may not be on the dev machine's PATH, so only
+        // assert the venv branch's positive case, which is hermetic)
+        let venv_py = dir.path().join("kokoro/venv/bin/python");
+        std::fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
+        std::fs::write(&venv_py, b"").unwrap();
+        assert!(engine_available(dir.path()));
     }
 
     #[test]
