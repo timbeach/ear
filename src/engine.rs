@@ -27,6 +27,27 @@ pub trait Synth {
     fn synth_chunk(&mut self, text: &str, out_wav: &Path) -> Result<()>;
 }
 
+/// pipx installs the binary as `piper`; the AUR piper-tts-bin package
+/// installs it as `piper-tts`. Accept either.
+pub fn piper_program() -> &'static str {
+    fn on_path(c: &str) -> bool {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("command -v {c} >/dev/null 2>&1"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    static NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        if !on_path("piper") && on_path("piper-tts") {
+            "piper-tts"
+        } else {
+            "piper"
+        }
+    })
+}
+
 pub struct Piper {
     pub model: PathBuf,
     pub voice_name: String,
@@ -48,7 +69,7 @@ impl Synth for Piper {
         &self.voice_name
     }
     fn synth_chunk(&mut self, text: &str, out_wav: &Path) -> Result<()> {
-        let mut child = Command::new("piper")
+        let mut child = Command::new(piper_program())
             .arg("--model")
             .arg(&self.model)
             .arg("--output_file")
@@ -257,6 +278,11 @@ mod tests {
         assert_eq!(pick_tier(100, 1500, None), Tier::Fast);
         assert_eq!(pick_tier(1500, 1500, None), Tier::Rich);
         assert_eq!(pick_tier(100, 1500, Some(Tier::Rich)), Tier::Rich);
+    }
+
+    #[test]
+    fn piper_program_resolves_to_known_name() {
+        assert!(["piper", "piper-tts"].contains(&piper_program()));
     }
 
     #[test]

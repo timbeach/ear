@@ -37,8 +37,8 @@ pub fn doctor(cfg: &Config) -> bool {
         ("setsid", on_path("setsid"), "sudo pacman -S util-linux".into()),
         (
             "piper",
-            on_path("piper"),
-            "pipx install piper-tts  (or: yay -S piper-tts-bin)".into(),
+            on_path("piper") || on_path("piper-tts"),
+            "yay -S piper-tts-bin  (or: pipx install piper-tts)".into(),
         ),
         (
             "piper voice",
