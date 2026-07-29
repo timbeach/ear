@@ -64,6 +64,13 @@ enum Cmd {
     Play { n: usize },
     /// Remove shelf item N (deletes its audio + sidecar)
     Rm { n: usize },
+    /// List or fetch shelf items from another machine over ssh
+    Pull {
+        /// ssh host (as in ~/.ssh/config)
+        host: String,
+        /// item numbers from the listing; none = just list
+        items: Vec<usize>,
+    },
     /// Open the ear-desk GUI
     Desk,
     /// Build kokoro venv, fetch models and piper voice
@@ -146,6 +153,7 @@ fn main() -> Result<()> {
             println!("removed: {title}");
             Ok(())
         }
+        Some(Cmd::Pull { host, items }) => shelf::pull(&base, &host, &items),
         Some(Cmd::Desk) => {
             // sibling binary first (same install dir), PATH as fallback;
             // setsid so the desk survives this terminal closing
