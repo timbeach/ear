@@ -410,16 +410,42 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         if !app.lib.rendering.is_empty() {
             ui.label(egui::RichText::new("RENDERING").small().strong());
-            let jobs: Vec<(String, usize, usize)> = app
+            let jobs: Vec<(String, usize, usize, bool, Option<String>)> = app
                 .lib
                 .rendering
                 .iter()
-                .map(|r| (r.slug.clone(), r.done, r.total))
+                .map(|r| (r.slug.clone(), r.done, r.total, r.stalled, r.error.clone()))
                 .collect();
-            for (slug, done, total) in jobs {
+            for (slug, done, total, stalled, error) in jobs {
                 ui.add(egui::Label::new(&slug).truncate());
-                let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
-                ui.add(egui::ProgressBar::new(frac).text(format!("{done}/{total}")));
+                if stalled {
+                    let msg = egui::RichText::new("✖ render failed")
+                        .color(ui.visuals().error_fg_color)
+                        .strong();
+                    let resp = ui.label(msg);
+                    if let Some(e) = &error {
+                        resp.on_hover_text(e);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("retry").clicked() {
+                            match ear::shelf::respawn_render(&app.base, &slug) {
+                                Ok(()) => app.set_status(format!("retrying render: {slug}")),
+                                Err(e) => app.set_status(format!("{e}")),
+                            }
+                            app.last_lib_scan = Instant::now() - Duration::from_secs(2);
+                        }
+                        if ui.small_button("dismiss").clicked() {
+                            match ear::shelf::dismiss_render(&app.base, &slug) {
+                                Ok(()) => app.set_status(format!("dismissed render: {slug}")),
+                                Err(e) => app.set_status(format!("{e}")),
+                            }
+                            app.last_lib_scan = Instant::now() - Duration::from_secs(2);
+                        }
+                    });
+                } else {
+                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(frac).text(format!("{done}/{total}")));
+                }
             }
             ui.separator();
         }

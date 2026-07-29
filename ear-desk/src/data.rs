@@ -1,6 +1,6 @@
 use ear::mpv::Mpv;
 use ear::session::{self, ResumePoint, State};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct Snapshot {
     pub mpv_up: bool,
@@ -47,6 +47,19 @@ pub struct RenderJob {
     pub slug: String,
     pub done: usize,
     pub total: usize,
+    /// Marker exists but no worker process is alive: the render died.
+    pub stalled: bool,
+    /// Last line of render.log when stalled (the reason, usually).
+    pub error: Option<String>,
+}
+
+fn worker_alive(session_id: &str) -> bool {
+    std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg(format!("render-shelf {session_id}"))
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 pub struct ShelfItem {
@@ -86,10 +99,25 @@ pub fn scan_library(base: &Path) -> Library {
             match p.extension().and_then(|x| x.to_str()) {
                 Some("rendering") => {
                     let sid = std::fs::read_to_string(&p).unwrap_or_default();
-                    let (done, total) = session::load_manifest(base, sid.trim())
-                        .map(|m| (count_wavs(&m.dir(base)), m.chunks.len()))
-                        .unwrap_or((0, 0));
-                    rendering.push(RenderJob { slug: stem(&p), done, total });
+                    let sid = sid.trim().to_string();
+                    let (done, total, log) = session::load_manifest(base, &sid)
+                        .map(|m| {
+                            (
+                                count_wavs(&m.dir(base)),
+                                m.chunks.len(),
+                                m.dir(base).join("render.log"),
+                            )
+                        })
+                        .unwrap_or((0, 0, PathBuf::new()));
+                    let stalled = !worker_alive(&sid);
+                    let error = if stalled {
+                        std::fs::read_to_string(&log).ok().and_then(|t| {
+                            t.lines().rev().find(|l| !l.trim().is_empty()).map(String::from)
+                        })
+                    } else {
+                        None
+                    };
+                    rendering.push(RenderJob { slug: stem(&p), done, total, stalled, error });
                 }
                 Some("ogg") => {
                     let slug = stem(&p);

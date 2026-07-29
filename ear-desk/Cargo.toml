@@ -1,6 +1,6 @@
 [package]
 name = "ear-desk"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "the mixing desk in front of the ear"
 license = "MIT"
