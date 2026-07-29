@@ -49,12 +49,31 @@ pub fn render_worker_exe() -> PathBuf {
     PathBuf::from("ear-cli")
 }
 
+/// Spawn the detached background worker for an existing session/marker pair.
+fn spawn_render_worker(base: &Path, id: &str, slug: &str) -> Result<()> {
+    let m = session::load_manifest(base, id)?;
+    let log_path = m.dir(base).join("render.log");
+    let log = std::fs::File::create(&log_path)
+        .with_context(|| format!("creating {}", log_path.display()))?;
+    Command::new("setsid")
+        .arg("-f")
+        .arg(render_worker_exe())
+        .arg("render-shelf")
+        .arg(id)
+        .arg(slug)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .context("setsid not found — install util-linux")?;
+    Ok(())
+}
+
 pub fn add(base: &Path, ings: Vec<Ingested>, cfg: &Config) -> Result<()> {
     if !engine::engine_available(base) {
         bail!("no TTS engine available — run: ear-cli setup (and install piper)");
     }
     std::fs::create_dir_all(shelf_dir(base))?;
-    let exe = render_worker_exe();
     for ing in ings {
         // shelf renders are always rich quality (kokoro, piper fallback at render time)
         let m = session::new_session(
@@ -67,21 +86,25 @@ pub fn add(base: &Path, ings: Vec<Ingested>, cfg: &Config) -> Result<()> {
         )?;
         let slug = slugify(&ing.title);
         std::fs::write(shelf_dir(base).join(format!("{slug}.rendering")), &m.id)?;
-        let log = std::fs::File::create(m.dir(base).join("render.log"))?;
-        Command::new("setsid")
-            .arg("-f")
-            .arg(&exe)
-            .arg("render-shelf")
-            .arg(&m.id)
-            .arg(&slug)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .context("setsid not found — install util-linux")?;
+        spawn_render_worker(base, &m.id, &slug)?;
         println!("rendering to shelf: {} ({slug})", ing.title);
     }
     Ok(())
+}
+
+/// Relaunch a render whose worker died (marker still present, no process).
+pub fn respawn_render(base: &Path, slug: &str) -> Result<()> {
+    let marker = shelf_dir(base).join(format!("{slug}.rendering"));
+    let id = std::fs::read_to_string(&marker)
+        .with_context(|| format!("no render marker for '{slug}'"))?;
+    spawn_render_worker(base, id.trim(), slug)
+}
+
+/// Give up on a failed render: drop the marker (the session stays and ages
+/// out via normal pruning).
+pub fn dismiss_render(base: &Path, slug: &str) -> Result<()> {
+    let marker = shelf_dir(base).join(format!("{slug}.rendering"));
+    std::fs::remove_file(&marker).with_context(|| format!("no render marker for '{slug}'"))
 }
 
 pub fn build_sidecar(base: &Path, m: &session::Manifest) -> Result<serde_json::Value> {
