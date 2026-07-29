@@ -87,6 +87,9 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
     if paras.is_empty() {
         bail!("nothing to speak");
     }
+    if !engine::engine_available(base) {
+        bail!("no TTS engine available — run: ear-cli setup (and install piper)");
+    }
     let title = ings[0].title.clone();
     let source = ings
         .iter()
