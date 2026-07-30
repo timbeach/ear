@@ -10,6 +10,10 @@ pub struct Config {
     pub kokoro_voice: String,
     pub default_speed: f64,
     pub max_sessions: usize,
+    /// rsync destination for `ear-cli ship` (e.g. "vultr:/var/www/ear-shelf")
+    pub ship_remote: String,
+    /// public base URL the shipped shelf is served from
+    pub ship_url: String,
 }
 
 impl Default for Config {
@@ -20,6 +24,8 @@ impl Default for Config {
             kokoro_voice: "bm_lewis".into(),
             default_speed: 1.0,
             max_sessions: 20,
+            ship_remote: String::new(),
+            ship_url: String::new(),
         }
     }
 }

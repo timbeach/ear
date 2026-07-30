@@ -8,5 +8,6 @@ pub mod mpv;
 pub mod play;
 pub mod session;
 pub mod shelf;
+pub mod ship;
 pub mod status;
 pub mod wav;
