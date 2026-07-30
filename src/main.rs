@@ -4,7 +4,7 @@ use ear::engine::Tier;
 use ear::ingest::{self, Source};
 use ear::mpv::Mpv;
 use ear::play::{self, SpeakOpts};
-use ear::{config, doctor, shelf, status};
+use ear::{config, doctor, shelf, ship, status};
 use std::io::IsTerminal;
 
 #[derive(Parser)]
@@ -64,6 +64,8 @@ enum Cmd {
     Play { n: usize },
     /// Remove shelf item N (deletes its audio + sidecar)
     Rm { n: usize },
+    /// Publish the shelf as a private podcast feed (rsync + RSS)
+    Ship,
     /// List or fetch shelf items from another machine over ssh
     Pull {
         /// ssh host (as in ~/.ssh/config)
@@ -153,6 +155,7 @@ fn main() -> Result<()> {
             println!("removed: {title}");
             Ok(())
         }
+        Some(Cmd::Ship) => ship::ship(&base, &cfg),
         Some(Cmd::Pull { host, items }) => shelf::pull(&base, &host, &items),
         Some(Cmd::Desk) => {
             // sibling binary first (same install dir), PATH as fallback;

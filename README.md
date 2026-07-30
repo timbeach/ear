@@ -37,6 +37,7 @@ ear-cli ls && ear-cli play 1
 ear-cli rm 2                       # remove shelf item 2 (audio + sidecar)
 ear-cli pull framework             # list a housemate's shelf over ssh
 ear-cli pull framework 1 3         # fetch items 1 and 3 (ogg + reader sidecar)
+ear-cli ship                       # publish shelf as a private podcast feed
 ear                                # open the desk GUI
 ear-cli status --short             # dwmblocks-friendly one-liner
 ```
