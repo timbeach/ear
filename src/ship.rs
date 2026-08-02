@@ -37,9 +37,26 @@ fn hms(secs: f64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
+/// Insert "user:pass@" into an https/http URL.
+pub fn with_auth(url: &str, auth: &str) -> String {
+    if auth.is_empty() {
+        return url.to_string();
+    }
+    match url.split_once("://") {
+        Some((scheme, rest)) => format!("{scheme}://{auth}@{rest}"),
+        None => url.to_string(),
+    }
+}
+
 /// Minimal valid RSS 2.0 podcast feed. `base_url` is where the oggs live
-/// (no trailing slash).
-pub fn build_feed(channel_title: &str, base_url: &str, items: &[FeedItem]) -> String {
+/// (no trailing slash); `enclosure_base` is the same but possibly carrying
+/// basic-auth credentials so players can stream the audio.
+pub fn build_feed(
+    channel_title: &str,
+    base_url: &str,
+    enclosure_base: &str,
+    items: &[FeedItem],
+) -> String {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:itunes=\"http://www.itunes.com/dtds/podcast-1.0.dtd\">\n<channel>\n",
     );
@@ -52,7 +69,7 @@ pub fn build_feed(channel_title: &str, base_url: &str, items: &[FeedItem]) -> St
         out.push_str(&format!("<guid isPermaLink=\"false\">ear-shelf-{}</guid>\n", xml_escape(&it.slug)));
         out.push_str(&format!(
             "<enclosure url=\"{}/{}.ogg\" length=\"{}\" type=\"audio/ogg\"/>\n",
-            xml_escape(base_url),
+            xml_escape(enclosure_base),
             xml_escape(&it.slug),
             it.bytes
         ));
@@ -122,7 +139,9 @@ pub fn ship(base: &Path, cfg: &Config) -> Result<()> {
     if items.is_empty() {
         bail!("shelf is empty — nothing to ship");
     }
-    let feed = build_feed("ear shelf", cfg.ship_url.trim_end_matches('/'), &items);
+    let url_base = cfg.ship_url.trim_end_matches('/');
+    let enclosure_base = with_auth(url_base, &cfg.ship_auth);
+    let feed = build_feed("ear shelf", url_base, &enclosure_base, &items);
     let shelf_dir = base.join("shelf");
     std::fs::write(shelf_dir.join("feed.xml"), feed).context("writing feed.xml")?;
 
@@ -140,7 +159,7 @@ pub fn ship(base: &Path, cfg: &Config) -> Result<()> {
     }
     // dismissed markers may linger locally; they're excluded, not errors
     println!("shipped {} item(s)", items.len());
-    println!("podcast feed: {}/feed.xml", cfg.ship_url.trim_end_matches('/'));
+    println!("subscribe in your podcast app: {}/feed.xml", with_auth(url_base, &cfg.ship_auth));
     Ok(())
 }
 
@@ -154,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn feed_has_escaped_items_and_enclosures() {
+    fn feed_has_escaped_items_and_authed_enclosures() {
         let items = vec![FeedItem {
             slug: "a-b".into(),
             title: "Journal of Consciousness & Research".into(),
@@ -163,11 +182,19 @@ mod tests {
             pub_epoch: 0,
             description: "First paragraph.".into(),
         }];
-        let xml = build_feed("ear shelf", "https://x.com/shelf", &items);
+        let base = "https://x.com/shelf";
+        let xml = build_feed("ear shelf", base, &with_auth(base, "ear:pw"), &items);
         assert!(xml.contains("Journal of Consciousness &amp; Research"));
-        assert!(xml.contains("enclosure url=\"https://x.com/shelf/a-b.ogg\" length=\"1234\""));
+        assert!(xml.contains("enclosure url=\"https://ear:pw@x.com/shelf/a-b.ogg\" length=\"1234\""));
+        assert!(xml.contains("<link>https://x.com/shelf</link>"));
         assert!(xml.contains("<itunes:duration>1:02:05</itunes:duration>"));
         assert!(xml.contains("<guid isPermaLink=\"false\">ear-shelf-a-b</guid>"));
+    }
+
+    #[test]
+    fn with_auth_inserts_and_passes_through() {
+        assert_eq!(with_auth("https://x.com/s", "u:p"), "https://u:p@x.com/s");
+        assert_eq!(with_auth("https://x.com/s", ""), "https://x.com/s");
     }
 
     #[test]

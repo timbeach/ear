@@ -14,6 +14,10 @@ pub struct Config {
     pub ship_remote: String,
     /// public base URL the shipped shelf is served from
     pub ship_url: String,
+    /// "user:password" for the feed's basic auth; embedded into episode URLs
+    /// so podcast apps can stream them (the feed itself is behind the same
+    /// auth, so the credentials never travel in the clear beyond it)
+    pub ship_auth: String,
 }
 
 impl Default for Config {
@@ -26,6 +30,7 @@ impl Default for Config {
             max_sessions: 20,
             ship_remote: String::new(),
             ship_url: String::new(),
+            ship_auth: String::new(),
         }
     }
 }
