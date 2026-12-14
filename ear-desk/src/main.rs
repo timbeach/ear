@@ -10,7 +10,7 @@ mod theme;
 
 use ear::config::{self, Config};
 use ear::mpv::Mpv;
-use notices::{plain_error, Notice, NoticeAction, Notices};
+use notices::{plain_error, plain_error_at, Notice, NoticeAction, Notices};
 use player::PlayerEvent;
 use poll::{Poller, World};
 use prefs::Prefs;
@@ -59,11 +59,10 @@ struct Desk {
     capture_text: String,
     capture_path: String,
     /// What the desk has to tell the user, shown just above the player.
-    notices: Notices,
+    /// Each carries the job its Try again runs, if it has one.
+    notices: Notices<Job>,
     /// The frame time notices were last aged at, in seconds.
     notice_clock: Option<f64>,
-    /// The job behind the last error that offers Try again.
-    retry: Option<Job>,
     rm_armed: Option<(String, Instant)>,
     setup_ok: bool,
     setup_running: bool,
@@ -99,7 +98,6 @@ impl Desk {
             capture_path: String::new(),
             notices: Notices::default(),
             notice_clock: None,
-            retry: None,
             rm_armed: None,
             setup_ok: ear::engine::engine_available(&base),
             setup_running: false,
@@ -133,15 +131,18 @@ impl Desk {
         }
     }
 
-    /// Shows a notice. A Try again with no job to run again loses the button.
+    /// Shows a notice. A Try again keeps the job it runs; with no job to
+    /// run again it loses the button.
     fn notify(&mut self, mut n: Notice, job: Option<Job>) {
-        if n.action == Some(NoticeAction::TryAgain) {
-            match job {
-                Some(j) => self.retry = Some(j),
-                None => n.action = None,
+        match job {
+            Some(j) if n.action == Some(NoticeAction::TryAgain) => self.notices.push_with(n, j),
+            _ => {
+                if n.action == Some(NoticeAction::TryAgain) {
+                    n.action = None;
+                }
+                self.notices.push(n);
             }
         }
-        self.notices.push(n);
     }
 
     /// Shows an engine error in plain words.
@@ -150,12 +151,12 @@ impl Desk {
     }
 
     /// Carries out the button pressed on a notice.
-    fn notice_action(&mut self, a: NoticeAction) {
+    fn notice_action(&mut self, a: NoticeAction, job: Option<Job>) {
         match a {
             // Nothing can be undone yet; removing gains an Undo later.
             NoticeAction::Undo => {}
             NoticeAction::TryAgain => {
-                if let Some(job) = self.retry.take() {
+                if let Some(job) = job {
                     self.run(job);
                 }
             }
@@ -418,7 +419,9 @@ impl Desk {
             for arg in &inputs {
                 match ear::ingest::ingest(&ear::ingest::classify(arg)) {
                     Ok(i) => ings.push(i),
-                    Err(e) => return Some(plain_error(&format!("{e:#}"), Some(&input_name(arg)))),
+                    Err(e) => {
+                        return Some(plain_error_at(&format!("{e:#}"), Some(&input_name(arg)), Some(arg)))
+                    }
                 }
             }
             let title = ings.first().map(|i| data::display_title(&i.title)).unwrap_or_default();
@@ -431,8 +434,9 @@ impl Desk {
                 Ok(()) if to_shelf => Some(saving_notice(&title)),
                 Ok(()) => None,
                 Err(e) => {
-                    let name = inputs.first().map(|a| input_name(a));
-                    Some(plain_error(&format!("{e:#}"), name.as_deref()))
+                    let first = inputs.first().map(String::as_str);
+                    let name = first.map(input_name);
+                    Some(plain_error_at(&format!("{e:#}"), name.as_deref(), first))
                 }
             }
         });
@@ -608,7 +612,8 @@ impl Desk {
         let tokens = theme::Tokens::of(self.prefs.look);
         let anchor = player_rect.union(capture_rect);
         if let Some(a) = self.notices.show(ctx, anchor, &tokens, &self.prefs) {
-            self.notice_action(a);
+            let job = self.notices.acted_job();
+            self.notice_action(a, job);
         }
     }
 }

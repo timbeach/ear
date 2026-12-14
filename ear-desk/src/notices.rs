@@ -69,13 +69,25 @@ pub fn action_label(a: &NoticeAction) -> &'static str {
 /// Plain words, and a next step where there is one, for an engine error.
 /// Matches `raw` case-insensitively; the first rule that matches wins.
 pub fn plain_error(raw: &str, subject: Option<&str>) -> Notice {
-    let low = raw.to_lowercase();
+    plain_error_at(raw, subject, None)
+}
+
+/// Like [`plain_error`], where the caller also has the full path or link
+/// the subject names. Before matching, the path and the subject are taken
+/// out of the text, so words inside a file name or link cannot pick the
+/// rule. Details keep the raw text as it was.
+pub fn plain_error_at(raw: &str, subject: Option<&str>, path: Option<&str>) -> Notice {
+    let mut low = raw.to_lowercase();
+    for name in [path, subject].into_iter().flatten() {
+        low = without_name(&low, &name.to_lowercase());
+    }
     let has = |needles: &[&str]| needles.iter().any(|n| low.contains(n));
     let copy = |cmd: &str| Some(NoticeAction::CopyCommand(cmd.to_string()));
-    // "reading " names a file the engine could not read, except where it
+    // "reading " names the file the caller tried to open, except where it
     // names the player, the voice helper, the clipboard or standard input.
-    let file_read = has(&["reading "])
-        && !has(&["reading mpv", "reading kokoro", "reading x11", "reading stdin"]);
+    let file_read = subject.filter(|_| {
+        has(&["reading "]) && !has(&["reading mpv", "reading kokoro", "reading x11", "reading stdin"])
+    });
     let (text, action) = if has(&["no tts engine", "kokoro venv"]) {
         ("ear needs its voices first.".to_string(), Some(NoticeAction::DownloadVoices))
     } else if has(&["mpv not found"]) {
@@ -100,12 +112,14 @@ pub fn plain_error(raw: &str, subject: Option<&str>) -> Notice {
         ("That link doesn't look right. Check it and try again.".into(), None)
     } else if has(&["nothing to speak"]) {
         ("There was no text in that to read.".into(), None)
-    } else if file_read {
-        let text = match subject {
-            Some(s) => format!("Couldn't open {s}. Check the name, or use Open a file."),
-            None => "Couldn't find that file.".into(),
-        };
-        (text, Some(NoticeAction::OpenFile))
+    } else if let Some(s) = file_read {
+        (format!("Couldn't open {s}. Check the name, or use Open a file."), Some(NoticeAction::OpenFile))
+    } else if has(&["piper not found"]) {
+        ("The quick voice isn't installed.".into(), None)
+    } else if has(&["ffmpeg concat failed"]) {
+        ("Couldn't save that to the shelf. Try again.".into(), Some(NoticeAction::TryAgain))
+    } else if has(&["no resume point", "nothing to resume", "session is not active", "no render marker", "manifest"]) {
+        ("That item isn't available any more.".into(), None)
     } else if has(&["kokoro", "piper"]) {
         ("The voice stopped unexpectedly. Try again.".into(), Some(NoticeAction::TryAgain))
     } else if has(&["mpv", "nothing playing"]) {
@@ -120,6 +134,28 @@ pub fn plain_error(raw: &str, subject: Option<&str>) -> Notice {
         ("Something went wrong.".into(), None)
     };
     Notice { detail: Some(raw.to_string()), action, ..Notice::error(text) }
+}
+
+/// `text` without each whole occurrence of `name`: one with no letter or
+/// digit right before or after it, so a short name leaves words intact.
+fn without_name(text: &str, name: &str) -> String {
+    if name.is_empty() {
+        return text.to_string();
+    }
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(name) {
+        let end = i + name.len();
+        let whole = !word(rest[..i].chars().next_back()) && !word(rest[end..].chars().next());
+        out.push_str(&rest[..i]);
+        if !whole {
+            out.push_str(name);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Points between the notice and the top of its anchor.
@@ -139,26 +175,58 @@ const MAX_W: f32 = 760.0;
 const RADIUS: u8 = 10;
 const FONT_PT: f32 = 15.0;
 
-/// The notices waiting to be seen, one shown at a time.
-#[derive(Default)]
-pub struct Notices {
+/// A notice and the job its Try again runs, if it has one.
+struct Entry<J> {
+    notice: Notice,
+    job: Option<J>,
+}
+
+/// The notices waiting to be seen, one shown at a time. `J` is the job a
+/// notice's Try again runs; it travels with its notice.
+pub struct Notices<J = ()> {
     /// The notice showing and how long it has shown, in seconds.
-    shown: Option<(Notice, f32)>,
-    queue: VecDeque<Notice>,
+    shown: Option<(Entry<J>, f32)>,
+    queue: VecDeque<Entry<J>>,
     /// Undo notices that went before their time; the next tick reports them.
     gone: Vec<Notice>,
     /// The notice last drawn, kept while it fades out.
     drawn: Option<Notice>,
+    /// The job of the notice whose action was pressed last.
+    acted: Option<J>,
 }
 
-impl Notices {
+impl<J> Default for Notices<J> {
+    fn default() -> Self {
+        Notices { shown: None, queue: VecDeque::new(), gone: Vec::new(), drawn: None, acted: None }
+    }
+}
+
+impl<J> Notices<J> {
     pub fn push(&mut self, n: Notice) {
+        self.push_entry(Entry { notice: n, job: None });
+    }
+
+    /// Pushes a notice with the job its Try again runs.
+    pub fn push_with(&mut self, n: Notice, job: J) {
+        self.push_entry(Entry { notice: n, job: Some(job) });
+    }
+
+    fn push_entry(&mut self, e: Entry<J>) {
+        let same = |o: &Entry<J>| o.notice.tone == e.notice.tone && o.notice.text == e.notice.text;
+        if self.shown.as_ref().is_some_and(|(s, _)| same(s)) || self.queue.back().is_some_and(same) {
+            return;
+        }
         match &self.shown {
-            None => self.shown = Some((n, 0.0)),
-            Some((cur, _)) if cur.tone == Tone::Error => self.queue.push_back(n),
+            None => self.shown = Some((e, 0.0)),
+            Some((cur, _)) if cur.notice.tone == Tone::Error => {
+                // Plain information would be stale once the error is closed.
+                if e.notice.tone == Tone::Error || e.notice.action.is_some() {
+                    self.queue.push_back(e);
+                }
+            }
             Some(_) => {
-                if let Some((old, _)) = self.shown.replace((n, 0.0)) {
-                    self.went_early(old);
+                if let Some((old, _)) = self.shown.replace((e, 0.0)) {
+                    self.went_early(old.notice);
                 }
             }
         }
@@ -166,15 +234,29 @@ impl Notices {
 
     #[cfg_attr(not(test), expect(dead_code, reason = "the window reads the notice through show"))]
     pub fn current(&self) -> Option<&Notice> {
-        self.shown.as_ref().map(|(n, _)| n)
+        self.shown.as_ref().map(|(e, _)| &e.notice)
     }
 
-    /// Closes the notice showing and shows the next one.
+    /// Closes the notice showing, with its job, and shows the next one.
     pub fn dismiss(&mut self) {
         if let Some((old, _)) = self.shown.take() {
-            self.went_early(old);
+            self.went_early(old.notice);
         }
         self.next();
+    }
+
+    /// What pressing the showing notice's action does: closes it and
+    /// returns its action with its own job. An Undo pressed is not an expiry.
+    pub fn take_action(&mut self) -> Option<(NoticeAction, Option<J>)> {
+        self.shown.as_ref()?.0.notice.action.as_ref()?;
+        let (e, _) = self.shown.take()?;
+        self.next();
+        e.notice.action.map(|a| (a, e.job))
+    }
+
+    /// The job of the notice whose action `show` returned last.
+    pub fn acted_job(&mut self) -> Option<J> {
+        self.acted.take()
     }
 
     /// Ages the notice showing by `dt` seconds. Returns the notices that
@@ -182,7 +264,7 @@ impl Notices {
     pub fn tick(&mut self, dt: f32) -> Vec<Notice> {
         let mut out = std::mem::take(&mut self.gone);
         let due = match &mut self.shown {
-            Some((n, age)) => match n.secs {
+            Some((e, age)) => match e.notice.secs {
                 Some(secs) => {
                     *age += dt;
                     *age >= secs
@@ -192,14 +274,14 @@ impl Notices {
             None => false,
         };
         if due {
-            out.extend(self.shown.take().map(|(n, _)| n));
+            out.extend(self.shown.take().map(|(e, _)| e.notice));
             self.next();
         }
         out
     }
 
     fn next(&mut self) {
-        self.shown = self.queue.pop_front().map(|n| (n, 0.0));
+        self.shown = self.queue.pop_front().map(|e| (e, 0.0));
     }
 
     /// An Undo notice closed before its time still counts as expired.
@@ -221,16 +303,15 @@ impl Notices {
         let id = Id::unique("ear_notice");
         let live = self.shown.is_some();
         let fade_out = prefs.motion.dur(0.12);
-        if let Some((n, age)) = &self.shown {
-            if self.drawn.as_ref() != Some(n) {
-                self.drawn = Some(n.clone());
+        if let Some((e, age)) = &self.shown {
+            if self.drawn.as_ref() != Some(&e.notice) {
+                self.drawn = Some(e.notice.clone());
             }
             // An idle desk draws no frames: wake it once when the notice is
-            // due to go, and once when its fade has ended.
-            if let Some(secs) = n.secs {
+            // due to go. The fade out then repaints by itself as it animates.
+            if let Some(secs) = e.notice.secs {
                 let left = (secs - age).max(0.0) + 0.02;
                 ctx.request_repaint_after(Duration::from_secs_f32(left));
-                ctx.request_repaint_after(Duration::from_secs_f32(left + fade_out));
             }
         }
         let fade = if live { prefs.motion.dur(0.18) } else { fade_out };
@@ -243,10 +324,9 @@ impl Notices {
         let click = draw(ctx, id, &notice, anchor, alpha, live, t);
         match click {
             Some(Click::Action) => {
-                // The action replaces closing: an Undo pressed is not an expiry.
-                self.shown = None;
-                self.next();
-                notice.action
+                let (action, job) = self.take_action()?;
+                self.acted = job;
+                Some(action)
             }
             Some(Click::Close) => {
                 self.dismiss();
@@ -419,7 +499,7 @@ mod tests {
 
     #[test]
     fn info_fades_error_stays_and_queues() {
-        let mut n = Notices::default();
+        let mut n: Notices = Notices::default();
         n.push(Notice::info("one"));
         n.push(Notice::info("two"));
         assert_eq!(n.current().unwrap().text, "two", "a newer info replaces an info");
@@ -428,7 +508,7 @@ mod tests {
         assert!(n.current().is_none());
 
         n.push(Notice::error("bad"));
-        n.push(Notice::info("later"));
+        n.push(Notice::with_undo("later"));
         n.tick(60.0);
         assert_eq!(n.current().unwrap().text, "bad", "errors do not expire");
         n.dismiss();
@@ -437,7 +517,7 @@ mod tests {
 
     #[test]
     fn a_replaced_undo_counts_as_expired() {
-        let mut n = Notices::default();
+        let mut n: Notices = Notices::default();
         n.push(Notice::with_undo("Removed A."));
         n.push(Notice::error("bad"));
         let gone = n.tick(0.0);
@@ -452,8 +532,88 @@ mod tests {
                    "Couldn't read the clipboard. Copy the text again and retry.");
         assert_eq!(plain_error("reading mpv reply: broken pipe", None).text,
                    "The player had a problem. Try pressing play again.");
-        assert_eq!(plain_error("reading /tmp/gone.txt: No such file", None).text, "Couldn't find that file.");
+        assert_eq!(plain_error("reading /tmp/gone.txt: No such file", None).text, "Something went wrong.");
         assert_eq!(plain_error("kokoro synth failed: oom", None).action, Some(NoticeAction::TryAgain));
+    }
+
+    #[test]
+    fn names_cannot_pick_the_row_and_reading_needs_a_subject() {
+        let e = plain_error_at("reading /x/fetching-notes.txt: No such file", Some("fetching-notes.txt"),
+                               Some("/x/fetching-notes.txt"));
+        assert_eq!(e.text, "Couldn't open fetching-notes.txt. Check the name, or use Open a file.");
+        assert_eq!(e.detail.as_deref(), Some("reading /x/fetching-notes.txt: No such file"));
+        let e = plain_error("reading /x/fetching-notes.txt: No such file", Some("fetching-notes.txt"));
+        assert_eq!(e.action, Some(NoticeAction::OpenFile));
+        // a short name takes nothing out of the words around it
+        assert_eq!(plain_error("reading /x/a: No such file", Some("a")).text,
+                   "Couldn't open a. Check the name, or use Open a file.");
+        let gone = "That item isn't available any more.";
+        assert_eq!(plain_error("reading /home/u/.local/share/ear/sessions/s1/manifest.json", None).text, gone);
+    }
+
+    #[test]
+    fn rows_for_missing_items_and_installs() {
+        let gone = "That item isn't available any more.";
+        for raw in ["nothing to resume", "no resume point for that session", "session is not active",
+                    "no render marker for 'a-b'", "parsing manifest: eof"] {
+            let e = plain_error(raw, None);
+            assert_eq!(e.text, gone, "{raw}");
+            assert_eq!(e.action, None, "{raw}");
+        }
+        let p = plain_error("piper not found, install: pipx install piper-tts", None);
+        assert_eq!(p.text, "The quick voice isn't installed.");
+        assert_eq!(p.action, None);
+        let f = plain_error("ffmpeg concat failed: exit 1", None);
+        assert_eq!(f.text, "Couldn't save that to the shelf. Try again.");
+        assert_eq!(f.action, Some(NoticeAction::TryAgain));
+    }
+
+    #[test]
+    fn each_try_again_runs_its_own_job() {
+        let mut n: Notices<u32> = Notices::default();
+        let again = |t: &str| Notice { action: Some(NoticeAction::TryAgain), ..Notice::error(t) };
+        n.push_with(again("A failed."), 1);
+        n.push_with(again("B failed."), 2);
+        assert_eq!(n.take_action(), Some((NoticeAction::TryAgain, Some(1))));
+        assert_eq!(n.current().unwrap().text, "B failed.");
+        assert_eq!(n.take_action(), Some((NoticeAction::TryAgain, Some(2))));
+        assert!(n.current().is_none());
+
+        // dismissing drops a notice's job with it
+        n.push_with(again("A failed."), 1);
+        n.push_with(again("B failed."), 2);
+        n.dismiss();
+        assert_eq!(n.take_action(), Some((NoticeAction::TryAgain, Some(2))));
+    }
+
+    #[test]
+    fn duplicates_do_not_stack() {
+        let mut n: Notices = Notices::default();
+        n.push(Notice::error("bad"));
+        n.push(Notice::error("bad"));
+        n.push(Notice::error("worse"));
+        n.push(Notice::error("worse"));
+        n.dismiss();
+        assert_eq!(n.current().unwrap().text, "worse");
+        n.dismiss();
+        assert!(n.current().is_none(), "one of each");
+
+        n.push(Notice::info("hi"));
+        n.tick(3.0);
+        n.push(Notice::info("hi"));
+        assert_eq!(n.tick(2.5).len(), 1, "the same info did not start over");
+    }
+
+    #[test]
+    fn plain_info_behind_an_error_is_dropped_but_undo_queues() {
+        let mut n: Notices = Notices::default();
+        n.push(Notice::error("bad"));
+        n.push(Notice::info("stale"));
+        n.push(Notice::with_undo("Removed A."));
+        n.dismiss();
+        assert_eq!(n.current().unwrap().text, "Removed A.");
+        n.dismiss();
+        assert!(n.current().is_none());
     }
 
     #[test]
