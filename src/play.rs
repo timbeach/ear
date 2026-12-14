@@ -21,24 +21,40 @@ pub fn run_session(
     title: &str,
     source: &str,
 ) -> Result<String> {
-    let m = session::new_session_kinds(
-        base, title, source, engine.name(), engine.voice(), paras, kinds,
-    )?;
-    let mut st = session::load_state(base);
-    st.active_session = Some(m.id.clone());
-    st.active_offset = 0;
-    session::save_state(base, &st)?;
+    let m = start_session(base, engine, paras, kinds, title, source)?;
     synth_tail(base, mpv, engine, &m, 0, true)?;
     Ok(m.id)
 }
 
-fn is_active(base: &Path, id: &str) -> bool {
-    session::load_state(base).active_session.as_deref() == Some(id)
+/// Create a session for `paras` and make it the active item.
+fn start_session(
+    base: &Path,
+    engine: &dyn Synth,
+    paras: &[String],
+    kinds: &[ParaKind],
+    title: &str,
+    source: &str,
+) -> Result<session::Manifest> {
+    let m = session::new_session_kinds(
+        base, title, source, engine.name(), engine.voice(), paras, kinds,
+    )?;
+    let mut st = session::load_state(base);
+    session::activate(&mut st, Some(m.id.clone()), None);
+    st.active_offset = 0;
+    session::save_state(base, &st)?;
+    Ok(m)
+}
+
+/// True while `id` is still the active session of the same activation.
+fn still_current(base: &Path, id: &str, activation: u64) -> bool {
+    let st = session::load_state(base);
+    st.activation == activation && st.active_session.as_deref() == Some(id)
 }
 
 /// Synthesise chunks `from..` of `m` and feed them to the player. Returns
-/// quietly as soon as `m` is no longer the active session, so a replaced or
-/// stopped item neither keeps synthesising nor appends to the new one.
+/// quietly as soon as the activation it started under is over (another item,
+/// a stop, or a new start of this same session), so a replaced loop neither
+/// keeps synthesising nor appends to the playlist of what replaced it.
 pub fn synth_tail(
     base: &Path,
     mpv: &Mpv,
@@ -47,24 +63,45 @@ pub fn synth_tail(
     from: usize,
     replace_first: bool,
 ) -> Result<()> {
+    let activation = session::load_state(base).activation;
     for i in from..m.chunks.len() {
-        if !is_active(base, &m.id) {
+        if !still_current(base, &m.id, activation) {
             return Ok(());
         }
         let wav = m.chunk_path(base, i);
         if !wav.exists() {
-            engine.synth_chunk(&m.chunks[i], &wav)?;
+            synth_into_place(engine, &m.chunks[i], &wav)?;
         }
         // Durations are a convenience for time-left; never stop speaking over them.
         if let Ok(secs) = crate::wav::wav_duration_secs(&wav) {
             let _ = session::record_duration(base, m, i, secs);
         }
-        if !is_active(base, &m.id) {
+        if !still_current(base, &m.id, activation) {
             return Ok(());
         }
         let mode = if i == from && replace_first { "replace" } else { "append-play" };
         mpv.loadfile(&wav, mode)?;
     }
+    Ok(())
+}
+
+/// Synthesise `text` into a file in the session's `.partial` folder and move
+/// it to `wav` only once the engine succeeds, so a chunk cut short by a kill
+/// never sits at `wav` looking finished. The temporary file keeps its `.wav`
+/// name because the kokoro helper picks the audio format from the extension;
+/// being in a subfolder is what keeps it from counting as a chunk.
+fn synth_into_place(engine: &mut dyn Synth, text: &str, wav: &Path) -> Result<()> {
+    let (Some(dir), Some(name)) = (wav.parent(), wav.file_name()) else {
+        bail!("bad chunk path {}", wav.display());
+    };
+    let partial_dir = dir.join(".partial");
+    std::fs::create_dir_all(&partial_dir)?;
+    let partial = partial_dir.join(name);
+    if let Err(e) = engine.synth_chunk(text, &partial) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    std::fs::rename(&partial, wav)?;
     Ok(())
 }
 
@@ -86,19 +123,36 @@ pub fn stop_at(base: &Path, mpv: &Mpv) -> Result<()> {
 /// Forget the active item (session and shelf) in the saved state.
 fn clear_active(base: &Path) -> Result<()> {
     let mut st = session::load_state(base);
-    st.active_session = None;
-    st.active_shelf = None;
+    session::activate(&mut st, None, None);
     session::save_state(base, &st)
 }
 
 /// Toggle pause. When that leaves the player paused, save the place so a
-/// paused item is never lost.
+/// paused item is never lost; when it leaves a session playing, drop that
+/// session's saved place, which playing on makes stale.
 pub fn toggle(base: &Path) -> Result<()> {
     let mpv = Mpv::connect()?;
     mpv.toggle()?;
-    let paused = mpv.get_prop("pause").ok().and_then(|v| v.as_bool()).unwrap_or(false);
+    match mpv.get_prop("pause").ok().and_then(|v| v.as_bool()) {
+        Some(paused) => after_toggle(base, &mpv, paused),
+        None => Ok(()),
+    }
+}
+
+/// The state change after a pause toggle. `mpv` is only used when paused.
+/// Shelf positions are kept on unpause.
+fn after_toggle(base: &Path, mpv: &Mpv, paused: bool) -> Result<()> {
     if paused {
-        save_position(base, &mpv)?;
+        return save_position(base, mpv);
+    }
+    let mut st = session::load_state(base);
+    let Some(id) = st.active_session.clone() else {
+        return Ok(());
+    };
+    let before = st.resume.len();
+    st.resume.retain(|r| r.session != id);
+    if st.resume.len() != before {
+        session::save_state(base, &st)?;
     }
     Ok(())
 }
@@ -106,13 +160,14 @@ pub fn toggle(base: &Path) -> Result<()> {
 /// The active item played to its end: forget its place and the active ids.
 pub fn mark_finished(base: &Path) -> Result<()> {
     let mut st = session::load_state(base);
-    if let Some(slug) = st.active_shelf.take() {
+    if let Some(slug) = st.active_shelf.clone() {
         st.shelf_resume.remove(&slug);
         st.shelf_resume_at.remove(&slug);
     }
-    if let Some(id) = st.active_session.take() {
+    if let Some(id) = st.active_session.clone() {
         st.resume.retain(|r| r.session != id);
     }
+    session::activate(&mut st, None, None);
     session::save_state(base, &st)
 }
 
@@ -130,7 +185,9 @@ pub fn restore_resume(base: &Path, rp: ResumePoint) -> Result<()> {
 pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
     save_position(base, mpv)?;
     let mut st = session::load_state(base);
-    if st.active_shelf.take().is_some() {
+    if st.active_shelf.is_some() {
+        let s = st.active_session.clone();
+        session::activate(&mut st, s, None);
         session::save_state(base, &st)?;
     }
     Ok(())
@@ -156,7 +213,7 @@ pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
         return Ok(());
     };
     let Ok(m) = session::load_manifest(base, &active) else {
-        st.active_session = None;
+        session::activate(&mut st, None, None);
         return session::save_state(base, &st);
     };
     if m.engine != "kokoro" {
@@ -208,6 +265,12 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
 
     let mpv = Mpv::connect_or_spawn()?;
     let _ = save_interrupt_resume(base, &mpv);
+    // Retire whatever was playing before touching the player, so its loop
+    // stops instead of feeding the new playlist.
+    let mut st = session::load_state(base);
+    session::activate(&mut st, None, None);
+    session::save_state(base, &st)?;
+    let mut ours = st.activation;
     let _ = mpv.stop();
     let _ = mpv.set_speed(cfg.default_speed);
     let _ = mpv.unpause();
@@ -219,8 +282,17 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
         }
         Tier::Rich => {
             let mut kokoro = engine::kokoro_engine(cfg, voice);
-            match run_session(base, &mpv, &mut kokoro, &paras, &kinds, &title, &source) {
-                Ok(_) => Ok(()),
+            let tried = start_session(base, &kokoro, &paras, &kinds, &title, &source).and_then(|m| {
+                ours = session::load_state(base).activation;
+                synth_tail(base, &mpv, &mut kokoro, &m, 0, true)
+            });
+            match tried {
+                Ok(()) => Ok(()),
+                // Something else was started meanwhile: leave it alone.
+                Err(e) if session::load_state(base).activation != ours => {
+                    eprintln!("ear-cli: kokoro failed ({e}); not falling back, another item is playing");
+                    Ok(())
+                }
                 Err(e) => {
                     eprintln!("ear-cli: kokoro failed ({e}); falling back to piper");
                     let mut piper = engine::piper_engine(cfg, None);
@@ -235,13 +307,19 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
 
 pub fn resume(base: &Path, cfg: &Config) -> Result<()> {
     let st = session::load_state(base);
-    let Some(rp) = st.resume.last().cloned() else {
+    let Some(rp) = latest_resume(&st).cloned() else {
         bail!("nothing to resume");
     };
     if let Some(from) = resume_session(base, cfg, &rp.session)? {
         continue_session(base, cfg, &rp.session, from)?;
     }
     Ok(())
+}
+
+/// The most recently saved resume point; on equal times, the later one in the list.
+fn latest_resume(st: &session::State) -> Option<&ResumePoint> {
+    // max_by_key returns the last of equal maxima.
+    st.resume.iter().max_by_key(|r| r.saved_at)
 }
 
 /// Resume a saved point: play the chunks that already exist. Returns the
@@ -258,11 +336,24 @@ fn resume_session_at(
     mpv: &Mpv,
     session_id: &str,
 ) -> Result<Option<usize>> {
-    let mut st = session::load_state(base);
-    let Some(rp) = st.resume.iter().find(|r| r.session == session_id).cloned() else {
+    // Read the point before saving the interrupted item, which may be this
+    // same session and would overwrite it.
+    let Some(rp) = session::load_state(base)
+        .resume
+        .iter()
+        .find(|r| r.session == session_id)
+        .cloned()
+    else {
         bail!("no resume point for that session");
     };
     let m = session::load_manifest(base, &rp.session)?;
+    let _ = save_interrupt_resume(base, mpv);
+    // Switch the active item before touching the player, so the old item's
+    // loop stops instead of appending to the resumed playlist.
+    let mut st = session::load_state(base);
+    session::activate(&mut st, Some(rp.session.clone()), None);
+    st.active_offset = rp.chunk_idx;
+    session::save_state(base, &st)?;
     let _ = mpv.stop();
     let _ = mpv.set_speed(cfg.default_speed);
     let _ = mpv.unpause();
@@ -275,10 +366,14 @@ fn resume_session_at(
     if next > rp.chunk_idx && rp.secs > 1.0 {
         let _ = mpv.seek_absolute(rp.secs);
     }
-    st.active_session = Some(rp.session.clone());
-    st.active_shelf = None;
-    st.active_offset = rp.chunk_idx;
+    // Once audio is playing, the point is redundant. With nothing loaded yet,
+    // keep the point resumed from (not one the interrupt may have saved), so
+    // a failed or killed continue_session loses nothing.
+    let mut st = session::load_state(base);
     st.resume.retain(|r| r.session != rp.session);
+    if next == rp.chunk_idx {
+        st.resume.push(rp.clone());
+    }
     session::save_state(base, &st)?;
     println!("resuming: {} (paragraph {})", rp.title, rp.chunk_idx + 1);
     Ok((next < m.chunks.len()).then_some(next))
@@ -288,14 +383,27 @@ fn resume_session_at(
 /// Blocking; pair it with `resume_session`.
 pub fn continue_session(base: &Path, cfg: &Config, session_id: &str, from: usize) -> Result<()> {
     let m = session::load_manifest(base, session_id)?;
-    let resumed_at = session::load_state(base).active_offset;
     let mpv = Mpv::connect_or_spawn()?;
     let mut engine: Box<dyn Synth> = if m.engine == "piper" {
         Box::new(engine::piper_engine(cfg, Some(&m.voice)))
     } else {
         Box::new(engine::kokoro_engine(cfg, Some(&m.voice)))
     };
-    synth_tail(base, &mpv, engine.as_mut(), &m, from, from == resumed_at)
+    continue_session_at(base, &mpv, engine.as_mut(), &m, from)
+}
+
+/// `continue_session` with the player and engine given. When nothing was
+/// loaded by the resume (`from` is the resumed paragraph), the first chunk
+/// replaces the playlist; otherwise it is appended after what is there.
+fn continue_session_at(
+    base: &Path,
+    mpv: &Mpv,
+    engine: &mut dyn Synth,
+    m: &session::Manifest,
+    from: usize,
+) -> Result<()> {
+    let resumed_at = session::load_state(base).active_offset;
+    synth_tail(base, mpv, engine, m, from, from == resumed_at)
 }
 
 /// Drop a saved resume point. The session it pointed at becomes eligible for
@@ -407,6 +515,9 @@ mod tests {
         let m = session_with_resume(dir.path(), &[], 2);
         let out = resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
         assert_eq!(out, Some(2));
+        let st = session::load_state(dir.path());
+        assert_eq!(st.resume.len(), 1, "nothing is playing yet, so the place is kept");
+        assert_eq!(st.resume[0].chunk_idx, 2);
     }
 
     #[test]
@@ -466,7 +577,7 @@ mod tests {
             self.n += 1;
             crate::engine::write_silence_wav(out, 0.05)?;
             let mut st = session::load_state(&self.base);
-            st.active_session = Some("someone-else".into());
+            session::activate(&mut st, Some("someone-else".into()), None);
             session::save_state(&self.base, &st)
         }
     }
@@ -674,5 +785,215 @@ mod tests {
         session::save_state(dir.path(), &st).unwrap();
         save_interrupt_resume(dir.path(), &mpv).unwrap();
         assert!(session::load_state(dir.path()).resume.is_empty());
+    }
+
+    /// Synth that, during its first chunk, starts the same session again (as
+    /// a resume of it would).
+    struct Restart { base: std::path::PathBuf, id: String, n: usize }
+    impl Synth for Restart {
+        fn name(&self) -> &'static str { "kokoro" }
+        fn voice(&self) -> &str { "v" }
+        fn synth_chunk(&mut self, _t: &str, out: &Path) -> Result<()> {
+            self.n += 1;
+            crate::engine::write_silence_wav(out, 0.05)?;
+            let mut st = session::load_state(&self.base);
+            session::activate(&mut st, Some(self.id.clone()), None);
+            session::save_state(&self.base, &st)
+        }
+    }
+
+    #[test]
+    fn a_restart_of_the_same_session_stops_the_old_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let chunks: Vec<String> = (0..3).map(|i| format!("p{i}")).collect();
+        let m = session::new_session(dir.path(), "T", "s", "kokoro", "v", &chunks).unwrap();
+        let mut st = session::load_state(dir.path());
+        session::activate(&mut st, Some(m.id.clone()), None);
+        session::save_state(dir.path(), &st).unwrap();
+        let mut eng = Restart { base: dir.path().into(), id: m.id.clone(), n: 0 };
+        synth_tail(dir.path(), &Mpv::at(sock), &mut eng, &m, 0, true).unwrap();
+        assert_eq!(eng.n, 1, "the old loop synthesised only the chunk it was in");
+        assert!(rx.try_recv().is_err(), "the old loop loaded nothing");
+    }
+
+    /// Synth that leaves a partial file at the path it was given and fails,
+    /// as a kill or crash halfway through a chunk would.
+    struct CutShort { paths: Vec<std::path::PathBuf> }
+    impl Synth for CutShort {
+        fn name(&self) -> &'static str { "kokoro" }
+        fn voice(&self) -> &str { "v" }
+        fn synth_chunk(&mut self, _t: &str, out: &Path) -> Result<()> {
+            self.paths.push(out.to_path_buf());
+            std::fs::write(out, b"RIFF half a chunk")?;
+            bail!("killed")
+        }
+    }
+
+    #[test]
+    fn a_chunk_cut_short_is_not_kept_as_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let m = session::new_session(dir.path(), "T", "s", "kokoro", "v", &["a".into()]).unwrap();
+        let mut st = session::load_state(dir.path());
+        session::activate(&mut st, Some(m.id.clone()), None);
+        session::save_state(dir.path(), &st).unwrap();
+        let mut eng = CutShort { paths: vec![] };
+        assert!(synth_tail(dir.path(), &Mpv::at(sock), &mut eng, &m, 0, true).is_err());
+        assert!(!m.chunk_path(dir.path(), 0).exists(), "the partial file is not the chunk");
+        assert_ne!(eng.paths[0], m.chunk_path(dir.path(), 0));
+        // A finished chunk still lands at its own path.
+        let mut fake = FakeSynth::new();
+        let sock2 = dir.path().join("mpv2.sock");
+        let _rx2 = fake_mpv(&sock2);
+        synth_tail(dir.path(), &Mpv::at(sock2), &mut fake, &m, 0, true).unwrap();
+        assert!(m.chunk_path(dir.path(), 0).exists());
+        assert!(crate::wav::wav_duration_secs(&m.chunk_path(dir.path(), 0)).is_ok());
+    }
+
+    /// Fake mpv that reports, for each command, the active session saved in
+    /// `base`'s state at the moment the command arrived.
+    fn fake_mpv_seeing_state(sock: &Path, base: &Path) -> mpsc::Receiver<(String, Option<String>)> {
+        let (tx, rx) = mpsc::channel();
+        let listener = UnixListener::bind(sock).unwrap();
+        let base = base.to_path_buf();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                    let active = session::load_state(&base).active_session;
+                    tx.send((line.trim().to_string(), active)).unwrap();
+                    let mut s = stream;
+                    s.write_all(b"{\"error\":\"success\",\"data\":null}\n").unwrap();
+                }
+            }
+        });
+        rx
+    }
+
+    #[test]
+    fn resume_takes_over_from_a_shelf_item_before_touching_the_player() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv_seeing_state(&sock, dir.path());
+        let m = session_with_resume(dir.path(), &[0, 1], 0);
+        let mut st = session::load_state(dir.path());
+        session::activate(&mut st, None, Some("book".into()));
+        session::save_state(dir.path(), &st).unwrap();
+        let before = st.activation;
+        resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
+        let st = session::load_state(dir.path());
+        assert!(st.active_shelf.is_none());
+        assert_eq!(st.active_session.as_deref(), Some(m.id.as_str()));
+        assert_ne!(st.activation, before);
+        let seen: Vec<(String, Option<String>)> = rx.try_iter().collect();
+        let first_change = seen.iter().position(|(c, _)| c.contains("\"stop\"") || c.contains("loadfile"))
+            .expect("the player was stopped or loaded");
+        for (cmd, active) in &seen[first_change..] {
+            assert_eq!(active.as_deref(), Some(m.id.as_str()), "{cmd} sent before the switch");
+        }
+    }
+
+    #[test]
+    fn resume_keeps_the_place_it_resumes_from_when_nothing_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        fake_mpv_with_props(&sock); // the session is playing at playlist-pos 2
+        let m = session_with_resume(dir.path(), &[], 1);
+        let mut st = session::load_state(dir.path());
+        session::activate(&mut st, Some(m.id.clone()), None);
+        session::save_state(dir.path(), &st).unwrap();
+        assert_eq!(resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap(), Some(1));
+        let st = session::load_state(dir.path());
+        assert_eq!(st.resume.len(), 1);
+        assert_eq!(st.resume[0].chunk_idx, 1, "the point resumed from, not the interrupted one");
+        assert_eq!(st.active_offset, 1);
+    }
+
+    #[test]
+    fn unpausing_a_session_drops_its_saved_place_and_pausing_saves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        fake_mpv_with_props(&sock);
+        let mpv = Mpv::at(sock);
+        let chunks: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let m = session::new_session(dir.path(), "T", "s", "kokoro", "v", &chunks).unwrap();
+        let mut st = session::load_state(dir.path());
+        session::activate(&mut st, Some(m.id.clone()), None);
+        st.resume.push(ResumePoint { session: "other".into(), chunk_idx: 1, secs: 0.0,
+            title: "O".into(), saved_at: 1 });
+        session::save_state(dir.path(), &st).unwrap();
+
+        after_toggle(dir.path(), &mpv, true).unwrap();
+        let st = session::load_state(dir.path());
+        assert!(st.resume.iter().any(|r| r.session == m.id && r.chunk_idx == 2));
+
+        after_toggle(dir.path(), &mpv, false).unwrap();
+        let st = session::load_state(dir.path());
+        assert!(!st.resume.iter().any(|r| r.session == m.id), "playing again: the pause point goes");
+        assert_eq!(st.resume.len(), 1, "other sessions keep their place");
+    }
+
+    #[test]
+    fn unpausing_a_shelf_item_keeps_its_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = session::load_state(dir.path());
+        session::activate(&mut st, None, Some("book".into()));
+        st.shelf_resume.insert("book".into(), 42.0);
+        st.shelf_resume_at.insert("book".into(), 5);
+        session::save_state(dir.path(), &st).unwrap();
+        // No player needed when unpausing.
+        after_toggle(dir.path(), &Mpv::at(dir.path().join("none.sock")), false).unwrap();
+        let st = session::load_state(dir.path());
+        assert_eq!(st.shelf_resume["book"], 42.0);
+        assert_eq!(st.shelf_resume_at["book"], 5);
+    }
+
+    #[test]
+    fn resume_picks_the_most_recently_saved_point() {
+        let rp = |s: &str, at| ResumePoint { session: s.into(), chunk_idx: 0, secs: 0.0,
+            title: "T".into(), saved_at: at };
+        let mut st = session::State::default();
+        assert!(latest_resume(&st).is_none());
+        st.resume = vec![rp("new", 200), rp("old", 100)];
+        assert_eq!(latest_resume(&st).unwrap().session, "new");
+        st.resume = vec![rp("first", 100), rp("second", 100)];
+        assert_eq!(latest_resume(&st).unwrap().session, "second", "ties go to the later one");
+    }
+
+    #[test]
+    fn continuing_after_a_resume_with_no_audio_replaces_the_playlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let m = session_with_resume(dir.path(), &[], 2);
+        let from = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap().unwrap();
+        let _: Vec<String> = rx.try_iter().collect();
+        continue_session_at(dir.path(), &mpv, &mut FakeSynth::new(), &m, from).unwrap();
+        let loads: Vec<String> = rx.try_iter().filter(|c| c.contains("loadfile")).collect();
+        assert_eq!(loads.len(), 3);
+        assert!(loads[0].contains("\"replace\""), "{}", loads[0]);
+        assert!(loads[1].contains("append-play"));
+    }
+
+    #[test]
+    fn continuing_after_a_resume_that_loaded_audio_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let m = session_with_resume(dir.path(), &[0, 1, 2], 1);
+        let from = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap().unwrap();
+        assert_eq!(from, 3);
+        let _: Vec<String> = rx.try_iter().collect();
+        continue_session_at(dir.path(), &mpv, &mut FakeSynth::new(), &m, from).unwrap();
+        let loads: Vec<String> = rx.try_iter().filter(|c| c.contains("loadfile")).collect();
+        assert_eq!(loads.len(), 2);
+        assert!(loads.iter().all(|c| c.contains("append-play") && !c.contains("\"replace\"")));
     }
 }

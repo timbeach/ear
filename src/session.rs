@@ -71,6 +71,19 @@ pub struct State {
     pub shelf_resume_at: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
     pub resume: Vec<ResumePoint>,
+    /// Goes up by one every time the active item changes (or is cleared), so a
+    /// synthesis loop can tell that the item it was started for was replaced,
+    /// even by a new start of the same session.
+    #[serde(default)]
+    pub activation: u64,
+}
+
+/// Make `session` / `shelf` the active item (both `None` clears it) and
+/// count a new activation. Every change of the active item goes through here.
+pub fn activate(st: &mut State, session: Option<String>, shelf: Option<String>) {
+    st.active_session = session;
+    st.active_shelf = shelf;
+    st.activation = st.activation.wrapping_add(1);
 }
 
 pub(crate) fn now_epoch() -> u64 {
@@ -140,10 +153,31 @@ pub fn load_state(base: &Path) -> State {
         .unwrap_or_default()
 }
 
+/// Write `state.json` through a temporary file and a rename, so a reader in
+/// another process never sees a half-written file.
 pub fn save_state(base: &Path, st: &State) -> Result<()> {
     std::fs::create_dir_all(base).context("creating data dir")?;
     let json = serde_json::to_string_pretty(st)?;
-    std::fs::write(base.join("state.json"), json).context("writing state.json")
+    write_replacing(&base.join("state.json"), json.as_bytes())
+}
+
+/// Replace `path` with `contents` via a temporary file beside it, named for
+/// this process and call so concurrent writers never share one.
+pub(crate) fn write_replacing(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(|| format!("replacing {}", path.display()))
 }
 
 /// Record how long chunk `idx` plays for, in `durations.json` (a JSON array of
@@ -275,6 +309,7 @@ mod tests {
             active_shelf: None,
             shelf_resume: Default::default(),
             shelf_resume_at: Default::default(),
+            activation: 0,
             resume: vec![ResumePoint {
                 session: "x".into(),
                 chunk_idx: 2,
@@ -290,6 +325,42 @@ mod tests {
     }
 
     #[test]
+    fn save_state_round_trips_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = State::default();
+        activate(&mut st, Some("s1".into()), None);
+        st.resume.push(ResumePoint { session: "s1".into(), chunk_idx: 4, secs: 2.0,
+            title: "T".into(), saved_at: 9 });
+        save_state(dir.path(), &st).unwrap();
+        save_state(dir.path(), &st).unwrap(); // replacing an existing file too
+        let back = load_state(dir.path());
+        assert_eq!(back.active_session.as_deref(), Some("s1"));
+        assert_eq!(back.activation, st.activation);
+        assert_eq!(back.resume, st.resume);
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["state.json"]);
+    }
+
+    #[test]
+    fn activate_sets_the_item_and_counts_every_change() {
+        let mut st = State::default();
+        activate(&mut st, Some("s1".into()), None);
+        assert_eq!((st.active_session.as_deref(), st.activation), (Some("s1"), 1));
+        activate(&mut st, Some("s1".into()), None); // same session again still counts
+        assert_eq!(st.activation, 2);
+        activate(&mut st, None, Some("book".into()));
+        assert_eq!((st.active_session.as_deref(), st.active_shelf.as_deref()), (None, Some("book")));
+        activate(&mut st, None, None);
+        assert!(st.active_session.is_none() && st.active_shelf.is_none());
+        assert_eq!(st.activation, 4);
+        st.activation = u64::MAX;
+        activate(&mut st, None, None);
+        assert_eq!(st.activation, 0, "wraps instead of overflowing");
+    }
+
+    #[test]
     fn prune_keeps_protected_and_newest() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
@@ -302,6 +373,7 @@ mod tests {
             active_shelf: None,
             shelf_resume: Default::default(),
             shelf_resume_at: Default::default(),
+            activation: 0,
             resume: vec![ResumePoint {
                 session: "0000000000-s".into(),
                 chunk_idx: 0,

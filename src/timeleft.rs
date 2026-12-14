@@ -39,9 +39,12 @@ pub fn label(secs: f64) -> String {
     }
     if secs < 3600.0 {
         let n = ((secs / 60.0).round() as u64).max(1);
-        return format!("about {n} min left");
+        if n < 60 {
+            return format!("about {n} min left");
+        }
     }
-    let mins = (secs / 60.0) as u64;
+    // At least an hour, including the last half minute before it rounds up.
+    let mins = ((secs / 60.0) as u64).max(60);
     let (h, m) = (mins / 60, mins % 60 / 5 * 5);
     if m == 0 {
         format!("about {h} h left")
@@ -80,5 +83,7 @@ mod tests {
         assert_eq!(label(40.0 * 60.0), "about 40 min left");
         assert_eq!(label(6.0 * 3600.0 + 23.0 * 60.0), "about 6 h 20 min left");
         assert_eq!(label(2.0 * 3600.0 + 3.0 * 60.0), "about 2 h left");
+        assert_eq!(label(3590.0), "about 1 h left");
+        assert_eq!(label(3569.0), "about 59 min left");
     }
 }

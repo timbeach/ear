@@ -274,8 +274,7 @@ pub fn play_item(base: &Path, slug: &str) -> Result<()> {
     let mpv = Mpv::connect_or_spawn()?;
     let _ = crate::play::save_interrupt_resume(base, &mpv);
     let mut st = session::load_state(base);
-    st.active_session = None;
-    st.active_shelf = Some(slug.to_string());
+    session::activate(&mut st, None, Some(slug.to_string()));
     let duration = std::fs::read_to_string(ogg.with_extension("json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -322,7 +321,8 @@ pub fn remove_item(base: &Path, slug: &str) -> Result<String> {
         if let Ok(mpv) = Mpv::connect() {
             let _ = mpv.stop();
         }
-        st.active_shelf = None;
+        let s = st.active_session.clone();
+        session::activate(&mut st, s, None);
     }
     st.shelf_resume.remove(slug);
     st.shelf_resume_at.remove(slug);
@@ -344,7 +344,7 @@ pub fn rename_item(base: &Path, slug: &str, new_title: &str) -> Result<()> {
     let mut v: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     v["title"] = serde_json::Value::String(title.to_string());
-    std::fs::write(&path, v.to_string()).with_context(|| format!("writing {}", path.display()))
+    session::write_replacing(&path, v.to_string().as_bytes())
 }
 
 /// Like `remove_item`, but moves the files into `shelf/.trash/` so the
@@ -370,7 +370,8 @@ pub fn trash_item(base: &Path, slug: &str) -> Result<String> {
         if let Ok(mpv) = Mpv::connect() {
             let _ = mpv.stop();
         }
-        st.active_shelf = None;
+        let s = st.active_session.clone();
+        session::activate(&mut st, s, None);
         session::save_state(base, &st)?;
     }
     Ok(title)
@@ -656,6 +657,11 @@ mod tests {
         assert_eq!(v["duration"], 10.0);
         assert!(rename_item(dir.path(), "a", "   ").is_err());
         assert!(rename_item(dir.path(), "missing", "X").is_err());
+        let mut names: Vec<String> = std::fs::read_dir(shelf_dir(dir.path())).unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["a.json", "a.ogg"], "no temporary file left behind");
     }
 
     #[test]
@@ -695,6 +701,26 @@ mod tests {
         assert_eq!(ing.title, "Talk");
         assert_eq!(ing.paragraphs, vec!["H", "body"]);
         assert_eq!(ing.kinds, vec![session::ParaKind::Heading, session::ParaKind::Body]);
+    }
+
+    #[test]
+    fn removing_or_trashing_the_playing_item_counts_as_a_change_of_item() {
+        let dir = tempfile::tempdir().unwrap();
+        for (slug, trash) in [("a", false), ("b", true)] {
+            fake_item(dir.path(), slug, "X");
+            let mut st = session::load_state(dir.path());
+            session::activate(&mut st, None, Some(slug.into()));
+            session::save_state(dir.path(), &st).unwrap();
+            let before = st.activation;
+            if trash {
+                trash_item(dir.path(), slug).unwrap();
+            } else {
+                remove_item(dir.path(), slug).unwrap();
+            }
+            let st = session::load_state(dir.path());
+            assert!(st.active_shelf.is_none());
+            assert_eq!(st.activation, before.wrapping_add(1));
+        }
     }
 
     #[test]
