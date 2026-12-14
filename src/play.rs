@@ -31,6 +31,10 @@ pub fn run_session(
     for (i, p) in paras.iter().enumerate() {
         let wav = m.chunk_path(base, i);
         engine.synth_chunk(p, &wav)?;
+        // Durations are a convenience for time-left; never stop speaking over them.
+        if let Ok(secs) = crate::wav::wav_duration_secs(&wav) {
+            let _ = session::record_duration(base, &m, i, secs);
+        }
         mpv.loadfile(&wav, if i == 0 { "replace" } else { "append-play" })?;
     }
     Ok(m.id)
@@ -256,6 +260,8 @@ mod tests {
         let m = session::load_manifest(dir.path(), &id).unwrap();
         assert!(m.chunk_path(dir.path(), 0).exists());
         assert!(m.chunk_path(dir.path(), 1).exists());
+        let durs = session::load_durations(dir.path(), &m);
+        assert!(durs.iter().all(|d| d.is_some_and(|s| s > 0.0)));
         let c1 = rx.recv().unwrap();
         assert!(c1.contains("replace"));
         let c2 = rx.recv().unwrap();

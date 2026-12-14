@@ -10,4 +10,5 @@ pub mod session;
 pub mod shelf;
 pub mod ship;
 pub mod status;
+pub mod timeleft;
 pub mod wav;

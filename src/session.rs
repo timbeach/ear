@@ -139,6 +139,33 @@ pub fn save_state(base: &Path, st: &State) -> Result<()> {
     std::fs::write(base.join("state.json"), json).context("writing state.json")
 }
 
+/// Record how long chunk `idx` plays for, in `durations.json` (a JSON array of
+/// `number | null`, one entry per chunk). Written via a temporary file and a
+/// rename so a concurrent reader never sees a partial file.
+pub fn record_duration(base: &Path, m: &Manifest, idx: usize, secs: f64) -> Result<()> {
+    if idx >= m.chunks.len() {
+        anyhow::bail!("chunk index {idx} out of range");
+    }
+    let mut durs = load_durations(base, m);
+    durs[idx] = Some(secs);
+    let dir = m.dir(base);
+    let tmp = dir.join("durations.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(&durs)?).context("writing durations")?;
+    std::fs::rename(&tmp, dir.join("durations.json")).context("replacing durations.json")
+}
+
+/// Known chunk durations, always `m.chunks.len()` long. A missing or unreadable
+/// file means every duration is unknown.
+pub fn load_durations(base: &Path, m: &Manifest) -> Vec<Option<f64>> {
+    let mut durs: Vec<Option<f64>> =
+        std::fs::read_to_string(m.dir(base).join("durations.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+    durs.resize(m.chunks.len(), None);
+    durs
+}
+
 pub fn prune_sessions(base: &Path, keep: usize) -> Result<()> {
     let sessions_dir = base.join("sessions");
     if !sessions_dir.exists() {
@@ -194,6 +221,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn durations_round_trip_and_default_to_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = new_session(dir.path(), "T", "s", "kokoro", "v",
+            &["a".into(), "b".into(), "c".into()]).unwrap();
+        assert_eq!(load_durations(dir.path(), &m), vec![None, None, None]);
+        record_duration(dir.path(), &m, 1, 2.5).unwrap();
+        record_duration(dir.path(), &m, 0, 1.0).unwrap();
+        assert_eq!(load_durations(dir.path(), &m), vec![Some(1.0), Some(2.5), None]);
+        std::fs::write(m.dir(dir.path()).join("durations.json"), "not json").unwrap();
+        assert_eq!(load_durations(dir.path(), &m), vec![None, None, None]);
+    }
 
     #[test]
     fn session_roundtrip() {
