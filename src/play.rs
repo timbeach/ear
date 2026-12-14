@@ -202,11 +202,9 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
         .collect::<Vec<_>>()
         .join(", ");
     let total: usize = paras.iter().map(|p| p.chars().count()).sum();
-    let tier = engine::effective_tier(
-        pick_tier(total, cfg.threshold_chars, opts.force),
-        engine::piper_usable(cfg),
-        engine::kokoro_usable(base),
-    );
+    let wanted = pick_tier(total, cfg.threshold_chars, opts.force);
+    let tier = engine::effective_tier(wanted, engine::piper_usable(cfg), engine::kokoro_usable(base));
+    let voice = engine::voice_for(wanted, tier, opts.voice.as_deref());
 
     let mpv = Mpv::connect_or_spawn()?;
     let _ = save_interrupt_resume(base, &mpv);
@@ -216,11 +214,11 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
 
     let result = match tier {
         Tier::Fast => {
-            let mut piper = engine::piper_engine(cfg, opts.voice.as_deref());
+            let mut piper = engine::piper_engine(cfg, voice);
             run_session(base, &mpv, &mut piper, &paras, &kinds, &title, &source).map(|_| ())
         }
         Tier::Rich => {
-            let mut kokoro = engine::kokoro_engine(cfg, opts.voice.as_deref());
+            let mut kokoro = engine::kokoro_engine(cfg, voice);
             match run_session(base, &mpv, &mut kokoro, &paras, &kinds, &title, &source) {
                 Ok(_) => Ok(()),
                 Err(e) => {

@@ -82,6 +82,17 @@ pub fn effective_tier(wanted: Tier, piper_ok: bool, kokoro_ok: bool) -> Tier {
     }
 }
 
+/// A voice override belongs to the engine of the tier that was asked for.
+/// When a fallback switched engines, it is dropped so the substituted engine
+/// uses its configured default voice.
+pub fn voice_for<'a>(wanted: Tier, effective: Tier, voice: Option<&'a str>) -> Option<&'a str> {
+    if wanted == effective {
+        voice
+    } else {
+        None
+    }
+}
+
 pub struct Piper {
     pub model: PathBuf,
     pub voice_name: String,
@@ -322,6 +333,16 @@ mod tests {
         assert_eq!(effective_tier(Rich, true, false), Fast);
         assert_eq!(effective_tier(Rich, true, true), Rich);
         assert_eq!(effective_tier(Fast, false, false), Fast); // nothing usable: let the caller's error stand
+    }
+
+    #[test]
+    fn a_voice_override_does_not_follow_a_fallback() {
+        use Tier::*;
+        assert_eq!(voice_for(Fast, Fast, Some("x")), Some("x"));
+        assert_eq!(voice_for(Rich, Rich, Some("x")), Some("x"));
+        assert_eq!(voice_for(Fast, Rich, Some("x")), None);
+        assert_eq!(voice_for(Rich, Fast, Some("x")), None);
+        assert_eq!(voice_for(Fast, Fast, None), None);
     }
 
     #[test]
