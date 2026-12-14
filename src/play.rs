@@ -185,29 +185,41 @@ pub fn resume(base: &Path, cfg: &Config) -> Result<()> {
     let Some(rp) = st.resume.last().cloned() else {
         bail!("nothing to resume");
     };
-    resume_session(base, cfg, &rp.session)
+    if let Some(from) = resume_session(base, cfg, &rp.session)? {
+        continue_session(base, cfg, &rp.session, from)?;
+    }
+    Ok(())
 }
 
-pub fn resume_session(base: &Path, cfg: &Config, session_id: &str) -> Result<()> {
+/// Resume a saved point: play the chunks that already exist. Returns the
+/// first chunk index (at or after the saved paragraph) still lacking audio,
+/// or `None` when everything from the saved paragraph on exists.
+pub fn resume_session(base: &Path, cfg: &Config, session_id: &str) -> Result<Option<usize>> {
+    let mpv = Mpv::connect_or_spawn()?;
+    resume_session_at(base, cfg, &mpv, session_id)
+}
+
+fn resume_session_at(
+    base: &Path,
+    cfg: &Config,
+    mpv: &Mpv,
+    session_id: &str,
+) -> Result<Option<usize>> {
     let mut st = session::load_state(base);
     let Some(rp) = st.resume.iter().find(|r| r.session == session_id).cloned() else {
         bail!("no resume point for that session");
     };
     let m = session::load_manifest(base, &rp.session)?;
-    for i in rp.chunk_idx..m.chunks.len() {
-        if !m.chunk_path(base, i).exists() {
-            bail!("session audio pruned — chunks missing for {}", m.title);
-        }
-    }
-    let mpv = Mpv::connect_or_spawn()?;
     let _ = mpv.stop();
     let _ = mpv.set_speed(cfg.default_speed);
     let _ = mpv.unpause();
-    for i in rp.chunk_idx..m.chunks.len() {
-        let mode = if i == rp.chunk_idx { "replace" } else { "append" };
-        mpv.loadfile(&m.chunk_path(base, i), mode)?;
+    let mut next = rp.chunk_idx;
+    while next < m.chunks.len() && m.chunk_path(base, next).exists() {
+        let mode = if next == rp.chunk_idx { "replace" } else { "append" };
+        mpv.loadfile(&m.chunk_path(base, next), mode)?;
+        next += 1;
     }
-    if rp.secs > 1.0 {
+    if next > rp.chunk_idx && rp.secs > 1.0 {
         let _ = mpv.seek_absolute(rp.secs);
     }
     st.active_session = Some(rp.session.clone());
@@ -216,7 +228,21 @@ pub fn resume_session(base: &Path, cfg: &Config, session_id: &str) -> Result<()>
     st.resume.retain(|r| r.session != rp.session);
     session::save_state(base, &st)?;
     println!("resuming: {} (paragraph {})", rp.title, rp.chunk_idx + 1);
-    Ok(())
+    Ok((next < m.chunks.len()).then_some(next))
+}
+
+/// Synthesise and play the chunks of a resumed session from `from` on.
+/// Blocking; pair it with `resume_session`.
+pub fn continue_session(base: &Path, cfg: &Config, session_id: &str, from: usize) -> Result<()> {
+    let m = session::load_manifest(base, session_id)?;
+    let resumed_at = session::load_state(base).active_offset;
+    let mpv = Mpv::connect_or_spawn()?;
+    let mut engine: Box<dyn Synth> = if m.engine == "piper" {
+        Box::new(engine::piper_engine(cfg, Some(&m.voice)))
+    } else {
+        Box::new(engine::kokoro_engine(cfg, Some(&m.voice)))
+    };
+    synth_tail(base, &mpv, engine.as_mut(), &m, from, from == resumed_at)
 }
 
 /// Drop a saved resume point. The session it pointed at becomes eligible for
@@ -289,6 +315,68 @@ mod tests {
             }
         });
         rx
+    }
+
+    fn session_with_resume(dir: &Path, have_audio: &[usize], at: usize) -> session::Manifest {
+        let chunks: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let m = session::new_session(dir, "Book", "s", "kokoro", "v", &chunks).unwrap();
+        for i in have_audio {
+            crate::engine::write_silence_wav(&m.chunk_path(dir, *i), 0.05).unwrap();
+        }
+        let mut st = session::load_state(dir);
+        st.resume.push(ResumePoint { session: m.id.clone(), chunk_idx: at, secs: 0.0,
+            title: "Book".into() });
+        session::save_state(dir, &st).unwrap();
+        m
+    }
+
+    #[test]
+    fn resume_loads_what_exists_and_reports_first_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let m = session_with_resume(dir.path(), &[0, 1, 2], 1);
+        let out = resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
+        assert_eq!(out, Some(3));
+        let cmds: Vec<String> = rx.try_iter().collect();
+        assert_eq!(cmds.iter().filter(|c| c.contains("loadfile")).count(), 2); // chunks 1 and 2
+        let st = session::load_state(dir.path());
+        assert_eq!(st.active_session.as_deref(), Some(m.id.as_str()));
+        assert_eq!(st.active_offset, 1);
+        assert!(st.resume.is_empty());
+    }
+
+    #[test]
+    fn resume_with_no_audio_at_all_reports_the_saved_paragraph() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let m = session_with_resume(dir.path(), &[], 2);
+        let out = resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
+        assert_eq!(out, Some(2));
+    }
+
+    #[test]
+    fn resume_with_all_audio_reports_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let m = session_with_resume(dir.path(), &[0, 1, 2, 3, 4], 3);
+        assert_eq!(resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap(), None);
+    }
+
+    #[test]
+    fn synth_tail_fills_in_the_missing_chunks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let m = session_with_resume(dir.path(), &[0, 1, 2], 1);
+        let mut st = session::load_state(dir.path());
+        st.active_session = Some(m.id.clone());
+        session::save_state(dir.path(), &st).unwrap();
+        let mut fake = FakeSynth::new();
+        synth_tail(dir.path(), &Mpv::at(sock), &mut fake, &m, 3, false).unwrap();
+        assert_eq!(fake.texts, vec!["p3", "p4"]);
     }
 
     #[test]

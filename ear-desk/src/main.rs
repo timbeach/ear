@@ -185,6 +185,22 @@ impl Desk {
         });
     }
 
+    fn spawn_resume(&mut self, sid: String, title: String) {
+        let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
+        self.in_flight += 1;
+        self.set_status(format!("resuming {title}"));
+        std::thread::spawn(move || {
+            let r = ear::play::resume_session(&base, &cfg, &sid).and_then(|next| match next {
+                Some(from) => ear::play::continue_session(&base, &cfg, &sid, from),
+                None => Ok(()),
+            });
+            let _ = tx.send(match r {
+                Ok(()) => format!("ok: resumed {title}"),
+                Err(e) => format!("error: {e}"),
+            });
+        });
+    }
+
     fn spawn_inputs(&mut self, inputs: Vec<String>, to_shelf: bool) {
         let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
         self.in_flight += 1;
@@ -500,10 +516,7 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
             ui.horizontal(|ui| {
                 let label = format!("⏸ {title} ¶{}", idx + 1);
                 if left_title_button(ui, &label) {
-                    match ear::play::resume_session(&app.base, &app.cfg, &sid) {
-                        Ok(()) => app.set_status(format!("resumed {title}")),
-                        Err(e) => app.set_status(format!("{e}")),
-                    }
+                    app.spawn_resume(sid.clone(), title.clone());
                 }
                 let key = format!("resume:{sid}");
                 if armed_remove_button(ui, app, &key) {
