@@ -7,10 +7,11 @@ license = "MIT"
 
 [dependencies]
 ear = { path = ".." }
-eframe = "0.31"
+eframe = { version = "0.38", features = ["persistence"] }
 anyhow = "1"
 serde_json = "1"
-egui-file-dialog = "0.10"
+egui-file-dialog = "0.17"
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"

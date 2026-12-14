@@ -231,7 +231,8 @@ impl Desk {
 }
 
 impl eframe::App for Desk {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         self.refresh();
 
         // Ctrl+= / Ctrl+- / Ctrl+0: zoom the whole UI (fonts included).
@@ -253,23 +254,21 @@ impl eframe::App for Desk {
             ctx.set_zoom_factor(1.0);
         }
 
-        egui::TopBottomPanel::top("player").show(ctx, |ui| ui_player_bar(ui, self));
+        egui::Panel::top("player").show(ui, |ui| ui_player_bar(ui, self));
         if !self.setup_ok {
-            egui::TopBottomPanel::top("setup_banner").show(ctx, |ui| ui_setup_banner(ui, self));
+            egui::Panel::top("setup_banner").show(ui, |ui| ui_setup_banner(ui, self));
         }
-        egui::TopBottomPanel::bottom("status")
-            .show(ctx, |ui| ui.label(egui::RichText::new(&self.status).weak()));
-        egui::TopBottomPanel::bottom("capture").show(ctx, |ui| ui_capture(ui, self));
-        egui::SidePanel::left("library")
-            .default_width(260.0)
-            .width_range(120.0..=600.0)
-            .show(ctx, |ui| ui_library(ui, self));
-        egui::CentralPanel::default().show(ctx, |ui| ui_reader(ui, self));
+        egui::Panel::bottom("status")
+            .show(ui, |ui| ui.label(egui::RichText::new(&self.status).weak()));
+        egui::Panel::bottom("capture").show(ui, |ui| ui_capture(ui, self));
+        egui::Panel::left("library")
+            .default_size(260.0)
+            .size_range(120.0..=600.0)
+            .show(ui, |ui| ui_library(ui, self));
+        egui::CentralPanel::default().show(ui, |ui| ui_reader(ui, self));
 
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
-            if let Some(p) = f.path {
-                self.spawn_inputs(vec![p.display().to_string()], false);
-            }
+            self.spawn_inputs(vec![f.path().display().to_string()], false);
         }
 
         self.file_dialog.update(ctx);
@@ -384,7 +383,11 @@ fn ui_reader(ui: &mut egui::Ui, app: &mut Desk) {
         egui::FontFamily::Proportional
     };
     let mut clicked: Option<usize> = None;
-    let scrolled = ui.input(|i| i.raw_scroll_delta.y.abs() > 0.0);
+    let scrolled = ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(e, egui::Event::MouseWheel { delta, modifiers, .. } if delta.y != 0.0 && !modifiers.shift)
+        })
+    });
     if scrolled {
         app.follow = false;
     }
