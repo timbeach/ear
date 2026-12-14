@@ -134,6 +134,12 @@ fn read_x11(primary: bool) -> Result<String> {
     Ok(String::from_utf8_lossy(&val).into_owned())
 }
 
+/// The clipboard's text, as the `clip` command reads it. Can take up to two
+/// seconds when the clipboard's owner is slow to answer.
+pub fn clipboard_text() -> Result<String> {
+    read_x11(false)
+}
+
 pub fn ingest(src: &Source) -> Result<Ingested> {
     match src {
         Source::Stdin => {

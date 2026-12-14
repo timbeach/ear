@@ -3,12 +3,13 @@
 //! has changed; an idle desk draws no frames.
 
 use crate::data::{
-    current_paragraph, load_doc, scan_library_with, session_doc, snapshot, Library, ReaderDoc,
+    current_paragraph, display_title, load_doc, scan_library_with, session_doc, snapshot, Library, ReaderDoc,
     SidecarCache, Snapshot,
 };
 use ear::session::{self, Manifest};
 use eframe::egui;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +51,46 @@ pub fn phase(i: &PhaseIn) -> Phase {
     } else {
         Nothing
     }
+}
+
+/// Whether an active item with nothing loaded yet is still getting ready:
+/// its session was made moments ago, or a listen the desk started is under
+/// way. A shelf item has its audio already, and an item seen to the end stays
+/// ended.
+pub fn fresh(made_recently: bool, listen_in_flight: bool, is_session: bool, same_item: bool, was: Phase) -> bool {
+    (made_recently || (listen_in_flight && is_session)) && !(same_item && was == Phase::Ended)
+}
+
+/// "Set aside Title. It is under Continue." when the item that was in play
+/// is no longer loaded and a place in it was saved.
+#[cfg_attr(not(test), expect(dead_code, reason = "used once the desk watches the world for notices"))]
+pub fn set_aside(prev: &World, cur: &World) -> Option<String> {
+    let old = prev.doc.as_ref()?;
+    if !matches!(prev.phase, Phase::Preparing | Phase::Playing | Phase::Paused) {
+        return None;
+    }
+    if cur.doc.as_ref().is_some_and(|d| d.key == old.key) {
+        return None;
+    }
+    let st = &cur.snap.state;
+    let saved = if old.session {
+        st.resume.iter().any(|r| r.session == old.key)
+    } else {
+        st.shelf_resume.contains_key(&old.key)
+    };
+    saved.then(|| format!("Set aside {}. It is under Continue.", display_title(&old.title)))
+}
+
+/// "Title is on your shelf." for each render that was running and whose
+/// item is now on the shelf.
+#[cfg_attr(not(test), expect(dead_code, reason = "used once the desk watches the world for notices"))]
+pub fn renders_finished(prev: &Library, cur: &Library) -> Vec<String> {
+    prev.rendering
+        .iter()
+        .filter(|r| !r.stalled && !cur.rendering.iter().any(|c| c.slug == r.slug))
+        .filter_map(|r| cur.shelf.iter().find(|s| s.slug == r.slug))
+        .map(|s| format!("{} is on your shelf.", display_title(&s.title)))
+        .collect()
 }
 
 /// How long the poller sleeps between looks.
@@ -103,6 +144,8 @@ struct Wake {
 
 struct Shared {
     world: Mutex<Arc<World>>,
+    /// A listen the desk started is under way.
+    listen_in_flight: AtomicBool,
     wake: Mutex<Wake>,
     cv: Condvar,
 }
@@ -124,9 +167,10 @@ impl Poller {
     /// looking on a thread of its own.
     pub fn spawn(base: PathBuf, ctx: egui::Context) -> Poller {
         let mut looker = Looker::new(base);
-        let first = looker.look(&World::empty());
+        let first = looker.look(&World::empty(), false);
         let shared = Arc::new(Shared {
             world: Mutex::new(Arc::new(first)),
+            listen_in_flight: AtomicBool::new(false),
             wake: Mutex::new(Wake { nudged: false, stop: false }),
             cv: Condvar::new(),
         });
@@ -147,6 +191,13 @@ impl Poller {
 
     /// Look again now instead of at the next tick. Call after any action so
     /// the window reacts at once.
+    /// Tells the poller a listen the desk started is under way (or is over),
+    /// so an active session with nothing loaded yet reads as getting ready.
+    #[expect(dead_code, reason = "used once the desk submits from the composer")]
+    pub fn set_listen_in_flight(&self, on: bool) {
+        self.shared.listen_in_flight.store(on, Ordering::Relaxed);
+    }
+
     pub fn nudge(&self) {
         lock(&self.shared.wake).nudged = true;
         self.shared.cv.notify_one();
@@ -185,7 +236,7 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
                 looker.library_due = true;
             }
         }
-        let next = looker.look(&prev);
+        let next = looker.look(&prev, shared.listen_in_flight.load(Ordering::Relaxed));
         let repaint = worth_a_repaint(&prev, &next);
         *lock(&shared.world) = Arc::new(next);
         if repaint {
@@ -239,7 +290,7 @@ impl Looker {
         }
     }
 
-    fn look(&mut self, prev: &World) -> World {
+    fn look(&mut self, prev: &World, listen_in_flight: bool) -> World {
         let base = self.base.clone();
         let snap = snapshot(&base);
         let lib = match self.last_library {
@@ -271,9 +322,11 @@ impl Looker {
         } else {
             (Phase::Nothing, false)
         };
-        let fresh = self.manifest.as_ref().is_some_and(|m| {
+        let made_recently = self.manifest.as_ref().is_some_and(|m| {
             now_secs().saturating_sub(m.created_at) < FRESH_FOR_SECS
-        }) && !(same_item && was == Phase::Ended);
+        });
+        let is_session = st.active_session.is_some();
+        let fresh = fresh(made_recently, listen_in_flight, is_session, same_item, was);
         let phase = phase(&PhaseIn {
             has_active: key.is_some(),
             mpv_up: snap.mpv_up,
@@ -350,6 +403,71 @@ mod tests {
         // mpv not running at all, or it died mid-item
         assert_eq!(phase(&i(true, false, -1, false, Nothing, false, false)), Nothing);
         assert_eq!(phase(&i(true, false, -1, false, Playing, false, false)), Nothing);
+    }
+
+    fn doc(key: &str, title: &str, session: bool) -> Arc<ReaderDoc> {
+        Arc::new(ReaderDoc {
+            key: key.into(), title: title.into(), session,
+            texts: vec!["a".to_string()].into(), times: Vec::new(), kinds: Vec::new(),
+            chars: vec![1], durations: vec![None], total_secs: None, source: String::new(),
+        })
+    }
+
+    fn world(doc: Option<Arc<ReaderDoc>>, phase: Phase, state: ear::session::State) -> World {
+        World { snap: Snapshot::player_down(state), lib: Library::default(), doc, current: None, phase }
+    }
+
+    #[test]
+    fn set_aside_only_when_a_place_was_saved() {
+        use ear::session::{ResumePoint, State};
+        let old = world(Some(doc("s1", "deep_dive", true)), Phase::Playing, State::default());
+        let mut saved = State::default();
+        saved.resume.push(ResumePoint {
+            session: "s1".into(), chunk_idx: 4, secs: 2.0, title: "deep_dive".into(), saved_at: 1,
+        });
+        let new = world(Some(doc("s2", "other", true)), Phase::Preparing, saved.clone());
+        assert_eq!(set_aside(&old, &new).as_deref(), Some("Set aside deep dive. It is under Continue."));
+
+        let unsaved = world(Some(doc("s2", "other", true)), Phase::Preparing, State::default());
+        assert_eq!(set_aside(&old, &unsaved), None, "no saved position, nothing to say");
+
+        let same = world(Some(doc("s1", "deep_dive", true)), Phase::Playing, saved);
+        assert_eq!(set_aside(&old, &same), None, "the same item is still loaded");
+
+        // a shelf item keeps its place by slug
+        let shelf = world(Some(doc("book", "A Book", false)), Phase::Paused, State::default());
+        let mut kept = State::default();
+        kept.shelf_resume.insert("book".into(), 63.0);
+        let new = world(Some(doc("s3", "x", true)), Phase::Preparing, kept);
+        assert_eq!(set_aside(&shelf, &new).as_deref(), Some("Set aside A Book. It is under Continue."));
+    }
+
+    #[test]
+    fn a_listen_in_flight_keeps_a_session_getting_ready() {
+        // made long ago, nothing loaded: Nothing, unless a listen is under way
+        assert!(!fresh(false, false, true, false, Phase::Nothing));
+        assert!(fresh(false, true, true, false, Phase::Nothing));
+        // only a session can be waiting for audio, not a shelf item
+        assert!(!fresh(false, true, false, false, Phase::Nothing));
+        // an item seen to the end stays ended
+        assert!(!fresh(true, true, true, true, Phase::Ended));
+        assert!(fresh(true, false, true, false, Phase::Nothing));
+    }
+
+    #[test]
+    fn renders_finished_once_and_not_for_stalled_renders() {
+        use crate::data::{RenderJob, ShelfItem};
+        let job = |slug: &str, stalled: bool| RenderJob { slug: slug.into(), done: 1, total: 2, stalled, error: None };
+        let item = |slug: &str, title: &str| ShelfItem {
+            slug: slug.into(), title: title.into(), resume_secs: None, has_sidecar: true,
+            duration: None, created_at: 0, resume_at: 0,
+        };
+        let prev = Library { rendering: vec![job("a-b", false), job("dead", true)], ..Library::default() };
+        let cur = Library { shelf: vec![item("a-b", "a_b"), item("dead", "Dead")], ..Library::default() };
+        assert_eq!(renders_finished(&prev, &cur), vec!["a b is on your shelf.".to_string()]);
+        assert!(renders_finished(&cur, &cur).is_empty(), "said once");
+        let gone = Library::default();
+        assert!(renders_finished(&Library { rendering: vec![job("dead", true)], ..Library::default() }, &gone).is_empty());
     }
 
     #[test]

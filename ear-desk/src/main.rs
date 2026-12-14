@@ -1,3 +1,4 @@
+mod composer;
 mod data;
 mod follow;
 mod icons;
