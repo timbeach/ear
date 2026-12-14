@@ -1,13 +1,15 @@
 mod data;
+mod poll;
 mod prefs;
 mod theme;
 
-use data::{current_paragraph, load_doc, scan_library, snapshot, Library, ReaderDoc, Snapshot};
 use ear::config::{self, Config};
 use ear::mpv::Mpv;
+use poll::{Poller, World};
 use prefs::Prefs;
 use eframe::egui;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -31,7 +33,7 @@ fn main() -> eframe::Result {
             let prefs = saved.unwrap_or_default();
             theme::install_fonts(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, &theme::Tokens::of(prefs.look));
-            Ok(Box::new(Desk::new(prefs, first_run)))
+            Ok(Box::new(Desk::new(prefs, first_run, cc.egui_ctx.clone())))
         }),
     )
 }
@@ -39,12 +41,15 @@ fn main() -> eframe::Result {
 struct Desk {
     base: PathBuf,
     cfg: Config,
-    snap: Snapshot,
-    lib: Library,
-    last_lib_scan: Instant,
-    doc: Option<ReaderDoc>,
-    current: Option<usize>,
+    /// Reads the player and the data folder off the paint thread.
+    poller: Poller,
+    /// The poller's latest look, taken at the start of each frame.
+    world: Arc<World>,
+    /// The paragraph shown last frame, so the reader scrolls only when it moves.
     last_current: Option<usize>,
+    /// Wakes the window when a background job reports back.
+    ctx: egui::Context,
+    last_setup_check: Instant,
     follow: bool,
     capture_text: String,
     capture_path: String,
@@ -62,16 +67,16 @@ struct Desk {
 }
 
 impl Desk {
-    fn new(prefs: Prefs, first_run: bool) -> Self {
+    fn new(prefs: Prefs, first_run: bool, ctx: egui::Context) -> Self {
         let base = config::data_dir();
         let (bg_tx, bg_rx) = mpsc::channel();
+        let poller = Poller::spawn(base.clone(), ctx.clone());
         Desk {
-            snap: snapshot(&base),
-            lib: scan_library(&base),
-            last_lib_scan: Instant::now(),
-            doc: None,
-            current: None,
+            world: poller.world(),
+            poller,
             last_current: None,
+            ctx,
+            last_setup_check: Instant::now(),
             follow: true,
             capture_text: String::new(),
             capture_path: String::new(),
@@ -119,34 +124,23 @@ impl Desk {
             }
             Err(_) => self.set_status("nothing playing"),
         }
+        self.poller.nudge();
     }
 
+    /// Takes the poller's latest look and the reports of finished background jobs.
     fn refresh(&mut self) {
-        self.snap = snapshot(&self.base);
-        if self.last_lib_scan.elapsed() > Duration::from_secs(1) {
-            self.lib = scan_library(&self.base);
-            self.last_lib_scan = Instant::now();
-            if !self.setup_ok && !self.setup_running {
-                // catches the user running ear-cli setup in a terminal instead
+        self.world = self.poller.world();
+        if !self.setup_ok && !self.setup_running {
+            // catches the user running ear-cli setup in a terminal instead;
+            // at most once a second, and only while voices are missing
+            if self.last_setup_check.elapsed() >= Duration::from_secs(1) {
                 self.setup_ok = ear::engine::engine_available(&self.base);
+                self.last_setup_check = Instant::now();
+            }
+            if !self.setup_ok {
+                self.ctx.request_repaint_after(Duration::from_secs(1));
             }
         }
-        let key = self
-            .snap
-            .state
-            .active_session
-            .clone()
-            .or_else(|| self.snap.state.active_shelf.clone());
-        match (&self.doc, &key) {
-            (_, None) => self.doc = None,
-            (Some(d), Some(k)) if &d.key == k => {}
-            (_, Some(_)) => self.doc = load_doc(&self.base, &self.snap.state),
-        }
-        self.last_current = self.current;
-        self.current = match &self.doc {
-            Some(doc) => current_paragraph(&self.snap, doc),
-            None => None,
-        };
         while let Ok(msg) = self.bg_rx.try_recv() {
             if msg.starts_with("setup") {
                 self.setup_running = false;
@@ -155,11 +149,12 @@ impl Desk {
                 self.in_flight = self.in_flight.saturating_sub(1);
             }
             self.status = msg;
+            self.poller.nudge();
         }
     }
 
     fn seek_paragraph(&mut self, idx: usize) {
-        let Some(doc) = &self.doc else { return };
+        let Some(doc) = self.world.doc.clone() else { return };
         if doc.session {
             let m = match ear::session::load_manifest(&self.base, &doc.key) {
                 Ok(m) => m,
@@ -182,6 +177,7 @@ impl Desk {
 
     fn spawn_text(&mut self, text: String, to_shelf: bool) {
         let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
+        let ctx = self.ctx.clone();
         self.in_flight += 1;
         self.set_status(if to_shelf { "rendering to shelf…" } else { "synthesizing…" });
         std::thread::spawn(move || {
@@ -196,11 +192,13 @@ impl Desk {
                 Ok(()) => format!("ok: {title}"),
                 Err(e) => format!("error: {e}"),
             });
+            ctx.request_repaint();
         });
     }
 
     fn spawn_resume(&mut self, sid: String, title: String) {
         let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
+        let ctx = self.ctx.clone();
         self.in_flight += 1;
         self.set_status(format!("resuming {title}"));
         std::thread::spawn(move || {
@@ -212,11 +210,13 @@ impl Desk {
                 Ok(()) => format!("ok: resumed {title}"),
                 Err(e) => format!("error: {e}"),
             });
+            ctx.request_repaint();
         });
     }
 
     fn spawn_inputs(&mut self, inputs: Vec<String>, to_shelf: bool) {
         let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
+        let ctx = self.ctx.clone();
         self.in_flight += 1;
         self.set_status(if to_shelf { "rendering to shelf…" } else { "ingesting…" });
         std::thread::spawn(move || {
@@ -226,6 +226,7 @@ impl Desk {
                     Ok(i) => ings.push(i),
                     Err(e) => {
                         let _ = tx.send(format!("error: {arg}: {e}"));
+                        ctx.request_repaint();
                         return;
                     }
                 }
@@ -240,6 +241,7 @@ impl Desk {
                 Ok(()) => format!("ok: {desc}"),
                 Err(e) => format!("error: {e}"),
             });
+            ctx.request_repaint();
         });
     }
 }
@@ -276,7 +278,7 @@ impl eframe::App for Desk {
             self.capture_path = path.display().to_string();
         }
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        self.last_current = self.world.current;
     }
 }
 
@@ -295,6 +297,7 @@ fn ui_setup_banner(ui: &mut egui::Ui, app: &mut Desk) {
         } else if ui.button("Run setup now").clicked() {
             app.setup_running = true;
             let tx = app.bg_tx.clone();
+            let ctx = app.ctx.clone();
             std::thread::spawn(move || {
                 let exe = std::env::current_exe()
                     .ok()
@@ -310,6 +313,7 @@ fn ui_setup_banner(ui: &mut egui::Ui, app: &mut Desk) {
                     ),
                     Err(e) => format!("setup failed to launch: {e}"),
                 });
+                ctx.request_repaint();
             });
         }
     });
@@ -319,7 +323,8 @@ fn ui_player_bar(ui: &mut egui::Ui, app: &mut Desk) {
     // horizontal_wrapped: at high zoom the bar flows onto a second line
     // instead of pushing controls off the window edge.
     ui.horizontal_wrapped(|ui| {
-        let icon = if app.snap.paused || app.snap.pos < 0 { "▶" } else { "⏸" };
+        let world = app.world.clone();
+        let icon = if world.snap.paused || world.snap.pos < 0 { "▶" } else { "⏸" };
         if ui.button(icon).clicked() {
             app.mpv_do(|m| m.toggle());
         }
@@ -329,7 +334,7 @@ fn ui_player_bar(ui: &mut egui::Ui, app: &mut Desk) {
         if ui.button("⏭¶").clicked() {
             app.mpv_do(|m| m.next());
         }
-        match (&app.doc, app.current) {
+        match (&world.doc, world.current) {
             (Some(doc), cur) => {
                 ui.scope(|ui| {
                     ui.set_max_width(280.0);
@@ -345,14 +350,14 @@ fn ui_player_bar(ui: &mut egui::Ui, app: &mut Desk) {
             }
         }
         ui.separator();
-        let mut speed = app.snap.speed as f32;
+        let mut speed = world.snap.speed as f32;
         if ui
             .add(egui::Slider::new(&mut speed, 0.5..=3.0).text("speed"))
             .drag_stopped()
         {
             app.mpv_do(move |m| m.set_speed(speed as f64));
         }
-        let mut vol = app.snap.volume as f32;
+        let mut vol = world.snap.volume as f32;
         if ui
             .add(egui::Slider::new(&mut vol, 0.0..=130.0).text("vol"))
             .drag_stopped()
@@ -364,7 +369,8 @@ fn ui_player_bar(ui: &mut egui::Ui, app: &mut Desk) {
 }
 
 fn ui_reader(ui: &mut egui::Ui, app: &mut Desk) {
-    let Some(doc) = app.doc.as_ref() else {
+    let world = app.world.clone();
+    let Some(doc) = world.doc.as_ref() else {
         ui.centered_and_justified(|ui| {
             ui.label(
                 egui::RichText::new("nothing playing — capture below, or pick from the library")
@@ -373,9 +379,9 @@ fn ui_reader(ui: &mut egui::Ui, app: &mut Desk) {
         });
         return;
     };
-    let texts = doc.texts.clone();
-    let cur = app.current;
-    let moved = app.current != app.last_current;
+    let texts = Arc::clone(&doc.texts);
+    let cur = world.current;
+    let moved = world.current != app.last_current;
     let family = egui::FontFamily::Proportional;
     let mut clicked: Option<usize> = None;
     let scrolled = ui.input(|i| {
@@ -421,10 +427,11 @@ fn ui_reader(ui: &mut egui::Ui, app: &mut Desk) {
 
 fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
     ui.add_space(6.0);
+    let world = app.world.clone();
     egui::ScrollArea::vertical().show(ui, |ui| {
-        if !app.lib.rendering.is_empty() {
+        if !world.lib.rendering.is_empty() {
             ui.label(egui::RichText::new("RENDERING").small().strong());
-            let jobs: Vec<(String, usize, usize, bool, Option<String>)> = app
+            let jobs: Vec<(String, usize, usize, bool, Option<String>)> = world
                 .lib
                 .rendering
                 .iter()
@@ -446,14 +453,14 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
                                 Ok(()) => app.set_status(format!("retrying render: {slug}")),
                                 Err(e) => app.set_status(format!("{e}")),
                             }
-                            app.last_lib_scan = Instant::now() - Duration::from_secs(2);
+                            app.poller.nudge();
                         }
                         if ui.small_button("dismiss").clicked() {
                             match ear::shelf::dismiss_render(&app.base, &slug) {
                                 Ok(()) => app.set_status(format!("dismissed render: {slug}")),
                                 Err(e) => app.set_status(format!("{e}")),
                             }
-                            app.last_lib_scan = Instant::now() - Duration::from_secs(2);
+                            app.poller.nudge();
                         }
                     });
                 } else {
@@ -464,7 +471,7 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
             ui.separator();
         }
         ui.label(egui::RichText::new("SHELF").small().strong());
-        let items: Vec<(String, String, Option<f64>)> = app
+        let items: Vec<(String, String, Option<f64>)> = world
             .lib
             .shelf
             .iter()
@@ -486,13 +493,14 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
                         Ok(()) => app.set_status(format!("playing shelf: {slug}")),
                         Err(e) => app.set_status(format!("{e}")),
                     }
+                    app.poller.nudge();
                 }
                 let key = format!("shelf:{slug}");
                 if armed_remove_button(ui, app, &key) {
                     match ear::shelf::remove_item(&app.base, &slug) {
                         Ok(t) => {
                             app.set_status(format!("removed: {t}"));
-                            app.last_lib_scan = Instant::now() - Duration::from_secs(2);
+                            app.poller.nudge();
                         }
                         Err(e) => app.set_status(format!("{e}")),
                     }
@@ -501,7 +509,7 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
         }
         ui.separator();
         ui.label(egui::RichText::new("RESUME").small().strong());
-        let points: Vec<(String, String, usize)> = app
+        let points: Vec<(String, String, usize)> = world
             .lib
             .resume
             .iter()
@@ -521,7 +529,7 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
                     match ear::play::clear_resume(&app.base, &sid) {
                         Ok(()) => {
                             app.set_status(format!("cleared resume point: {title}"));
-                            app.last_lib_scan = Instant::now() - Duration::from_secs(2);
+                            app.poller.nudge();
                         }
                         Err(e) => app.set_status(format!("{e}")),
                     }
@@ -563,6 +571,8 @@ fn armed_remove_button(ui: &mut egui::Ui, app: &mut Desk, key: &str) -> bool {
             return true;
         }
         app.rm_armed = Some((key.to_string(), Instant::now()));
+        // Redraw once the arming lapses, so "sure?" does not linger.
+        ui.ctx().request_repaint_after(Duration::from_secs(3));
     }
     false
 }

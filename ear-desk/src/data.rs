@@ -1,16 +1,41 @@
 use ear::mpv::Mpv;
-use ear::session::{self, ResumePoint, State};
+use ear::session::{self, Manifest, ParaKind, ResumePoint, State};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 pub struct Snapshot {
     pub mpv_up: bool,
     pub pos: i64,
     pub count: i64,
     pub paused: bool,
+    /// mpv `idle-active`: the player is running but holds no file.
+    pub idle: bool,
     pub time_pos: f64,
+    /// Length of the current file in seconds; 0.0 when unknown.
+    pub duration: f64,
     pub speed: f64,
     pub volume: f64,
     pub state: State,
+}
+
+impl Snapshot {
+    /// What the desk sees when no player is running.
+    pub fn player_down(state: State) -> Snapshot {
+        Snapshot {
+            mpv_up: false,
+            pos: -1,
+            count: 0,
+            paused: false,
+            idle: true,
+            time_pos: 0.0,
+            duration: 0.0,
+            speed: 1.0,
+            volume: 100.0,
+            state,
+        }
+    }
 }
 
 pub fn snapshot(base: &Path) -> Snapshot {
@@ -19,30 +44,57 @@ pub fn snapshot(base: &Path) -> Snapshot {
         Ok(mpv) => {
             let gi = |n: &str| mpv.get_prop(n).ok().and_then(|v| v.as_i64());
             let gf = |n: &str| mpv.get_prop(n).ok().and_then(|v| v.as_f64());
+            let gb = |n: &str| mpv.get_prop(n).ok().and_then(|v| v.as_bool());
             Snapshot {
                 mpv_up: true,
                 pos: gi("playlist-pos").unwrap_or(-1),
                 count: gi("playlist-count").unwrap_or(0),
-                paused: mpv.get_prop("pause").ok().and_then(|v| v.as_bool()).unwrap_or(false),
+                paused: gb("pause").unwrap_or(false),
+                idle: gb("idle-active").unwrap_or(false),
                 time_pos: gf("time-pos").unwrap_or(0.0),
+                duration: gf("duration").unwrap_or(0.0),
                 speed: gf("speed").unwrap_or(1.0),
                 volume: gf("volume").unwrap_or(100.0),
                 state,
             }
         }
-        Err(_) => Snapshot {
-            mpv_up: false,
-            pos: -1,
-            count: 0,
-            paused: false,
-            time_pos: 0.0,
-            speed: 1.0,
-            volume: 100.0,
-            state,
-        },
+        Err(_) => Snapshot::player_down(state),
     }
 }
 
+/// A title as people should read it: a bare slug such as `dream_outline` or
+/// `deep-research` gets spaces back; any other title is only trimmed.
+#[cfg_attr(not(test), expect(dead_code, reason = "the views show titles through it in a later task"))]
+pub fn display_title(title: &str) -> String {
+    let t = title.trim();
+    if t.chars().any(char::is_whitespace) {
+        t.to_string()
+    } else {
+        t.replace(['-', '_'], " ")
+    }
+}
+
+/// What kind of thing an item was made from, in words for the reader.
+#[cfg_attr(not(test), expect(dead_code, reason = "the reader view shows it in a later task"))]
+pub fn source_label(source: &str, on_shelf: bool) -> &'static str {
+    if on_shelf {
+        return "Shelf";
+    }
+    let lower = source.trim().to_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        "Web page"
+    } else if lower.ends_with(".pdf") {
+        "PDF file"
+    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        "Markdown file"
+    } else if matches!(lower.as_str(), "desk paste" | "clipboard" | "selection" | "stdin") {
+        "Pasted text"
+    } else {
+        "Text file"
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct RenderJob {
     pub slug: String,
     pub done: usize,
@@ -62,13 +114,21 @@ fn worker_alive(session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, PartialEq)]
 pub struct ShelfItem {
     pub slug: String,
     pub title: String,
     pub resume_secs: Option<f64>,
     pub has_sidecar: bool,
+    /// Total length from the sidecar; None for sidecars written before 0.4.2.
+    pub duration: Option<f64>,
+    /// Epoch seconds the item was made; 0 when the sidecar does not say.
+    pub created_at: u64,
+    /// Epoch seconds the resume place was saved; 0 when there is none.
+    pub resume_at: u64,
 }
 
+#[derive(Clone, Default, PartialEq)]
 pub struct Library {
     pub rendering: Vec<RenderJob>,
     pub shelf: Vec<ShelfItem>,
@@ -89,8 +149,56 @@ fn count_wavs(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
+/// What the library list needs from one shelf sidecar.
+#[derive(Clone)]
+struct SidecarFacts {
+    title: Option<String>,
+    has_sidecar: bool,
+    duration: Option<f64>,
+    created_at: u64,
+}
+
+fn sidecar_facts(path: &Path) -> SidecarFacts {
+    let v: Option<serde_json::Value> = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let v = v.as_ref();
+    SidecarFacts {
+        title: v.and_then(|v| v["title"].as_str().map(String::from)),
+        has_sidecar: v.map(|v| v["paragraphs"].is_array()).unwrap_or(false),
+        duration: v.and_then(|v| v["duration"].as_f64()),
+        created_at: v.and_then(|v| v["created_at"].as_u64()).unwrap_or(0),
+    }
+}
+
+/// Sidecars already read, keyed by path and checked against size and
+/// modification time, so a library scan parses only files that changed.
+/// Some sidecars hold whole books, and the poller scans every second.
+#[derive(Default)]
+pub struct SidecarCache(HashMap<PathBuf, (Option<(SystemTime, u64)>, SidecarFacts)>);
+
+impl SidecarCache {
+    fn facts(&mut self, path: &Path) -> SidecarFacts {
+        let stamp = std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        match self.0.get(path) {
+            Some((seen, facts)) if stamp.is_some() && *seen == stamp => facts.clone(),
+            _ => {
+                let facts = sidecar_facts(path);
+                self.0.insert(path.to_path_buf(), (stamp, facts.clone()));
+                facts
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "the poller scans with a cache; tests use this"))]
 pub fn scan_library(base: &Path) -> Library {
+    scan_library_with(base, &mut SidecarCache::default())
+}
+
+pub fn scan_library_with(base: &Path, cache: &mut SidecarCache) -> Library {
     let st = session::load_state(base);
+    let mut seen = Vec::new();
     let mut rendering = Vec::new();
     let mut shelf = Vec::new();
     if let Ok(rd) = std::fs::read_dir(base.join("shelf")) {
@@ -121,50 +229,74 @@ pub fn scan_library(base: &Path) -> Library {
                 }
                 Some("ogg") => {
                     let slug = stem(&p);
-                    let sidecar: Option<serde_json::Value> =
-                        std::fs::read_to_string(p.with_extension("json"))
-                            .ok()
-                            .and_then(|t| serde_json::from_str(&t).ok());
-                    let title = sidecar
-                        .as_ref()
-                        .and_then(|v| v["title"].as_str().map(String::from))
-                        .unwrap_or_else(|| slug.clone());
-                    let has_sidecar =
-                        sidecar.as_ref().map(|v| v["paragraphs"].is_array()).unwrap_or(false);
+                    let json = p.with_extension("json");
+                    let facts = cache.facts(&json);
+                    seen.push(json);
                     shelf.push(ShelfItem {
                         resume_secs: st.shelf_resume.get(&slug).copied(),
+                        resume_at: st.shelf_resume_at.get(&slug).copied().unwrap_or(0),
+                        title: facts.title.unwrap_or_else(|| slug.clone()),
                         slug,
-                        title,
-                        has_sidecar,
+                        has_sidecar: facts.has_sidecar,
+                        duration: facts.duration,
+                        created_at: facts.created_at,
                     });
                 }
                 _ => {}
             }
         }
     }
+    // Forget sidecars of items that are gone.
+    cache.0.retain(|path, _| seen.contains(path));
     rendering.sort_by(|a, b| a.slug.cmp(&b.slug));
     shelf.sort_by(|a, b| a.slug.cmp(&b.slug));
     Library { rendering, shelf, resume: st.resume }
 }
 
+#[derive(Clone)]
 pub struct ReaderDoc {
     pub key: String,
     pub title: String,
     pub session: bool,
-    pub texts: Vec<String>,
+    /// Shared so views never copy the text.
+    pub texts: Arc<[String]>,
     pub times: Vec<(f64, f64)>, // empty for session docs
+    #[cfg_attr(not(test), expect(dead_code, reason = "the reader view reads it in a later task"))]
+    pub kinds: Vec<ParaKind>,
+    /// Characters per paragraph.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the reader view reads it in a later task"))]
+    pub chars: Vec<usize>,
+    /// Spoken length per paragraph where known: sessions fill in as audio
+    /// is made, shelf items know every one.
+    pub durations: Vec<Option<f64>>,
+    /// Whole length from a shelf sidecar; None for sessions and old sidecars.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the reader view reads it in a later task"))]
+    pub total_secs: Option<f64>,
+    /// Where the text came from (a path, a URL, `desk paste`, ...); may be empty.
+    #[expect(dead_code, reason = "the reader view reads it in a later task")]
+    pub source: String,
+}
+
+/// The reader document for a session manifest already in hand.
+pub fn session_doc(base: &Path, m: &Manifest) -> ReaderDoc {
+    ReaderDoc {
+        key: m.id.clone(),
+        title: m.title.clone(),
+        session: true,
+        texts: m.chunks.clone().into(),
+        times: Vec::new(),
+        kinds: (0..m.chunks.len()).map(|i| m.kind(i)).collect(),
+        chars: m.chunks.iter().map(|t| t.chars().count()).collect(),
+        durations: session::load_durations(base, m),
+        total_secs: None,
+        source: m.source.clone(),
+    }
 }
 
 pub fn load_doc(base: &Path, st: &State) -> Option<ReaderDoc> {
     if let Some(id) = &st.active_session {
         let m = session::load_manifest(base, id).ok()?;
-        return Some(ReaderDoc {
-            key: id.clone(),
-            title: m.title,
-            session: true,
-            texts: m.chunks,
-            times: Vec::new(),
-        });
+        return Some(session_doc(base, &m));
     }
     if let Some(slug) = &st.active_shelf {
         let text =
@@ -173,16 +305,25 @@ pub fn load_doc(base: &Path, st: &State) -> Option<ReaderDoc> {
         let paras = v["paragraphs"].as_array()?;
         let mut texts = Vec::with_capacity(paras.len());
         let mut times = Vec::with_capacity(paras.len());
+        let mut kinds = Vec::with_capacity(paras.len());
         for p in paras {
-            texts.push(p["text"].as_str()?.to_string());
-            times.push((p["start"].as_f64()?, p["end"].as_f64()?));
+            let text = p["text"].as_str()?.to_string();
+            let (start, end) = (p["start"].as_f64()?, p["end"].as_f64()?);
+            texts.push(text);
+            times.push((start, end));
+            kinds.push(serde_json::from_value(p["kind"].clone()).unwrap_or_default());
         }
         return Some(ReaderDoc {
             key: slug.clone(),
             title: v["title"].as_str().unwrap_or(slug).to_string(),
             session: false,
-            texts,
+            chars: texts.iter().map(|t: &String| t.chars().count()).collect(),
+            durations: times.iter().map(|(s, e)| Some(e - s)).collect(),
+            texts: texts.into(),
             times,
+            kinds,
+            total_secs: v["duration"].as_f64(),
+            source: v["source"].as_str().unwrap_or_default().to_string(),
         });
     }
     None
@@ -227,12 +368,22 @@ mod tests {
         });
         st.shelf_resume.insert("book".into(), 42.0);
         session::save_state(base, &st).unwrap();
+        std::fs::write(base.join("shelf/long.ogg"), b"x").unwrap();
+        std::fs::write(
+            base.join("shelf/long.json"),
+            r#"{"title":"Long","duration":54321.0,"created_at":9,"paragraphs":[]}"#,
+        )
+        .unwrap();
 
         let lib = scan_library(base);
-        assert_eq!(lib.shelf.len(), 1);
+        assert_eq!(lib.shelf.len(), 2);
         assert_eq!(lib.shelf[0].title, "Book");
         assert!(lib.shelf[0].has_sidecar);
         assert_eq!(lib.shelf[0].resume_secs, Some(42.0));
+        assert_eq!(lib.shelf[0].duration, None);
+        assert_eq!(lib.shelf[1].title, "Long");
+        assert_eq!(lib.shelf[1].duration, Some(54321.0));
+        assert_eq!(lib.shelf[1].created_at, 9);
         assert_eq!(lib.rendering.len(), 1);
         assert_eq!(lib.rendering[0].done, 1);
         assert_eq!(lib.rendering[0].total, 4);
@@ -248,14 +399,69 @@ mod tests {
         let sdoc = ReaderDoc {
             key: "k".into(), title: "t".into(), session: true,
             texts: (0..20).map(|i| i.to_string()).collect(), times: Vec::new(),
+            kinds: Vec::new(), chars: Vec::new(), durations: Vec::new(),
+            total_secs: None, source: String::new(),
         };
         assert_eq!(current_paragraph(&snap, &sdoc), Some(12));
         let shdoc = ReaderDoc {
             key: "k".into(), title: "t".into(), session: false,
-            texts: vec!["a".into(), "b".into()],
+            texts: vec!["a".to_string(), "b".to_string()].into(),
             times: vec![(0.0, 2.0), (2.0, 4.0)],
+            kinds: Vec::new(), chars: Vec::new(), durations: Vec::new(),
+            total_secs: None, source: String::new(),
         };
         snap.time_pos = 3.0;
         assert_eq!(current_paragraph(&snap, &shdoc), Some(1));
+    }
+
+    #[test]
+    fn a_cached_scan_sees_a_changed_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join("shelf")).unwrap();
+        std::fs::write(base.join("shelf/a.ogg"), b"x").unwrap();
+        std::fs::write(base.join("shelf/a.json"), r#"{"title":"One","paragraphs":[]}"#).unwrap();
+        let mut cache = SidecarCache::default();
+        assert_eq!(scan_library_with(base, &mut cache).shelf[0].title, "One");
+        std::fs::write(base.join("shelf/a.json"), r#"{"title":"Second","paragraphs":[]}"#).unwrap();
+        assert_eq!(scan_library_with(base, &mut cache).shelf[0].title, "Second");
+        std::fs::remove_file(base.join("shelf/a.ogg")).unwrap();
+        assert!(scan_library_with(base, &mut cache).shelf.is_empty());
+        assert!(cache.0.is_empty());
+    }
+
+    #[test]
+    fn titles_never_show_as_slugs() {
+        assert_eq!(display_title("trng-consciousness-deep-research"), "trng consciousness deep research");
+        assert_eq!(display_title("dream_outline"), "dream outline");
+        assert_eq!(display_title("Machines of Loving Grace - an essay"), "Machines of Loving Grace - an essay");
+        assert_eq!(display_title("  Padded  "), "Padded");
+    }
+
+    #[test]
+    fn source_labels() {
+        assert_eq!(source_label("/home/x/Book.PDF", false), "PDF file");
+        assert_eq!(source_label("notes.md", false), "Markdown file");
+        assert_eq!(source_label("https://example.org/a", false), "Web page");
+        assert_eq!(source_label("desk paste", false), "Pasted text");
+        assert_eq!(source_label("/tmp/a.txt", false), "Text file");
+        assert_eq!(source_label("anything", true), "Shelf");
+    }
+
+    #[test]
+    fn a_sidecar_from_0_4_1_loads_with_defaults() {
+        // no "kind" on paragraphs, no "duration": must load, all Body, total unknown
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("shelf")).unwrap();
+        std::fs::write(dir.path().join("shelf/old.ogg"), b"x").unwrap();
+        std::fs::write(dir.path().join("shelf/old.json"),
+            r#"{"title":"Old","paragraphs":[{"start":0.0,"end":2.0,"text":"hello there"}]}"#).unwrap();
+        let mut st = ear::session::State::default();
+        st.active_shelf = Some("old".into());
+        let doc = load_doc(dir.path(), &st).unwrap();
+        assert_eq!(doc.kinds, vec![ear::session::ParaKind::Body]);
+        assert_eq!(doc.chars, vec![11]);
+        assert_eq!(doc.durations, vec![Some(2.0)]);
+        assert_eq!(doc.total_secs, None);
     }
 }
