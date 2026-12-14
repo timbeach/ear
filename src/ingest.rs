@@ -1,3 +1,4 @@
+use crate::session::ParaKind;
 use crate::{chunk, clean};
 use anyhow::{bail, Context, Result};
 use std::io::Read;
@@ -18,6 +19,8 @@ pub struct Ingested {
     pub title: String,
     pub source_desc: String,
     pub paragraphs: Vec<String>,
+    /// Same length as `paragraphs`.
+    pub kinds: Vec<ParaKind>,
 }
 
 pub fn classify(arg: &str) -> Source {
@@ -66,16 +69,19 @@ pub fn title_from_text(paras: &[String]) -> String {
 pub fn ingest_text_plain(raw: &str, source_desc: &str) -> Ingested {
     let cleaned = clean::clean_plain(raw);
     let paras = chunk::normalize(chunk::paragraphs_from_plain(&cleaned), true);
+    let kinds = vec![ParaKind::Body; paras.len()];
     Ingested {
         title: title_from_text(&paras),
         source_desc: source_desc.into(),
         paragraphs: paras,
+        kinds,
     }
 }
 
 fn ingest_markdown(md: &str, title: String, source_desc: &str) -> Ingested {
-    let paras = chunk::normalize(clean::markdown_to_paragraphs(md), false);
-    Ingested { title, source_desc: source_desc.into(), paragraphs: paras }
+    let (paras, kinds): (Vec<String>, Vec<ParaKind>) =
+        chunk::normalize_blocks(clean::markdown_to_blocks(md)).into_iter().unzip();
+    Ingested { title, source_desc: source_desc.into(), paragraphs: paras, kinds }
 }
 
 fn from_pdf(p: &Path) -> Result<String> {
@@ -222,6 +228,15 @@ mod tests {
         let ing = ingest(&Source::File(p)).unwrap();
         assert_eq!(ing.title, "my-notes");
         assert_eq!(ing.paragraphs[0], "Heading");
+        assert_eq!(ing.kinds.len(), ing.paragraphs.len());
+        assert_eq!(ing.kinds[0], crate::session::ParaKind::Heading);
+    }
+
+    #[test]
+    fn plain_text_kinds_are_all_body() {
+        let ing = ingest_text_plain("one two three four five six seven eight nine ten eleven twelve thirteen", "t");
+        assert_eq!(ing.kinds.len(), ing.paragraphs.len());
+        assert!(ing.kinds.iter().all(|k| *k == ParaKind::Body));
     }
 
     #[test]

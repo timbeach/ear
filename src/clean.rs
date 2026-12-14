@@ -1,3 +1,4 @@
+use crate::session::ParaKind;
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -59,18 +60,23 @@ pub fn clean_plain(s: &str) -> String {
 }
 
 pub fn markdown_to_paragraphs(md: &str) -> Vec<String> {
+    markdown_to_blocks(md).into_iter().map(|(t, _)| t).collect()
+}
+
+/// Like `markdown_to_paragraphs`, but each block carries its `ParaKind`.
+pub fn markdown_to_blocks(md: &str) -> Vec<(String, ParaKind)> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
-    let mut paras: Vec<String> = Vec::new();
+    let mut paras: Vec<(String, ParaKind)> = Vec::new();
     let mut cur = String::new();
     let mut in_code = false;
     let mut table_depth = 0usize;
     let mut image_depth = 0usize;
 
-    fn flush(cur: &mut String, paras: &mut Vec<String>) {
+    fn flush(cur: &mut String, paras: &mut Vec<(String, ParaKind)>, kind: ParaKind) {
         let t = cur.split_whitespace().collect::<Vec<_>>().join(" ");
         if !t.is_empty() {
-            paras.push(t);
+            paras.push((t, kind));
         }
         cur.clear();
     }
@@ -79,12 +85,12 @@ pub fn markdown_to_paragraphs(md: &str) -> Vec<String> {
     for ev in parser {
         match ev {
             Event::Start(Tag::CodeBlock(_)) => {
-                flush(&mut cur, &mut paras);
+                flush(&mut cur, &mut paras, ParaKind::Body);
                 in_code = true;
             }
             Event::End(TagEnd::CodeBlock) => {
                 in_code = false;
-                paras.push("Code block skipped.".into());
+                paras.push(("Code block skipped.".into(), ParaKind::Code));
             }
             Event::Start(Tag::Table(_)) => table_depth += 1,
             Event::End(TagEnd::Table) => table_depth = table_depth.saturating_sub(1),
@@ -96,26 +102,38 @@ pub fn markdown_to_paragraphs(md: &str) -> Vec<String> {
                 }
             }
             Event::SoftBreak | Event::HardBreak => cur.push(' '),
+            Event::End(TagEnd::Heading(_)) => flush(&mut cur, &mut paras, ParaKind::Heading),
             Event::End(TagEnd::Paragraph)
-            | Event::End(TagEnd::Heading(_))
             | Event::End(TagEnd::Item)
-            | Event::End(TagEnd::BlockQuote) => flush(&mut cur, &mut paras),
+            | Event::End(TagEnd::BlockQuote) => flush(&mut cur, &mut paras, ParaKind::Body),
             _ => {}
         }
     }
-    flush(&mut cur, &mut paras);
+    flush(&mut cur, &mut paras, ParaKind::Body);
 
     paras
         .into_iter()
-        .map(|p| strip_markup_symbols(&drop_urls(&p)))
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
+        .map(|(p, k)| (strip_markup_symbols(&drop_urls(&p)).trim().to_string(), k))
+        .filter(|(p, _)| !p.is_empty())
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn md_blocks_carry_kinds() {
+        use crate::session::ParaKind::*;
+        let out = markdown_to_blocks("# Title\n\nBody one.\n\n```sh\nls\n```\n\n## Sub\n\n- item");
+        assert_eq!(out, vec![
+            ("Title".to_string(), Heading),
+            ("Body one.".to_string(), Body),
+            ("Code block skipped.".to_string(), Code),
+            ("Sub".to_string(), Heading),
+            ("item".to_string(), Body),
+        ]);
+    }
 
     #[test]
     fn ansi_stripped() {

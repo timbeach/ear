@@ -1,3 +1,5 @@
+use crate::session::ParaKind;
+
 pub const MIN_CHUNK_CHARS: usize = 60;
 pub const MAX_CHUNK_CHARS: usize = 500;
 
@@ -108,9 +110,28 @@ pub fn normalize(paras: Vec<String>, merge_tiny: bool) -> Vec<String> {
         .collect()
 }
 
+/// Kind-carrying variant for markdown: no merging of tiny pieces, long
+/// pieces split, and every piece keeps the kind of its block.
+pub fn normalize_blocks(blocks: Vec<(String, ParaKind)>) -> Vec<(String, ParaKind)> {
+    blocks
+        .into_iter()
+        .flat_map(|(p, k)| split_long(&p, MAX_CHUNK_CHARS).into_iter().map(move |s| (s, k)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_blocks_keeps_kind_across_splits() {
+        use crate::session::ParaKind::*;
+        let long = "A sentence that is fairly long. ".repeat(40); // > MAX_CHUNK_CHARS
+        let out = normalize_blocks(vec![("H".into(), Heading), (long, Body)]);
+        assert_eq!(out[0], ("H".to_string(), Heading));
+        assert!(out.len() > 2);
+        assert!(out[1..].iter().all(|(t, k)| *k == Body && t.chars().count() <= MAX_CHUNK_CHARS));
+    }
 
     #[test]
     fn plain_paragraphs_split_on_blank_lines() {

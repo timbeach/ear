@@ -3,6 +3,16 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// What a paragraph is, so players can style or skip it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParaKind {
+    #[default]
+    Body,
+    Heading,
+    Code,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub id: String,
@@ -12,9 +22,15 @@ pub struct Manifest {
     pub voice: String,
     pub chunks: Vec<String>,
     pub created_at: u64,
+    /// One kind per chunk; may be empty or short for older sessions.
+    #[serde(default)]
+    pub kinds: Vec<ParaKind>,
 }
 
 impl Manifest {
+    pub fn kind(&self, i: usize) -> ParaKind {
+        self.kinds.get(i).copied().unwrap_or_default()
+    }
     pub fn dir(&self, base: &Path) -> PathBuf {
         base.join("sessions").join(&self.id)
     }
@@ -72,6 +88,18 @@ pub fn new_session(
     voice: &str,
     chunks: &[String],
 ) -> Result<Manifest> {
+    new_session_kinds(base, title, source, engine, voice, chunks, &[])
+}
+
+pub fn new_session_kinds(
+    base: &Path,
+    title: &str,
+    source: &str,
+    engine: &str,
+    voice: &str,
+    chunks: &[String],
+    kinds: &[ParaKind],
+) -> Result<Manifest> {
     let id = format!("{}-{}", now_epoch(), slug(title));
     let m = Manifest {
         id,
@@ -81,6 +109,7 @@ pub fn new_session(
         voice: voice.into(),
         chunks: chunks.to_vec(),
         created_at: now_epoch(),
+        kinds: kinds.to_vec(),
     };
     let dir = m.dir(base);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -142,6 +171,28 @@ pub fn prune_sessions(base: &Path, keep: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_manifest_without_kinds_loads_as_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("sessions/s1");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("manifest.json"),
+            r#"{"id":"s1","title":"T","source":"x","engine":"kokoro","voice":"v","chunks":["a","b"],"created_at":1}"#).unwrap();
+        let m = load_manifest(dir.path(), "s1").unwrap();
+        assert!(m.kinds.is_empty());
+        assert_eq!(m.kind(1), ParaKind::Body);
+    }
+
+    #[test]
+    fn new_session_kinds_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = new_session_kinds(dir.path(), "T", "s", "kokoro", "v",
+            &["H".into(), "b".into()], &[ParaKind::Heading, ParaKind::Body]).unwrap();
+        let back = load_manifest(dir.path(), &m.id).unwrap();
+        assert_eq!(back.kind(0), ParaKind::Heading);
+        assert_eq!(back.kind(1), ParaKind::Body);
+    }
+
     use super::*;
 
     #[test]

@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::engine::{self, pick_tier, Synth, Tier};
 use crate::ingest::Ingested;
 use crate::mpv::Mpv;
-use crate::session::{self, ResumePoint};
+use crate::session::{self, ParaKind, ResumePoint};
 use anyhow::{bail, Result};
 use std::path::Path;
 
@@ -17,10 +17,13 @@ pub fn run_session(
     mpv: &Mpv,
     engine: &mut dyn Synth,
     paras: &[String],
+    kinds: &[ParaKind],
     title: &str,
     source: &str,
 ) -> Result<String> {
-    let m = session::new_session(base, title, source, engine.name(), engine.voice(), paras)?;
+    let m = session::new_session_kinds(
+        base, title, source, engine.name(), engine.voice(), paras, kinds,
+    )?;
     let mut st = session::load_state(base);
     st.active_session = Some(m.id.clone());
     st.active_offset = 0;
@@ -84,6 +87,7 @@ pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
 
 pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -> Result<()> {
     let paras: Vec<String> = ings.iter().flat_map(|i| i.paragraphs.clone()).collect();
+    let kinds: Vec<ParaKind> = ings.iter().flat_map(|i| i.kinds.clone()).collect();
     if paras.is_empty() {
         bail!("nothing to speak");
     }
@@ -108,16 +112,16 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
     let result = match tier {
         Tier::Fast => {
             let mut piper = engine::piper_engine(cfg, opts.voice.as_deref());
-            run_session(base, &mpv, &mut piper, &paras, &title, &source).map(|_| ())
+            run_session(base, &mpv, &mut piper, &paras, &kinds, &title, &source).map(|_| ())
         }
         Tier::Rich => {
             let mut kokoro = engine::kokoro_engine(cfg, opts.voice.as_deref());
-            match run_session(base, &mpv, &mut kokoro, &paras, &title, &source) {
+            match run_session(base, &mpv, &mut kokoro, &paras, &kinds, &title, &source) {
                 Ok(_) => Ok(()),
                 Err(e) => {
                     eprintln!("ear-cli: kokoro failed ({e}); falling back to piper");
                     let mut piper = engine::piper_engine(cfg, None);
-                    run_session(base, &mpv, &mut piper, &paras, &title, &source).map(|_| ())
+                    run_session(base, &mpv, &mut piper, &paras, &kinds, &title, &source).map(|_| ())
                 }
             }
         }
@@ -246,7 +250,7 @@ mod tests {
         let mut fake = FakeSynth::new();
         let paras = vec!["first".to_string(), "second".to_string()];
 
-        let id = run_session(dir.path(), &mpv, &mut fake, &paras, "T", "test").unwrap();
+        let id = run_session(dir.path(), &mpv, &mut fake, &paras, &[], "T", "test").unwrap();
 
         assert_eq!(fake.texts, vec!["first", "second"]);
         let m = session::load_manifest(dir.path(), &id).unwrap();
@@ -268,7 +272,7 @@ mod tests {
         let mpv = Mpv::at(sock);
         let mut fake = FakeSynth { fail_on: Some(1), ..FakeSynth::new() };
         let paras = vec!["a".to_string(), "b".to_string()];
-        assert!(run_session(dir.path(), &mpv, &mut fake, &paras, "T", "t").is_err());
+        assert!(run_session(dir.path(), &mpv, &mut fake, &paras, &[], "T", "t").is_err());
     }
 
     /// Fake mpv that answers get_property with data (playlist-pos=2,

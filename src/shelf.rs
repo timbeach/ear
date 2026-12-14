@@ -76,13 +76,14 @@ pub fn add(base: &Path, ings: Vec<Ingested>, cfg: &Config) -> Result<()> {
     std::fs::create_dir_all(shelf_dir(base))?;
     for ing in ings {
         // shelf renders are always rich quality (kokoro, piper fallback at render time)
-        let m = session::new_session(
+        let m = session::new_session_kinds(
             base,
             &ing.title,
             &ing.source_desc,
             "kokoro",
             &cfg.kokoro_voice,
             &ing.paragraphs,
+            &ing.kinds,
         )?;
         let slug = slugify(&ing.title);
         std::fs::write(shelf_dir(base).join(format!("{slug}.rendering")), &m.id)?;
@@ -112,7 +113,7 @@ pub fn build_sidecar(base: &Path, m: &session::Manifest) -> Result<serde_json::V
     let mut t = 0.0f64;
     for (i, text) in m.chunks.iter().enumerate() {
         let d = crate::wav::wav_duration_secs(&m.chunk_path(base, i))?;
-        paras.push(serde_json::json!({"start": t, "end": t + d, "text": text}));
+        paras.push(serde_json::json!({"start": t, "end": t + d, "text": text, "kind": m.kind(i)}));
         t += d;
     }
     Ok(serde_json::json!({
@@ -403,14 +404,17 @@ mod tests {
     fn sidecar_has_cumulative_timings() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let m = crate::session::new_session(base, "T", "s", "kokoro", "v",
-            &["one".into(), "two".into(), "three".into()]).unwrap();
+        let m = crate::session::new_session_kinds(base, "T", "s", "kokoro", "v",
+            &["one".into(), "two".into(), "three".into()],
+            &[crate::session::ParaKind::Heading, crate::session::ParaKind::Body]).unwrap();
         for i in 0..3 {
             crate::engine::write_silence_wav(&m.chunk_path(base, i), 0.5).unwrap();
         }
         let sc = build_sidecar(base, &m).unwrap();
         let paras = sc["paragraphs"].as_array().unwrap();
         assert_eq!(paras.len(), 3);
+        assert_eq!(paras[0]["kind"], "heading");
+        assert_eq!(paras[2]["kind"], "body");
         assert!((paras[1]["start"].as_f64().unwrap() - 0.5).abs() < 0.02);
         assert!((sc["duration"].as_f64().unwrap() - 1.5).abs() < 0.05);
         assert_eq!(paras[2]["text"], "three");
