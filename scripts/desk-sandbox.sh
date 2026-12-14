@@ -42,11 +42,18 @@ SBX_ENV=(
 # Run a command in the foreground with the sandbox environment.
 sbx() { env "${SBX_ENV[@]}" "$@"; }
 
+# Start time (clock ticks since boot, field 22 of /proc/PID/stat) of a pid.
+# Empty if the pid does not exist. Strips "pid (comm) " first, since comm may hold spaces.
+starttime() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -d" " -f20 || true; }
+
+# Record "name pid starttime" for the program just backgrounded as $2.
+record_pid() { echo "$1 $2 $(starttime "$2")" >>"$PIDS"; }
+
 need_running() { [ -s "$PIDS" ] || die "sandbox is not running (use start)"; }
 
 desk_window() {
   local pid
-  pid="$(sed -n 's/^desk //p' "$PIDS")"
+  pid="$(awk '$1=="desk"{print $2}' "$PIDS")"
   sbx xdotool search --pid "$pid" 2>/dev/null | head -n1
 }
 
@@ -63,7 +70,10 @@ cmd_start() {
   done
   [[ "$size" =~ ^[0-9]+x[0-9]+$ ]] || die "bad --size: $size"
   [ ! -s "$PIDS" ] || die "sandbox already started (run stop first)"
-  command -v Xvfb xdotool maim socat mpv >/dev/null || die "need Xvfb xdotool maim socat mpv"
+  local tool
+  for tool in Xvfb xdotool maim socat mpv python3 cargo; do
+    command -v "$tool" >/dev/null || die "need $tool"
+  done
 
   (cd "$ROOT" && cargo build --workspace)
 
@@ -105,18 +115,22 @@ for r in json.load(open(sys.argv[1])).get("resume", []):
     fi
   fi
 
+  # Any mpv started inside the sandbox (even a respawned one) reads this and stays silent.
+  mkdir -p "$SB/config/mpv"
+  echo "ao=null" >"$SB/config/mpv/mpv.conf"
+
   : >"$PIDS"
   # 1. Virtual display
   Xvfb "$SANDBOX_DISPLAY" -screen 0 "${size}x24" >"$SB/xvfb.log" 2>&1 &
-  echo "xvfb $!" >>"$PIDS"
+  record_pid xvfb $!
   sleep 1
-  kill -0 "$(sed -n 's/^xvfb //p' "$PIDS")" 2>/dev/null || { rm -f "$PIDS"; die "Xvfb failed, see $SB/xvfb.log"; }
+  kill -0 "$(awk '$1=="xvfb"{print $2}' "$PIDS")" 2>/dev/null || { rm -f "$PIDS"; die "Xvfb failed, see $SB/xvfb.log"; }
 
   # 2. Silent player, before the desk, so nothing else can spawn one
   rm -f "$SOCK"
   env "${SBX_ENV[@]}" mpv --idle=yes --no-video --no-terminal --ao=null \
     --input-ipc-server="$SOCK" >"$SB/mpv.log" 2>&1 &
-  echo "mpv $!" >>"$PIDS"
+  record_pid mpv $!
   local i
   for i in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
   [ -S "$SOCK" ] || die "sandbox mpv socket did not appear"
@@ -127,7 +141,7 @@ for r in json.load(open(sys.argv[1])).get("resume", []):
   else
     env "${SBX_ENV[@]}" "$ROOT/target/debug/ear" >"$SB/desk.log" 2>&1 &
   fi
-  echo "desk $!" >>"$PIDS"
+  record_pid desk $!
 
   local win=""
   for i in $(seq 1 60); do
@@ -144,15 +158,39 @@ for r in json.load(open(sys.argv[1])).get("resume", []):
 }
 
 cmd_stop() {
-  [ -f "$PIDS" ] || { echo "sandbox not running"; return 0; }
-  local name pid
-  # Desk first, then player, then the display.
-  for name in desk mpv xvfb; do
-    pid="$(sed -n "s/^$name //p" "$PIDS")"
-    [ -n "$pid" ] || continue
-    kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+  [ -f "$PIDS" ] || { echo "sandbox not running"; }
+  local name pid start now
+  # Desk first, then player, then the display. A pid is killed only if it is
+  # alive and its start time matches the one recorded, so a stale file (after a
+  # reboot or crash) can never hit an unrelated process.
+  if [ -f "$PIDS" ]; then
+    for name in desk mpv xvfb; do
+      read -r pid start < <(awk -v n="$name" '$1==n{print $2, $3}' "$PIDS") || true
+      [ -n "${pid:-}" ] || continue
+      now="$(starttime "$pid")"
+      if [ -z "$now" ]; then
+        echo "desk-sandbox: $name pid $pid already gone" >&2
+      elif [ "$now" != "$start" ]; then
+        echo "desk-sandbox: $name pid $pid is not ours (start time differs), skipping" >&2
+      else
+        kill "$pid" 2>/dev/null || true
+        for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        if kill -0 "$pid" 2>/dev/null && [ "$(starttime "$pid")" = "$start" ]; then
+          kill -9 "$pid" 2>/dev/null || true
+        fi
+      fi
+      pid=""
+    done
+  fi
+  # A respawned player is not in the pids file. Match on this sandbox's own
+  # unique socket argument, never on a program name.
+  local c p
+  for c in /proc/[0-9]*/cmdline; do
+    p="${c#/proc/}"; p="${p%/cmdline}"
+    if tr '\0' '\n' <"$c" 2>/dev/null | grep -qxF -- "--input-ipc-server=$SOCK"; then
+      kill "$p" 2>/dev/null || true
+      echo "desk-sandbox: killed stray sandbox player $p" >&2
+    fi
   done
   rm -f "$PIDS" "$SOCK"
   echo "sandbox stopped"
@@ -160,7 +198,7 @@ cmd_stop() {
 
 focus_desk() {
   local win
-  win="$(desk_window)"
+  win="$(desk_window || true)"
   [ -n "$win" ] || die "desk window not found"
   sbx xdotool windowfocus "$win"
 }
@@ -200,5 +238,5 @@ case "$cmd" in
   cli) need_running; cmd_cli "$@" ;;
   resume) need_running; cmd_cli resume ;;
   play) need_running; [ $# -eq 1 ] || die "play N"; cmd_cli play "$1" ;;
-  *) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  *) sed -n '8,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
