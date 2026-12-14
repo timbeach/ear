@@ -64,7 +64,6 @@ pub fn snapshot(base: &Path) -> Snapshot {
 
 /// A title as people should read it: a bare slug such as `dream_outline` or
 /// `deep-research` gets spaces back; any other title is only trimmed.
-#[cfg_attr(not(test), expect(dead_code, reason = "the views show titles through it in a later task"))]
 pub fn display_title(title: &str) -> String {
     let t = title.trim();
     if t.chars().any(char::is_whitespace) {
@@ -75,7 +74,6 @@ pub fn display_title(title: &str) -> String {
 }
 
 /// What kind of thing an item was made from, in words for the reader.
-#[cfg_attr(not(test), expect(dead_code, reason = "the reader view shows it in a later task"))]
 pub fn source_label(source: &str, on_shelf: bool) -> &'static str {
     if on_shelf {
         return "Shelf";
@@ -268,10 +266,8 @@ pub struct ReaderDoc {
     /// is made, shelf items know every one.
     pub durations: Vec<Option<f64>>,
     /// Whole length from a shelf sidecar; None for sessions and old sidecars.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the reader view reads it in a later task"))]
     pub total_secs: Option<f64>,
     /// Where the text came from (a path, a URL, `desk paste`, ...); may be empty.
-    #[expect(dead_code, reason = "the reader view reads it in a later task")]
     pub source: String,
 }
 

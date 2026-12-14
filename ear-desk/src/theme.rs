@@ -11,9 +11,7 @@ use serde::{Deserialize, Serialize};
 #[expect(dead_code, reason = "used from the reader view")]
 pub const READER_PT: f32 = 20.0;
 pub const LINE_HEIGHT: f32 = 1.55;
-#[expect(dead_code, reason = "used from the player bar")]
 pub const PLAY_SIZE: f32 = 46.0;
-#[expect(dead_code, reason = "used from the player bar")]
 pub const CTL_SIZE: f32 = 40.0;
 #[expect(dead_code, reason = "used from the library rows")]
 pub const ROW_MIN: f32 = 48.0;
@@ -218,7 +216,6 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
 /// Draws `text` with every ASCII digit in a cell as wide as `0`, so changing
 /// numbers do not shift their neighbours. It lays out each character on its
 /// own, so it is meant for short number strings, not prose.
-#[expect(dead_code, reason = "used from the player bar clock")]
 pub fn tabular(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) -> egui::Response {
     let cell = ui.ctx().fonts_mut(|f| f.glyph_width(&font, '0'));
     let galleys: Vec<_> = text

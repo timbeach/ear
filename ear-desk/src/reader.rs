@@ -8,13 +8,14 @@
 
 use crate::data::ReaderDoc;
 use crate::follow::{self, Follow, PillDir};
+use crate::icons;
 use crate::poll::{Phase, World};
 use crate::prefs::Prefs;
 use crate::theme::{Tokens, BOLD, LINE_HEIGHT};
 use ear::session::ParaKind;
 use eframe::egui::{
     self, emath, text::LayoutJob, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley,
-    Id, Pos2, Rect, Sense, Stroke, TextFormat, Vec2,
+    Id, Pos2, Rect, Sense, TextFormat, Vec2,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,6 +48,8 @@ const PILL_H: f32 = 40.0;
 const PILL_PAD_X: f32 = 18.0;
 const PILL_GAP: f32 = 8.0;
 const PILL_ARROW: f32 = 12.0;
+/// The arrow icon's box: its arrow is two thirds of it, so `PILL_ARROW` tall.
+const PILL_ICON: f32 = 18.0;
 const PILL_BOTTOM: f32 = 18.0;
 const PILL_RISE: f32 = 16.0;
 const PILL_PT: f32 = 15.0;
@@ -284,6 +287,8 @@ pub struct ReaderState {
     glide: Option<Glide>,
     /// Back to the current paragraph was asked for (pill or Escape).
     want_back: bool,
+    /// ...and it should jump there rather than glide (asked for by a key).
+    back_jumps: bool,
     scroll_id: Option<Id>,
     was_playing: bool,
     left_playing_at: Option<f64>,
@@ -299,6 +304,13 @@ impl ReaderState {
     pub fn back_to_current(&mut self) {
         self.follow.back();
         self.want_back = true;
+    }
+
+    /// The same, but jump there at once: changes made from the keyboard do
+    /// not animate.
+    pub fn jump_to_current(&mut self) {
+        self.back_to_current();
+        self.back_jumps = true;
     }
 }
 
@@ -443,6 +455,7 @@ pub fn show(
         st.changed_at = now;
     }
     let back = std::mem::take(&mut st.want_back);
+    let back_jumps = std::mem::take(&mut st.back_jumps) && back;
     if st.follow.suspended {
         st.glide = None;
     } else if let Some(c) = cur {
@@ -451,7 +464,10 @@ pub fn show(
         } else if moved || back {
             let to = anchor_of(lay, c);
             let ms = if back { u64::MAX } else { since_last_move_ms };
-            if prefs.motion.scrolls() && !follow::should_snap(to - prev_off, view_h, ms) {
+            if prefs.motion.scrolls()
+                && !back_jumps
+                && !follow::should_snap(to - prev_off, view_h, ms)
+            {
                 st.glide = Some(Glide {
                     from: prev_off,
                     start: now,
@@ -670,24 +686,15 @@ fn pill_ui(
     painter.rect_filled(rect, CornerRadius::same((PILL_H / 2.0) as u8), t.accent);
 
     // An arrow toward the current paragraph.
-    let ax = rect.min.x + PILL_PAD_X + PILL_ARROW / 2.0;
+    let arrow = Rect::from_center_size(
+        Pos2::new(rect.min.x + PILL_PAD_X + PILL_ARROW / 2.0, rect.center().y),
+        Vec2::splat(PILL_ICON),
+    );
+    match dir {
+        PillDir::Up => icons::arrow_up(&painter, arrow, t.on_accent),
+        PillDir::Down => icons::arrow_down(&painter, arrow, t.on_accent),
+    }
     let cy = rect.center().y;
-    let half = PILL_ARROW / 2.0;
-    let (tip, tail) = match dir {
-        PillDir::Up => (cy - half, cy + half),
-        PillDir::Down => (cy + half, cy - half),
-    };
-    let head = if tip < tail { half * 0.9 } else { -half * 0.9 };
-    let stroke = Stroke::new(2.0, t.on_accent);
-    painter.line_segment([Pos2::new(ax, tail), Pos2::new(ax, tip)], stroke);
-    painter.line_segment(
-        [Pos2::new(ax, tip), Pos2::new(ax - half * 0.8, tip + head)],
-        stroke,
-    );
-    painter.line_segment(
-        [Pos2::new(ax, tip), Pos2::new(ax + half * 0.8, tip + head)],
-        stroke,
-    );
 
     let text_pos = Pos2::new(
         rect.min.x + PILL_PAD_X + PILL_ARROW + PILL_GAP,

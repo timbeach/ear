@@ -1,5 +1,7 @@
 mod data;
 mod follow;
+mod icons;
+mod player;
 mod poll;
 mod prefs;
 mod reader;
@@ -7,6 +9,7 @@ mod theme;
 
 use ear::config::{self, Config};
 use ear::mpv::Mpv;
+use player::PlayerEvent;
 use poll::{Poller, World};
 use prefs::Prefs;
 use eframe::egui;
@@ -64,6 +67,11 @@ struct Desk {
     prefs: Prefs,
     /// No saved preferences at startup: pick a starting zoom once the monitor is known.
     pending_first_run_zoom: bool,
+    /// The window title last sent, so it is sent again only when it changes.
+    window_title: String,
+    /// The speed last asked for and when, until the poller reports it back,
+    /// so a quick second `[` or `]` steps from it rather than from the old speed.
+    speed_asked: Option<(f64, Instant)>,
 }
 
 impl Desk {
@@ -91,6 +99,8 @@ impl Desk {
             base,
             prefs,
             pending_first_run_zoom: first_run,
+            window_title: "ear".into(),
+            speed_asked: None,
         }
     }
 
@@ -149,6 +159,101 @@ impl Desk {
             }
             self.status = msg;
             self.poller.nudge();
+        }
+    }
+
+    /// Carries out what the player or a key asked for.
+    fn perform(&mut self, ev: PlayerEvent) {
+        let doc = self.world.doc.clone();
+        match ev {
+            PlayerEvent::Toggle => {
+                if let Err(e) = ear::play::toggle(&self.base) {
+                    self.set_status(format!("{e}"));
+                }
+            }
+            PlayerEvent::Prev | PlayerEvent::Next => {
+                let dir = if ev == PlayerEvent::Prev { -1 } else { 1 };
+                match doc {
+                    Some(d) if d.session => {
+                        self.mpv_do(move |m| if dir < 0 { m.prev() } else { m.next() })
+                    }
+                    Some(d) => {
+                        if let Some(t) = player::neighbour_start(&d.times, self.world.current, dir) {
+                            self.mpv_do(move |m| m.seek_absolute(t));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            PlayerEvent::SeekPara(i) => self.seek_paragraph(i),
+            PlayerEvent::SeekSecs(s) => self.mpv_do(move |m| m.seek_absolute(s)),
+            PlayerEvent::Speed(v) => {
+                self.speed_asked = Some((v, Instant::now()));
+                self.mpv_do(move |m| m.set_speed(v));
+            }
+            PlayerEvent::Volume(v) => self.mpv_do(move |m| m.set_volume(v)),
+        }
+        self.poller.nudge();
+    }
+
+    /// The speed to step from: the one last asked for while the poller has
+    /// not caught up, else the player's.
+    fn speed(&self) -> f64 {
+        let reported = self.world.snap.speed;
+        match self.speed_asked {
+            Some((v, at)) if at.elapsed() < Duration::from_secs(1) && (v - reported).abs() > 1e-6 => v,
+            _ => reported,
+        }
+    }
+
+    /// Bare keys, acting only while nothing has keyboard focus. Runs before
+    /// any widget, so the keys it takes never reach one.
+    fn keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        // An open menu closes on Escape by itself; leave the key to it.
+        let menu_open = egui::Popup::is_any_open(ctx);
+        use egui::{Key, Modifiers};
+        let (toggle, prev, next, slower, faster, escape) = ctx.input_mut(|i| {
+            let mut n = |k| i.count_and_consume_key(Modifiers::NONE, k);
+            (
+                n(Key::Space),
+                n(Key::ArrowLeft),
+                n(Key::ArrowRight),
+                n(Key::OpenBracket),
+                n(Key::CloseBracket),
+                !menu_open && i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if toggle % 2 == 1 {
+            self.perform(PlayerEvent::Toggle);
+        }
+        if prev > 0 {
+            self.perform(PlayerEvent::Prev);
+        }
+        if next > 0 {
+            self.perform(PlayerEvent::Next);
+        }
+        let steps = faster as i32 - slower as i32;
+        if faster + slower > 0 && steps != 0 {
+            self.perform(PlayerEvent::Speed(player::step_speed(self.speed(), steps)));
+        }
+        if escape {
+            // A key: back without the glide.
+            self.reader.jump_to_current();
+        }
+    }
+
+    /// "Title (ear)" while something is loaded, "ear" otherwise; sent only on change.
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let title = match &self.world.doc {
+            Some(d) => format!("{} (ear)", data::display_title(&d.title)),
+            None => "ear".to_string(),
+        };
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
         }
     }
 
@@ -255,7 +360,20 @@ impl eframe::App for Desk {
         self.refresh();
         self.apply_first_run_zoom(ctx);
 
-        egui::Panel::top("player").show(ui, |ui| ui_player_bar(ui, self));
+        self.keys(ctx);
+        self.update_title(ctx);
+
+        let tokens = theme::Tokens::of(self.prefs.look);
+        let world = self.world.clone();
+        let events = egui::Panel::bottom("player")
+            .exact_size(player::HEIGHT)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(tokens.panel))
+            .show(ui, |ui| player::show(ui, &world, narrow(ctx), &tokens, &mut self.prefs))
+            .inner;
+        for ev in events {
+            self.perform(ev);
+        }
         if !self.setup_ok {
             egui::Panel::top("setup_banner").show(ui, |ui| ui_setup_banner(ui, self));
         }
@@ -266,6 +384,7 @@ impl eframe::App for Desk {
             .default_size(260.0)
             .size_range(120.0..=600.0)
             .show(ui, |ui| ui_library(ui, self));
+        // The menu may have changed the look this frame.
         let tokens = theme::Tokens::of(self.prefs.look);
         let seek = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(tokens.page))
@@ -286,6 +405,11 @@ impl eframe::App for Desk {
             self.capture_path = path.display().to_string();
         }
     }
+}
+
+/// True when the window is too narrow for the player's title, volume and time left.
+fn narrow(ctx: &egui::Context) -> bool {
+    ctx.content_rect().width() < 720.0
 }
 
 /// First-run banner: shown until a TTS engine exists. GUI-first users may
@@ -321,54 +445,6 @@ fn ui_setup_banner(ui: &mut egui::Ui, app: &mut Desk) {
                 });
                 ctx.request_repaint();
             });
-        }
-    });
-}
-
-fn ui_player_bar(ui: &mut egui::Ui, app: &mut Desk) {
-    // horizontal_wrapped: at high zoom the bar flows onto a second line
-    // instead of pushing controls off the window edge.
-    ui.horizontal_wrapped(|ui| {
-        let world = app.world.clone();
-        let icon = if world.snap.paused || world.snap.pos < 0 { "▶" } else { "⏸" };
-        if ui.button(icon).clicked() {
-            app.mpv_do(|m| m.toggle());
-        }
-        if ui.button("⏮¶").clicked() {
-            app.mpv_do(|m| m.prev());
-        }
-        if ui.button("⏭¶").clicked() {
-            app.mpv_do(|m| m.next());
-        }
-        match (&world.doc, world.current) {
-            (Some(doc), cur) => {
-                ui.scope(|ui| {
-                    ui.set_max_width(280.0);
-                    ui.add(egui::Label::new(egui::RichText::new(&doc.title).strong()).truncate())
-                        .on_hover_text(&doc.title);
-                });
-                if let Some(c) = cur {
-                    ui.label(format!("¶ {}/{}", c + 1, doc.texts.len()));
-                }
-            }
-            (None, _) => {
-                ui.label(egui::RichText::new("idle").weak());
-            }
-        }
-        ui.separator();
-        let mut speed = world.snap.speed as f32;
-        if ui
-            .add(egui::Slider::new(&mut speed, 0.5..=3.0).text("speed"))
-            .drag_stopped()
-        {
-            app.mpv_do(move |m| m.set_speed(speed as f64));
-        }
-        let mut vol = world.snap.volume as f32;
-        if ui
-            .add(egui::Slider::new(&mut vol, 0.0..=130.0).text("vol"))
-            .drag_stopped()
-        {
-            app.mpv_do(move |m| m.set_volume(vol as f64));
         }
     });
 }
