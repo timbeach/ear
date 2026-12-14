@@ -72,6 +72,9 @@ struct Desk {
     /// The speed last asked for and when, until the poller reports it back,
     /// so a quick second `[` or `]` steps from it rather than from the old speed.
     speed_asked: Option<(f64, Instant)>,
+    /// Set when `EAR_DESK_FRAMELOG` is in the environment at startup: frames
+    /// slower than 16 ms are reported on stderr, timed from this start.
+    framelog: Option<Instant>,
 }
 
 impl Desk {
@@ -101,6 +104,7 @@ impl Desk {
             pending_first_run_zoom: first_run,
             window_title: "ear".into(),
             speed_asked: None,
+            framelog: std::env::var_os("EAR_DESK_FRAMELOG").map(|_| Instant::now()),
         }
     }
 
@@ -356,6 +360,25 @@ impl eframe::App for Desk {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let started = self.framelog.map(|_| Instant::now());
+        self.frame(ui);
+        if let (Some(since), Some(started)) = (self.framelog, started) {
+            let took = started.elapsed();
+            if took > Duration::from_millis(16) {
+                let paras = self.world.doc.as_ref().map_or(0, |d| d.texts.len());
+                eprintln!(
+                    "slow frame: {:.1} ms, {paras} paragraphs, {:.2} s after start",
+                    took.as_secs_f64() * 1000.0,
+                    since.elapsed().as_secs_f64()
+                );
+            }
+        }
+    }
+}
+
+impl Desk {
+    /// One frame of the whole window.
+    fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
         self.refresh();
         self.apply_first_run_zoom(ctx);
@@ -377,13 +400,17 @@ impl eframe::App for Desk {
         if !self.setup_ok {
             egui::Panel::top("setup_banner").show(ui, |ui| ui_setup_banner(ui, self));
         }
+        // The old status line and capture strip sit directly above the player,
+        // and the old shelf list on the left; a later plan replaces all three.
         egui::Panel::bottom("status")
             .show(ui, |ui| ui.label(egui::RichText::new(&self.status).weak()));
         egui::Panel::bottom("capture").show(ui, |ui| ui_capture(ui, self));
-        egui::Panel::left("library")
-            .default_size(260.0)
-            .size_range(120.0..=600.0)
-            .show(ui, |ui| ui_library(ui, self));
+        if !narrow(ctx) {
+            egui::Panel::left("library")
+                .default_size(260.0)
+                .size_range(120.0..=600.0)
+                .show(ui, |ui| ui_library(ui, self));
+        }
         // The menu may have changed the look this frame.
         let tokens = theme::Tokens::of(self.prefs.look);
         let seek = egui::CentralPanel::default()

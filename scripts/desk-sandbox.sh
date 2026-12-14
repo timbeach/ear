@@ -6,9 +6,11 @@
 # --ao=null, so nothing can reach the real display, player socket or speakers.
 #
 # Usage:
-#   desk-sandbox.sh start [--size WxH] [--scale N] [--env NAME=VALUE]... [--empty] [--no-voices]
+#   desk-sandbox.sh start [--size WxH] [--scale N] [--env NAME=VALUE]... [--empty] [--no-voices] [--release]
+#                                      --release runs an optimised desk (as installed); the default is the debug build
 #   desk-sandbox.sh shot NAME          writes target/desk-sandbox/shots/NAME.png
 #   desk-sandbox.sh click X Y
+#   desk-sandbox.sh drag X1 Y1 X2 Y2  press at X1 Y1, move in steps, release at X2 Y2
 #   desk-sandbox.sh key KEYS           xdotool key names, space separated
 #   desk-sandbox.sh type TEXT
 #   desk-sandbox.sh scroll X Y up|down N
@@ -58,7 +60,7 @@ desk_window() {
 }
 
 cmd_start() {
-  local size="1100x750" scale="" empty=0 voices=1
+  local size="1100x750" scale="" empty=0 voices=1 profile=debug
   local -a desk_env=()
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -67,6 +69,7 @@ cmd_start() {
       --env) [[ "${2:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]] || die "bad --env (want NAME=VALUE)"; desk_env+=("$2"); shift 2 ;;
       --empty) empty=1; shift ;;
       --no-voices) voices=0; shift ;;
+      --release) profile=release; shift ;;
       *) die "unknown start option: $1" ;;
     esac
   done
@@ -78,6 +81,7 @@ cmd_start() {
   done
 
   (cd "$ROOT" && cargo build --workspace)
+  [ "$profile" = debug ] || (cd "$ROOT" && cargo build --release -p ear-desk)
 
   mkdir -p "$SB/data/ear" "$SB/run/ear" "$SB/config" "$SB/shots"
   chmod 700 "$SB/run"
@@ -139,9 +143,9 @@ for r in json.load(open(sys.argv[1])).get("resume", []):
 
   # 3. The desk
   if [ -n "$scale" ]; then
-    env "${SBX_ENV[@]}" ${desk_env[@]+"${desk_env[@]}"} WINIT_X11_SCALE_FACTOR="$scale" "$ROOT/target/debug/ear" >"$SB/desk.log" 2>&1 &
+    env "${SBX_ENV[@]}" ${desk_env[@]+"${desk_env[@]}"} WINIT_X11_SCALE_FACTOR="$scale" "$ROOT/target/$profile/ear" >"$SB/desk.log" 2>&1 &
   else
-    env "${SBX_ENV[@]}" ${desk_env[@]+"${desk_env[@]}"} "$ROOT/target/debug/ear" >"$SB/desk.log" 2>&1 &
+    env "${SBX_ENV[@]}" ${desk_env[@]+"${desk_env[@]}"} "$ROOT/target/$profile/ear" >"$SB/desk.log" 2>&1 &
   fi
   record_pid desk $!
 
@@ -245,6 +249,16 @@ case "$cmd" in
   click)
     need_running; [ $# -eq 2 ] || die "click X Y"
     sbx xdotool mousemove "$1" "$2" click 1 ;;
+  drag)
+    need_running; [ $# -eq 4 ] || die "drag X1 Y1 X2 Y2"
+    for v in "$@"; do [[ "$v" =~ ^[0-9]+$ ]] || die "drag wants whole numbers"; done
+    sbx xdotool mousemove "$1" "$2" mousedown 1
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      sleep 0.03
+      sbx xdotool mousemove $(( $1 + ($3 - $1) * i / 10 )) $(( $2 + ($4 - $2) * i / 10 ))
+    done
+    sleep 0.05
+    sbx xdotool mouseup 1 ;;
   key)
     need_running; [ $# -ge 1 ] || die "key KEYS"
     focus_desk; sbx xdotool key "$@" ;;
@@ -261,5 +275,5 @@ case "$cmd" in
   cli) need_running; cmd_cli "$@" ;;
   resume) need_running; cmd_cli resume ;;
   play) need_running; [ $# -eq 1 ] || die "play N"; cmd_cli play "$1" ;;
-  *) sed -n '8,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  *) sed -n '8,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

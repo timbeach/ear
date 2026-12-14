@@ -568,6 +568,11 @@ pub fn show(
     if set_off {
         area = area.vertical_scroll_offset(off);
     }
+    // No rubber band past the ends (spec: no bounce). It also matters for
+    // following: egui judges overscroll against last frame's content height,
+    // so a jump deep into a longer document would read as overscroll and
+    // spring the view back toward the old end.
+    ui.spacing_mut().scroll.kinetic.rubber_band = false;
     let mut event = None;
     let mut clicked_para = false;
     let lit_secs = prefs.motion.dur(0.32);
@@ -752,6 +757,83 @@ mod tests {
         assert_eq!(top, TOP_PAD + HEADING_ABOVE);
         assert_eq!(bottom, TOP_PAD + lay.slot_h[0] - GAP);
         assert_eq!(lay.block(&d, 1).0, TOP_PAD + lay.tops[1]);
+    }
+
+    /// Runs reader frames on a headless context, 1/60 s apart.
+    struct Harness {
+        ctx: egui::Context,
+        st: ReaderState,
+        time: f64,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            Harness {
+                ctx,
+                st: ReaderState::default(),
+                time: 0.0,
+            }
+        }
+
+        fn frames(&mut self, n: usize, d: &Arc<ReaderDoc>, cur: usize) {
+            let world = World {
+                snap: crate::data::Snapshot::player_down(Default::default()),
+                lib: Default::default(),
+                doc: Some(Arc::clone(d)),
+                current: Some(cur),
+                phase: Phase::Playing,
+            };
+            let tokens = Tokens::of(crate::theme::Look::Night);
+            let prefs = Prefs::default();
+            for _ in 0..n {
+                self.time += 1.0 / 60.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    time: Some(self.time),
+                    ..Default::default()
+                };
+                let st = &mut self.st;
+                self.ctx
+                    .run_ui(input, |ui| {
+                        show(ui, st, &world, &tokens, &prefs);
+                    })
+                    .textures_delta
+                    .clear();
+            }
+        }
+
+        fn offset(&self) -> f32 {
+            let id = self.st.scroll_id.expect("the reader was shown");
+            egui::scroll_area::State::load(&self.ctx, id)
+                .expect("the scroll area keeps state")
+                .clamped_offset()
+                .y
+        }
+    }
+
+    #[test]
+    fn a_long_document_after_a_short_one_holds_the_current_paragraph() {
+        let mut short = doc(vec![ParaKind::Body; 3]);
+        short.key = "short".into();
+        let mut long = doc(vec![ParaKind::Body; 2000]);
+        long.key = "long".into();
+        let (short, long) = (Arc::new(short), Arc::new(long));
+
+        let mut h = Harness::new();
+        h.frames(5, &short, 1);
+        h.frames(2, &long, 1500);
+        let held = h.offset();
+        assert!(
+            held > 10_000.0,
+            "jumped deep into the long document: {held}"
+        );
+        // Nothing may pull the view away afterwards (egui once sprang it back
+        // toward the short document's end, which it took for overscroll).
+        h.frames(30, &long, 1500);
+        assert_eq!(h.offset(), held);
+        assert!(!h.st.follow.suspended);
     }
 
     #[test]
