@@ -43,7 +43,6 @@ pub struct Tokens {
     pub lit_fill: Color32,
     pub lit_text: Color32,
     pub danger: Color32,
-    #[expect(dead_code, reason = "used from the dialog backdrop")]
     pub scrim: Color32,
 }
 
@@ -209,6 +208,9 @@ pub fn apply(ctx: &egui::Context, t: &Tokens, motion: Motion) {
     v.popup_shadow = egui::Shadow::NONE;
     v.panel_fill = t.page;
     v.text_cursor.stroke = Stroke::new(2.0, t.text);
+    // A steady caret: a blinking one would wake an idle desk twice a second
+    // while the front door's box holds the focus.
+    v.text_cursor.blink = false;
 
     ctx.all_styles_mut(move |s| {
         s.visuals = v.clone();

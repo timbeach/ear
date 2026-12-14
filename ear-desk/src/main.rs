@@ -9,11 +9,12 @@ mod prefs;
 mod reader;
 mod theme;
 
+use composer::{Composer, ComposerEvent, Payload};
 use ear::config::{self, Config};
 use ear::mpv::Mpv;
 use notices::{plain_error, plain_error_at, Notice, NoticeAction, Notices};
 use player::PlayerEvent;
-use poll::{Poller, World};
+use poll::{Phase, Poller, World};
 use prefs::Prefs;
 use eframe::egui;
 use std::path::PathBuf;
@@ -57,8 +58,14 @@ struct Desk {
     /// Wakes the window when a background job reports back.
     ctx: egui::Context,
     last_setup_check: Instant,
-    capture_text: String,
-    capture_path: String,
+    /// The one box for text, a link or a file: the front door, or a sheet.
+    composer: Composer,
+    /// The front door showed last frame, so the box already had its chance at focus.
+    door_shown: bool,
+    /// The sheet was open when the file dialog took over; it comes back after.
+    sheet_before_pick: bool,
+    /// Listens under way, between their text being ready and their end.
+    listens: usize,
     /// What the desk has to tell the user, shown just above the player.
     /// Each carries the job its Try again runs, if it has one.
     notices: Notices<Job>,
@@ -67,7 +74,6 @@ struct Desk {
     rm_armed: Option<(String, Instant)>,
     setup_ok: bool,
     setup_running: bool,
-    in_flight: usize,
     file_dialog: egui_file_dialog::FileDialog,
     bg_tx: mpsc::Sender<Report>,
     bg_rx: mpsc::Receiver<Report>,
@@ -95,14 +101,15 @@ impl Desk {
             reader: reader::ReaderState::default(),
             ctx,
             last_setup_check: Instant::now(),
-            capture_text: String::new(),
-            capture_path: String::new(),
+            composer: Composer::default(),
+            door_shown: false,
+            sheet_before_pick: false,
+            listens: 0,
             notices: Notices::default(),
             notice_clock: None,
             rm_armed: None,
             setup_ok: ear::engine::engine_available(&base),
             setup_running: false,
-            in_flight: 0,
             file_dialog: egui_file_dialog::FileDialog::new(),
             cfg: config::load(),
             bg_tx,
@@ -165,7 +172,7 @@ impl Desk {
                 self.ctx.copy_text(cmd);
                 self.notices.push(Notice::info("Copied."));
             }
-            NoticeAction::OpenFile => self.file_dialog.pick_file(),
+            NoticeAction::OpenFile => self.pick_file(),
             NoticeAction::DownloadVoices => self.start_setup(),
         }
         self.ctx.request_repaint();
@@ -190,7 +197,17 @@ impl Desk {
 
     /// Takes the poller's latest look and the reports of finished background jobs.
     fn refresh(&mut self) {
-        self.world = self.poller.world();
+        let world = self.poller.world();
+        if !Arc::ptr_eq(&world, &self.world) {
+            // Two notices come from watching the world change.
+            if let Some(text) = poll::set_aside(&self.world, &world) {
+                self.notices.push(Notice::info(text));
+            }
+            for text in poll::renders_finished(&self.world.lib, &world.lib) {
+                self.notices.push(Notice::info(text));
+            }
+            self.world = world;
+        }
         if !self.setup_ok && !self.setup_running {
             // catches the user running ear-cli setup in a terminal instead;
             // at most once a second, and only while voices are missing
@@ -210,11 +227,20 @@ impl Desk {
                     self.notify(setup_notice(result), None);
                 }
                 Report::Done { notice, job } => {
-                    self.in_flight = self.in_flight.saturating_sub(1);
                     if let Some(n) = notice {
                         self.notify(n, Some(job));
                     }
                 }
+                Report::Listening(on) => {
+                    self.listens = if on { self.listens + 1 } else { self.listens.saturating_sub(1) };
+                    self.poller.set_listen_in_flight(self.listens > 0);
+                }
+                Report::Clipboard(Ok(text)) if text.trim().is_empty() => {
+                    self.notices.push(Notice::info("Nothing copied yet. Copy some text first."));
+                    self.composer.focus_box();
+                }
+                Report::Clipboard(Ok(text)) => self.paste_in(text),
+                Report::Clipboard(Err(raw)) => self.notify(plain_error(&raw, None), None),
             }
             self.poller.nudge();
         }
@@ -361,8 +387,7 @@ impl Desk {
     /// Starts a job again, as Try again asks.
     fn run(&mut self, job: Job) {
         match job {
-            Job::Text { text, to_shelf } => self.spawn_text(text, to_shelf),
-            Job::Inputs { inputs, to_shelf } => self.spawn_inputs(inputs, to_shelf),
+            Job::Submit { payload, to_shelf } => self.submit(payload, to_shelf),
             Job::Resume { sid, title } => self.spawn_resume(sid, title),
         }
     }
@@ -371,29 +396,9 @@ impl Desk {
     /// with the job so Try again can run it once more.
     fn spawn_job(&mut self, job: Job, work: impl FnOnce() -> Option<Notice> + Send + 'static) {
         let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
-        self.in_flight += 1;
         std::thread::spawn(move || {
             let _ = tx.send(Report::Done { notice: work(), job });
             ctx.request_repaint();
-        });
-    }
-
-    fn spawn_text(&mut self, text: String, to_shelf: bool) {
-        let (base, cfg) = (self.base.clone(), self.cfg.clone());
-        let job = Job::Text { text: text.clone(), to_shelf };
-        self.spawn_job(job, move || {
-            let ing = ear::ingest::ingest_text_plain(&text, "desk paste");
-            let title = data::display_title(&ing.title);
-            let r = if to_shelf {
-                ear::shelf::add(&base, vec![ing], &cfg)
-            } else {
-                ear::play::speak(&base, vec![ing], &Default::default(), &cfg)
-            };
-            match r {
-                Ok(()) if to_shelf => Some(saving_notice(&title)),
-                Ok(()) => None,
-                Err(e) => Some(plain_error(&format!("{e:#}"), None)),
-            }
         });
     }
 
@@ -409,38 +414,181 @@ impl Desk {
         });
     }
 
-    fn spawn_inputs(&mut self, inputs: Vec<String>, to_shelf: bool) {
+    /// Sends what the composer holds: to the player (Listen now) or to the
+    /// shelf. Opening, fetching and speaking run on a background thread; a
+    /// failure comes back as a notice whose Try again sends it once more.
+    fn submit(&mut self, payload: Payload, to_shelf: bool) {
         let (base, cfg) = (self.base.clone(), self.cfg.clone());
-        if let Some(n) = opening_notice(&inputs) {
-            self.notify(n, None);
-        }
-        let job = Job::Inputs { inputs: inputs.clone(), to_shelf };
-        self.spawn_job(job, move || {
-            let mut ings = Vec::new();
-            for arg in &inputs {
-                match ear::ingest::ingest(&ear::ingest::classify(arg)) {
-                    Ok(i) => ings.push(i),
-                    Err(e) => {
-                        return Some(plain_error_at(&format!("{e:#}"), Some(&input_name(arg)), Some(arg)))
-                    }
-                }
+        if let Payload::Inputs(inputs) = &payload {
+            if let Some(n) = opening_notice(inputs) {
+                self.notify(n, None);
             }
+        }
+        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
+        let job = Job::Submit { payload: payload.clone(), to_shelf };
+        self.spawn_job(job, move || {
+            let (ings, first) = match &payload {
+                Payload::Text(text) => (vec![ear::ingest::ingest_text_plain(text, "desk paste")], None),
+                Payload::Inputs(inputs) => {
+                    let mut ings = Vec::new();
+                    for arg in inputs {
+                        match ear::ingest::ingest(&ear::ingest::classify(arg)) {
+                            Ok(i) => ings.push(i),
+                            Err(e) => {
+                                return Some(plain_error_at(&format!("{e:#}"), Some(&input_name(arg)), Some(arg)))
+                            }
+                        }
+                    }
+                    (ings, inputs.first().cloned())
+                }
+            };
             let title = ings.first().map(|i| data::display_title(&i.title)).unwrap_or_default();
             let r = if to_shelf {
                 ear::shelf::add(&base, ings, &cfg)
             } else {
-                ear::play::speak(&base, ings, &Default::default(), &cfg)
+                // The text is ready: from here the new item is getting ready.
+                let say = |on| {
+                    let _ = tx.send(Report::Listening(on));
+                    ctx.request_repaint();
+                };
+                say(true);
+                let r = ear::play::speak(&base, ings, &Default::default(), &cfg);
+                say(false);
+                r
             };
             match r {
                 Ok(()) if to_shelf => Some(saving_notice(&title)),
                 Ok(()) => None,
                 Err(e) => {
-                    let first = inputs.first().map(String::as_str);
-                    let name = first.map(input_name);
-                    Some(plain_error_at(&format!("{e:#}"), name.as_deref(), first))
+                    let name = first.as_deref().map(input_name);
+                    Some(plain_error_at(&format!("{e:#}"), name.as_deref(), first.as_deref()))
                 }
             }
         });
+    }
+
+    /// Reads the clipboard on a background thread: it can take two seconds
+    /// when the program that owns it is slow to answer.
+    fn read_clipboard(&mut self) {
+        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = ear::ingest::clipboard_text().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Report::Clipboard(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Puts pasted text in the box, after anything already typed there, and
+    /// brings the box up with the caret in it.
+    fn paste_in(&mut self, text: String) {
+        let text = text.replace("\r\n", "\n");
+        let c = &mut self.composer;
+        if !c.staged.is_empty() || c.text.trim().is_empty() {
+            c.text = text;
+        } else {
+            if !c.text.ends_with('\n') {
+                c.text.push('\n');
+            }
+            c.text.push_str(&text);
+        }
+        c.typed();
+        self.show_composer();
+    }
+
+    /// Brings up the composer: the sheet over the reader, or the caret in
+    /// the front door's box.
+    fn show_composer(&mut self) {
+        if self.world.phase == Phase::Nothing {
+            self.composer.focus_box();
+        } else {
+            self.composer.open_sheet();
+        }
+    }
+
+    /// Closes the sheet and keeps what it holds. The box gives up the caret,
+    /// so the player's keys work again.
+    fn close_sheet(&mut self) {
+        self.composer.sheet_open = false;
+        self.ctx.memory_mut(|m| m.surrender_focus(composer::box_id()));
+    }
+
+    /// Opens the file dialog. The sheet steps aside while it is open, and
+    /// comes back with the chosen file in the box.
+    fn pick_file(&mut self) {
+        if self.composer.sheet_open {
+            self.sheet_before_pick = true;
+            self.close_sheet();
+        }
+        self.file_dialog.pick_file();
+    }
+
+    /// Carries out what the composer asked for.
+    fn composer_event(&mut self, ev: ComposerEvent) {
+        let to_shelf = matches!(ev, ComposerEvent::Shelf(_));
+        match ev {
+            ComposerEvent::Listen(p) | ComposerEvent::Shelf(p) => {
+                self.composer.clear();
+                self.close_sheet();
+                self.submit(p, to_shelf);
+            }
+            ComposerEvent::Paste => self.read_clipboard(),
+            ComposerEvent::PickFile => self.pick_file(),
+            ComposerEvent::Close => self.close_sheet(),
+            ComposerEvent::ContinueLast => match last_continue(&self.world.lib) {
+                Some(Last { target: Target::Session(sid), title, .. }) => self.spawn_resume(sid, title),
+                Some(Last { target: Target::Shelf(slug), .. }) => {
+                    if let Err(e) = ear::shelf::play_item(&self.base, &slug) {
+                        self.fail(&e);
+                    }
+                    self.poller.nudge();
+                }
+                None => {}
+            },
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// The composer's keys, which act whatever has focus: Escape closes the
+    /// sheet, Ctrl+N brings up the composer, Ctrl+O opens a file. With
+    /// nothing focused, Ctrl+V brings up the composer with what was copied.
+    /// Runs before the bare keys, so Escape closing the sheet does not also
+    /// move the reader.
+    fn composer_keys(&mut self, ctx: &egui::Context) {
+        if matches!(self.file_dialog.state(), egui_file_dialog::DialogState::Open) {
+            return;
+        }
+        use egui::{Key, Modifiers};
+        let door = self.world.phase == Phase::Nothing;
+        let menu_open = egui::Popup::is_any_open(ctx);
+        if self.composer.sheet_open && !door && !menu_open
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.close_sheet();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.show_composer();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+            self.pick_file();
+        }
+        // The window turns Ctrl+V into the clipboard's text before the desk
+        // sees the key; a focused text field takes it as it is.
+        if !ctx.egui_wants_keyboard_input() {
+            let pasted = ctx.input_mut(|i| {
+                let mut text = None;
+                i.events.retain(|e| match e {
+                    egui::Event::Paste(t) => {
+                        text = Some(t.clone());
+                        false
+                    }
+                    _ => true,
+                });
+                text
+            });
+            if let Some(text) = pasted {
+                self.paste_in(text);
+            }
+        }
     }
 
     /// Runs `ear-cli setup` on a background thread, once at a time.
@@ -474,8 +622,7 @@ impl Desk {
 /// A job the desk ran on a background thread, kept so it can run again.
 #[derive(Clone)]
 enum Job {
-    Text { text: String, to_shelf: bool },
-    Inputs { inputs: Vec<String>, to_shelf: bool },
+    Submit { payload: Payload, to_shelf: bool },
     Resume { sid: String, title: String },
 }
 
@@ -485,6 +632,10 @@ enum Report {
     Done { notice: Option<Notice>, job: Job },
     /// Voice setup ended, with the last line it printed on failure.
     Setup(Result<(), String>),
+    /// A listen's text is ready and it is starting (true), or it ended (false).
+    Listening(bool),
+    /// The clipboard's text, or the raw error from reading it.
+    Clipboard(Result<String, String>),
 }
 
 fn saving_notice(title: &str) -> Notice {
@@ -562,6 +713,18 @@ impl Desk {
             ctx.set_zoom_factor(prefs::clamp_zoom(zoom));
         }
 
+        // The front door shows while nothing is loaded; the box gets the
+        // caret when it first appears. The sheet belongs to the reader.
+        let door = self.world.phase == Phase::Nothing;
+        if door {
+            self.composer.sheet_open = false;
+            if !self.door_shown {
+                self.composer.focus_box();
+            }
+        }
+        self.door_shown = door;
+
+        self.composer_keys(ctx);
         self.keys(ctx);
         self.update_title(ctx);
 
@@ -579,9 +742,7 @@ impl Desk {
         if !self.setup_ok {
             egui::Panel::top("setup_banner").show(ui, |ui| ui_setup_banner(ui, self));
         }
-        // The old capture strip sits directly above the player and the old
-        // shelf list on the left, until later tasks replace both.
-        let capture_rect = egui::Panel::bottom("capture").show(ui, |ui| ui_capture(ui, self)).response.rect;
+        // The old shelf list sits on the left until a later task replaces it.
         if !narrow(ctx) {
             egui::Panel::left("library")
                 .default_size(260.0)
@@ -590,32 +751,122 @@ impl Desk {
         }
         // The menu may have changed the look this frame.
         let tokens = theme::Tokens::of(self.prefs.look);
-        let seek = egui::CentralPanel::default()
+        let voices_ok = self.setup_ok;
+        let mut composer_ev = None;
+        let central = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(tokens.page))
             .show(ui, |ui| {
-                reader::show(ui, &mut self.reader, &self.world, &tokens, &self.prefs)
-            })
-            .inner;
-        if let Some(reader::ReaderEvent::Seek(i)) = seek {
+                if door {
+                    let last = last_continue(&self.world.lib);
+                    let last = last.as_ref().map(|l| (l.title.as_str(), l.meta.as_str()));
+                    composer_ev =
+                        composer::show_front_door(ui, &mut self.composer, last, voices_ok, &tokens, &self.prefs);
+                    None
+                } else {
+                    reader::show(ui, &mut self.reader, &self.world, &tokens, &self.prefs)
+                }
+            });
+        if let Some(reader::ReaderEvent::Seek(i)) = central.inner {
             self.seek_paragraph(i);
         }
+        if !door {
+            let area = central.response.rect;
+            if let Some(ev) = composer::show_sheet(ctx, area, &mut self.composer, voices_ok, &tokens, &self.prefs) {
+                composer_ev = Some(ev);
+            }
+        }
+        if let Some(ev) = composer_ev {
+            self.composer_event(ev);
+        }
 
-        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
-            self.spawn_inputs(vec![f.path().display().to_string()], false);
+        // Dropped files go in the box, ready for one Enter.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
+        });
+        if !dropped.is_empty() {
+            self.composer.stage(dropped);
+            self.show_composer();
         }
 
         self.file_dialog.update(ctx);
         if let Some(path) = self.file_dialog.take_picked() {
-            self.capture_path = path.display().to_string();
+            self.composer.stage(vec![path]);
+            self.sheet_before_pick = false;
+            self.show_composer();
+        } else if self.sheet_before_pick
+            && !matches!(self.file_dialog.state(), egui_file_dialog::DialogState::Open)
+        {
+            self.sheet_before_pick = false;
+            self.show_composer();
         }
 
-        // Notices sit above the player and, while it remains, the capture strip.
+        // Notices sit just above the player.
         let tokens = theme::Tokens::of(self.prefs.look);
-        let anchor = player_rect.union(capture_rect);
-        if let Some(a) = self.notices.show(ctx, anchor, &tokens, &self.prefs) {
+        if let Some(a) = self.notices.show(ctx, player_rect, &tokens, &self.prefs) {
             let job = self.notices.acted_job();
             self.notice_action(a, job);
         }
+    }
+}
+
+/// Where the most recent Continue item is.
+enum Target {
+    Session(String),
+    Shelf(String),
+}
+
+/// The most recent Continue item, as the front door's card shows it.
+struct Last {
+    title: String,
+    meta: String,
+    target: Target,
+}
+
+/// The item saved most recently with a place to pick up from: a session's
+/// resume point or a shelf item's saved position.
+fn last_continue(lib: &data::Library) -> Option<Last> {
+    let session = lib.resume.iter().max_by_key(|r| r.saved_at).map(|r| {
+        let last = Last {
+            title: data::display_title(&r.title),
+            meta: format!("Stopped at paragraph {}", r.chunk_idx + 1),
+            target: Target::Session(r.session.clone()),
+        };
+        (r.saved_at, last)
+    });
+    let shelf = lib
+        .shelf
+        .iter()
+        .filter_map(|s| s.resume_secs.map(|secs| (s, secs)))
+        .max_by_key(|(s, _)| s.resume_at)
+        .map(|(s, secs)| {
+            let left = s.duration.map(|d| (d - secs).max(0.0));
+            let meta = match (secs >= 60.0, left) {
+                (true, Some(l)) => format!("{} in, {} left", span(secs), span(l)),
+                (true, None) => format!("{} in", span(secs)),
+                (false, Some(l)) => format!("{} left", span(l)),
+                (false, None) => "On your shelf".to_string(),
+            };
+            let last = Last {
+                title: data::display_title(&s.title),
+                meta,
+                target: Target::Shelf(s.slug.clone()),
+            };
+            (s.resume_at, last)
+        });
+    match (session, shelf) {
+        (Some(a), Some(b)) => Some(if b.0 > a.0 { b.1 } else { a.1 }),
+        (a, b) => a.or(b).map(|(_, l)| l),
+    }
+}
+
+/// A length in words: "under a minute", "12 min", "6 h 20 min".
+fn span(secs: f64) -> String {
+    let mins = (secs / 60.0).round() as u64;
+    match (mins / 60, mins % 60) {
+        (0, 0) => "under a minute".to_string(),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
     }
 }
 
@@ -672,6 +923,11 @@ fn ui_setup_banner(ui: &mut egui::Ui, app: &mut Desk) {
 }
 
 fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
+    ui.add_space(12.0);
+    let tokens = theme::Tokens::of(app.prefs.look);
+    if composer::new_button(ui, &tokens) {
+        app.show_composer();
+    }
     ui.add_space(6.0);
     let world = app.world.clone();
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -819,51 +1075,6 @@ fn armed_remove_button(ui: &mut egui::Ui, app: &mut Desk, key: &str) -> bool {
         ui.ctx().request_repaint_after(Duration::from_secs(3));
     }
     false
-}
-
-fn ui_capture(ui: &mut egui::Ui, app: &mut Desk) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::multiline(&mut app.capture_text)
-                .hint_text("paste text to hear…")
-                .desired_rows(2)
-                .desired_width(ui.available_width() - 220.0),
-        );
-        ui.vertical(|ui| {
-            if ui.button("🔊 Speak now").clicked() && !app.capture_text.trim().is_empty() {
-                let text = std::mem::take(&mut app.capture_text);
-                app.spawn_text(text, false);
-            }
-            if ui.button("📚 Add to shelf").clicked() && !app.capture_text.trim().is_empty() {
-                let text = std::mem::take(&mut app.capture_text);
-                app.spawn_text(text, true);
-            }
-        });
-    });
-    ui.horizontal(|ui| {
-        if ui.button("📂").on_hover_text("pick a file to read").clicked() {
-            app.file_dialog.pick_file();
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut app.capture_path)
-                .hint_text("URL or file path…")
-                .desired_width(ui.available_width() - 260.0),
-        );
-        if app.in_flight > 0 {
-            ui.spinner();
-            ui.label(egui::RichText::new("working…").weak());
-        }
-        if ui.button("🔊 Speak").clicked() && !app.capture_path.trim().is_empty() {
-            let arg = std::mem::take(&mut app.capture_path);
-            app.spawn_inputs(vec![arg], false);
-        }
-        if ui.button("📚 Shelf").clicked() && !app.capture_path.trim().is_empty() {
-            let arg = std::mem::take(&mut app.capture_path);
-            app.spawn_inputs(vec![arg], true);
-        }
-    });
-    ui.add_space(4.0);
 }
 
 #[cfg(test)]

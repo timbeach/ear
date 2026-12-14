@@ -6,7 +6,7 @@ use crate::data::{
     current_paragraph, display_title, load_doc, scan_library_with, session_doc, snapshot, Library, ReaderDoc,
     SidecarCache, Snapshot,
 };
-use ear::session::{self, Manifest};
+use ear::session::{self, Manifest, State};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,29 +61,32 @@ pub fn fresh(made_recently: bool, listen_in_flight: bool, is_session: bool, same
     (made_recently || (listen_in_flight && is_session)) && !(same_item && was == Phase::Ended)
 }
 
-/// "Set aside Title. It is under Continue." when the item that was in play
-/// is no longer loaded and a place in it was saved.
-#[cfg_attr(not(test), expect(dead_code, reason = "used once the desk watches the world for notices"))]
+/// "Set aside Title. It is under Continue." when the item that was loaded
+/// no longer is and a place in it was saved just now: one that `prev` did
+/// not have. A place saved long ago says nothing about this change.
 pub fn set_aside(prev: &World, cur: &World) -> Option<String> {
     let old = prev.doc.as_ref()?;
-    if !matches!(prev.phase, Phase::Preparing | Phase::Playing | Phase::Paused) {
-        return None;
-    }
     if cur.doc.as_ref().is_some_and(|d| d.key == old.key) {
         return None;
     }
-    let st = &cur.snap.state;
-    let saved = if old.session {
-        st.resume.iter().any(|r| r.session == old.key)
-    } else {
-        st.shelf_resume.contains_key(&old.key)
+    let place = |st: &State| {
+        if old.session {
+            st.resume
+                .iter()
+                .find(|r| r.session == old.key)
+                .map(|r| (r.saved_at, r.chunk_idx, r.secs.to_bits()))
+        } else {
+            let at = st.shelf_resume_at.get(&old.key).copied().unwrap_or(0);
+            st.shelf_resume.get(&old.key).map(|s| (at, 0, s.to_bits()))
+        }
     };
-    saved.then(|| format!("Set aside {}. It is under Continue.", display_title(&old.title)))
+    let now = place(&cur.snap.state)?;
+    (place(&prev.snap.state) != Some(now))
+        .then(|| format!("Set aside {}. It is under Continue.", display_title(&old.title)))
 }
 
 /// "Title is on your shelf." for each render that was running and whose
 /// item is now on the shelf.
-#[cfg_attr(not(test), expect(dead_code, reason = "used once the desk watches the world for notices"))]
 pub fn renders_finished(prev: &Library, cur: &Library) -> Vec<String> {
     prev.rendering
         .iter()
@@ -193,7 +196,6 @@ impl Poller {
     /// the window reacts at once.
     /// Tells the poller a listen the desk started is under way (or is over),
     /// so an active session with nothing loaded yet reads as getting ready.
-    #[expect(dead_code, reason = "used once the desk submits from the composer")]
     pub fn set_listen_in_flight(&self, on: bool) {
         self.shared.listen_in_flight.store(on, Ordering::Relaxed);
     }
@@ -431,8 +433,13 @@ mod tests {
         let unsaved = world(Some(doc("s2", "other", true)), Phase::Preparing, State::default());
         assert_eq!(set_aside(&old, &unsaved), None, "no saved position, nothing to say");
 
-        let same = world(Some(doc("s1", "deep_dive", true)), Phase::Playing, saved);
+        let same = world(Some(doc("s1", "deep_dive", true)), Phase::Playing, saved.clone());
         assert_eq!(set_aside(&old, &same), None, "the same item is still loaded");
+
+        // a place saved before this change says nothing about it
+        let had = world(Some(doc("s1", "deep_dive", true)), Phase::Nothing, saved.clone());
+        let new = world(Some(doc("s2", "other", true)), Phase::Preparing, saved);
+        assert_eq!(set_aside(&had, &new), None, "the place was already there");
 
         // a shelf item keeps its place by slug
         let shelf = world(Some(doc("book", "A Book", false)), Phase::Paused, State::default());

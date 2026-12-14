@@ -2,7 +2,9 @@
 //! fall back to an emoji font. Each one is designed on an 18 unit square (the
 //! mockup's SVG grid) and scaled to fit the middle of `rect`.
 
-use eframe::egui::{emath::GuiRounding, pos2, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use eframe::egui::{
+    emath::GuiRounding, pos2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
+};
 
 /// Grid units on a side.
 const UNITS: f32 = 18.0;
@@ -133,4 +135,31 @@ pub fn arrow_down(painter: &Painter, rect: Rect, color: Color32) {
     let g = Grid::new(painter, rect);
     g.line(painter, &[(9.0, 3.0), (9.0, 15.0)], color);
     g.line(painter, &[(4.0, 10.0), (9.0, 15.0), (14.0, 10.0)], color);
+}
+
+/// A plus: new.
+pub fn plus(painter: &Painter, rect: Rect, color: Color32) {
+    let g = Grid::new(painter, rect);
+    g.line(painter, &[(9.0, 3.0), (9.0, 15.0)], color);
+    g.line(painter, &[(3.0, 9.0), (15.0, 9.0)], color);
+}
+
+/// A clipboard in outline: paste.
+pub fn clipboard(painter: &Painter, rect: Rect, color: Color32) {
+    let g = Grid::new(painter, rect);
+    let board = Rect::from_min_max(g.free(4.0, 3.5), g.free(14.0, 15.5));
+    let round = CornerRadius::same((1.5 * g.unit).round() as u8);
+    painter.rect_stroke(board, round, g.stroke(color), StrokeKind::Middle);
+    g.line(painter, &[(7.0, 3.5), (7.0, 2.0), (11.0, 2.0), (11.0, 3.5)], color);
+}
+
+/// A folder in outline, its tab on the left: open a file.
+pub fn folder(painter: &Painter, rect: Rect, color: Color32) {
+    let g = Grid::new(painter, rect);
+    let edge = [
+        (3.5, 4.5), (7.5, 4.5), (9.0, 6.5), (14.5, 6.5), (15.5, 7.5),
+        (15.5, 13.5), (14.5, 14.5), (3.5, 14.5), (2.5, 13.5), (2.5, 5.5),
+    ];
+    let edge = edge.iter().map(|&(x, y)| g.free(x, y)).collect();
+    painter.add(Shape::closed_line(edge, g.stroke(color)));
 }

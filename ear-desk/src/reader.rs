@@ -329,7 +329,7 @@ pub fn show(
         st.probe = None;
         ui.centered_and_justified(|ui| {
             ui.label(
-                egui::RichText::new("Nothing playing. Paste text below, or pick from the library.")
+                egui::RichText::new("Nothing to show yet.")
                     .color(t.text2),
             );
         });
