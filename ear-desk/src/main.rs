@@ -1,6 +1,7 @@
 mod data;
 mod follow;
 mod icons;
+mod notices;
 mod player;
 mod poll;
 mod prefs;
@@ -9,6 +10,7 @@ mod theme;
 
 use ear::config::{self, Config};
 use ear::mpv::Mpv;
+use notices::{plain_error, Notice, NoticeAction, Notices};
 use player::PlayerEvent;
 use poll::{Poller, World};
 use prefs::Prefs;
@@ -56,14 +58,19 @@ struct Desk {
     last_setup_check: Instant,
     capture_text: String,
     capture_path: String,
-    status: String,
+    /// What the desk has to tell the user, shown just above the player.
+    notices: Notices,
+    /// The frame time notices were last aged at, in seconds.
+    notice_clock: Option<f64>,
+    /// The job behind the last error that offers Try again.
+    retry: Option<Job>,
     rm_armed: Option<(String, Instant)>,
     setup_ok: bool,
     setup_running: bool,
     in_flight: usize,
     file_dialog: egui_file_dialog::FileDialog,
-    bg_tx: mpsc::Sender<String>,
-    bg_rx: mpsc::Receiver<String>,
+    bg_tx: mpsc::Sender<Report>,
+    bg_rx: mpsc::Receiver<Report>,
     prefs: Prefs,
     /// No saved preferences at startup: pick a starting zoom once the monitor is known.
     pending_first_run_zoom: bool,
@@ -90,7 +97,9 @@ impl Desk {
             last_setup_check: Instant::now(),
             capture_text: String::new(),
             capture_path: String::new(),
-            status: String::new(),
+            notices: Notices::default(),
+            notice_clock: None,
+            retry: None,
             rm_armed: None,
             setup_ok: ear::engine::engine_available(&base),
             setup_running: false,
@@ -124,18 +133,55 @@ impl Desk {
         }
     }
 
-    fn set_status(&mut self, msg: impl Into<String>) {
-        self.status = msg.into();
+    /// Shows a notice. A Try again with no job to run again loses the button.
+    fn notify(&mut self, mut n: Notice, job: Option<Job>) {
+        if n.action == Some(NoticeAction::TryAgain) {
+            match job {
+                Some(j) => self.retry = Some(j),
+                None => n.action = None,
+            }
+        }
+        self.notices.push(n);
+    }
+
+    /// Shows an engine error in plain words.
+    fn fail(&mut self, e: &anyhow::Error) {
+        self.notify(plain_error(&format!("{e:#}"), None), None);
+    }
+
+    /// Carries out the button pressed on a notice.
+    fn notice_action(&mut self, a: NoticeAction) {
+        match a {
+            // Nothing can be undone yet; removing gains an Undo later.
+            NoticeAction::Undo => {}
+            NoticeAction::TryAgain => {
+                if let Some(job) = self.retry.take() {
+                    self.run(job);
+                }
+            }
+            NoticeAction::CopyCommand(cmd) => {
+                self.ctx.copy_text(cmd);
+                self.notices.push(Notice::info("Copied."));
+            }
+            NoticeAction::OpenFile => self.file_dialog.pick_file(),
+            NoticeAction::DownloadVoices => self.start_setup(),
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// Ages the notices by the time since the last frame.
+    fn age_notices(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let dt = self.notice_clock.map_or(0.0, |then| (now - then).max(0.0)) as f32;
+        self.notice_clock = Some(now);
+        // Nothing carries Undo yet, so an expired notice needs no finishing.
+        let _expired = self.notices.tick(dt);
     }
 
     fn mpv_do(&mut self, f: impl FnOnce(&Mpv) -> anyhow::Result<()>) {
-        match Mpv::connect() {
-            Ok(mpv) => {
-                if let Err(e) = f(&mpv) {
-                    self.set_status(format!("mpv: {e}"));
-                }
-            }
-            Err(_) => self.set_status("nothing playing"),
+        match Mpv::connect().and_then(|mpv| f(&mpv)) {
+            Ok(()) => {}
+            Err(e) => self.fail(&e),
         }
         self.poller.nudge();
     }
@@ -154,14 +200,20 @@ impl Desk {
                 self.ctx.request_repaint_after(Duration::from_secs(1));
             }
         }
-        while let Ok(msg) = self.bg_rx.try_recv() {
-            if msg.starts_with("setup") {
-                self.setup_running = false;
-                self.setup_ok = ear::engine::engine_available(&self.base);
-            } else {
-                self.in_flight = self.in_flight.saturating_sub(1);
+        while let Ok(report) = self.bg_rx.try_recv() {
+            match report {
+                Report::Setup(result) => {
+                    self.setup_running = false;
+                    self.setup_ok = ear::engine::engine_available(&self.base);
+                    self.notify(setup_notice(result), None);
+                }
+                Report::Done { notice, job } => {
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                    if let Some(n) = notice {
+                        self.notify(n, Some(job));
+                    }
+                }
             }
-            self.status = msg;
             self.poller.nudge();
         }
     }
@@ -181,7 +233,7 @@ impl Desk {
         match ev {
             PlayerEvent::Toggle => {
                 if let Err(e) = ear::play::toggle(&self.base) {
-                    self.set_status(format!("{e}"));
+                    self.fail(&e);
                 }
             }
             PlayerEvent::Prev | PlayerEvent::Next => {
@@ -281,7 +333,7 @@ impl Desk {
         if doc.session {
             let m = match ear::session::load_manifest(&self.base, &doc.key) {
                 Ok(m) => m,
-                Err(e) => return self.set_status(format!("{e}")),
+                Err(e) => return self.fail(&e),
             };
             let base = self.base.clone();
             self.mpv_do(move |mpv| ear::play::seek_to_paragraph(&base, mpv, &m, idx));
@@ -304,74 +356,168 @@ impl Desk {
         });
     }
 
-    fn spawn_text(&mut self, text: String, to_shelf: bool) {
-        let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
-        let ctx = self.ctx.clone();
+    /// Starts a job again, as Try again asks.
+    fn run(&mut self, job: Job) {
+        match job {
+            Job::Text { text, to_shelf } => self.spawn_text(text, to_shelf),
+            Job::Inputs { inputs, to_shelf } => self.spawn_inputs(inputs, to_shelf),
+            Job::Resume { sid, title } => self.spawn_resume(sid, title),
+        }
+    }
+
+    /// Runs `work` on a background thread; its notice, if any, comes back
+    /// with the job so Try again can run it once more.
+    fn spawn_job(&mut self, job: Job, work: impl FnOnce() -> Option<Notice> + Send + 'static) {
+        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
         self.in_flight += 1;
-        self.set_status(if to_shelf { "rendering to shelf…" } else { "synthesizing…" });
         std::thread::spawn(move || {
+            let _ = tx.send(Report::Done { notice: work(), job });
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_text(&mut self, text: String, to_shelf: bool) {
+        let (base, cfg) = (self.base.clone(), self.cfg.clone());
+        let job = Job::Text { text: text.clone(), to_shelf };
+        self.spawn_job(job, move || {
             let ing = ear::ingest::ingest_text_plain(&text, "desk paste");
-            let title = ing.title.clone();
+            let title = data::display_title(&ing.title);
             let r = if to_shelf {
                 ear::shelf::add(&base, vec![ing], &cfg)
             } else {
                 ear::play::speak(&base, vec![ing], &Default::default(), &cfg)
             };
-            let _ = tx.send(match r {
-                Ok(()) => format!("ok: {title}"),
-                Err(e) => format!("error: {e}"),
-            });
-            ctx.request_repaint();
+            match r {
+                Ok(()) if to_shelf => Some(saving_notice(&title)),
+                Ok(()) => None,
+                Err(e) => Some(plain_error(&format!("{e:#}"), None)),
+            }
         });
     }
 
     fn spawn_resume(&mut self, sid: String, title: String) {
-        let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
-        let ctx = self.ctx.clone();
-        self.in_flight += 1;
-        self.set_status(format!("resuming {title}"));
-        std::thread::spawn(move || {
+        let (base, cfg) = (self.base.clone(), self.cfg.clone());
+        let job = Job::Resume { sid: sid.clone(), title };
+        self.spawn_job(job, move || {
             let r = ear::play::resume_session(&base, &cfg, &sid).and_then(|r| match r.missing_from {
                 Some(from) => ear::play::continue_session(&base, &cfg, &sid, from, r.activation),
                 None => Ok(()),
             });
-            let _ = tx.send(match r {
-                Ok(()) => format!("ok: resumed {title}"),
-                Err(e) => format!("error: {e}"),
-            });
-            ctx.request_repaint();
+            r.err().map(|e| plain_error(&format!("{e:#}"), None))
         });
     }
 
     fn spawn_inputs(&mut self, inputs: Vec<String>, to_shelf: bool) {
-        let (base, cfg, tx) = (self.base.clone(), self.cfg.clone(), self.bg_tx.clone());
-        let ctx = self.ctx.clone();
-        self.in_flight += 1;
-        self.set_status(if to_shelf { "rendering to shelf…" } else { "ingesting…" });
-        std::thread::spawn(move || {
+        let (base, cfg) = (self.base.clone(), self.cfg.clone());
+        if let Some(n) = opening_notice(&inputs) {
+            self.notify(n, None);
+        }
+        let job = Job::Inputs { inputs: inputs.clone(), to_shelf };
+        self.spawn_job(job, move || {
             let mut ings = Vec::new();
             for arg in &inputs {
                 match ear::ingest::ingest(&ear::ingest::classify(arg)) {
                     Ok(i) => ings.push(i),
-                    Err(e) => {
-                        let _ = tx.send(format!("error: {arg}: {e}"));
-                        ctx.request_repaint();
-                        return;
-                    }
+                    Err(e) => return Some(plain_error(&format!("{e:#}"), Some(&input_name(arg)))),
                 }
             }
-            let desc = ings.first().map(|i| i.title.clone()).unwrap_or_default();
+            let title = ings.first().map(|i| data::display_title(&i.title)).unwrap_or_default();
             let r = if to_shelf {
                 ear::shelf::add(&base, ings, &cfg)
             } else {
                 ear::play::speak(&base, ings, &Default::default(), &cfg)
             };
-            let _ = tx.send(match r {
-                Ok(()) => format!("ok: {desc}"),
-                Err(e) => format!("error: {e}"),
-            });
+            match r {
+                Ok(()) if to_shelf => Some(saving_notice(&title)),
+                Ok(()) => None,
+                Err(e) => {
+                    let name = inputs.first().map(|a| input_name(a));
+                    Some(plain_error(&format!("{e:#}"), name.as_deref()))
+                }
+            }
+        });
+    }
+
+    /// Runs `ear-cli setup` on a background thread, once at a time.
+    fn start_setup(&mut self) {
+        if self.setup_running {
+            return;
+        }
+        self.setup_running = true;
+        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let exe = std::env::current_exe()
+                .ok()
+                .map(|me| me.with_file_name("ear-cli"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| "ear-cli".into());
+            let out = std::process::Command::new(exe).arg("setup").output();
+            let _ = tx.send(Report::Setup(match out {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => Err(String::from_utf8_lossy(&o.stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or("unknown error")
+                    .to_string()),
+                Err(e) => Err(format!("ear-cli may be missing: {e}")),
+            }));
             ctx.request_repaint();
         });
+    }
+}
+
+/// A job the desk ran on a background thread, kept so it can run again.
+#[derive(Clone)]
+enum Job {
+    Text { text: String, to_shelf: bool },
+    Inputs { inputs: Vec<String>, to_shelf: bool },
+    Resume { sid: String, title: String },
+}
+
+/// What a background thread sends back to the window.
+enum Report {
+    /// A job ended; `notice` says how, when that needs saying.
+    Done { notice: Option<Notice>, job: Job },
+    /// Voice setup ended, with the last line it printed on failure.
+    Setup(Result<(), String>),
+}
+
+fn saving_notice(title: &str) -> Notice {
+    Notice::info(format!("Saving {title} to your shelf. You can keep listening."))
+}
+
+/// The file name of a path, or "that page" for a link.
+fn input_name(arg: &str) -> String {
+    match ear::ingest::classify(arg) {
+        ear::ingest::Source::Url(_) => "that page".into(),
+        _ => std::path::Path::new(arg)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| arg.to_string()),
+    }
+}
+
+/// What to say while inputs are opened: "Opening name…" or "Fetching the page…".
+fn opening_notice(inputs: &[String]) -> Option<Notice> {
+    let text = match inputs {
+        [] => return None,
+        [one] if matches!(ear::ingest::classify(one), ear::ingest::Source::Url(_)) => {
+            "Fetching the page\u{2026}".to_string()
+        }
+        [one] => format!("Opening {}\u{2026}", input_name(one)),
+        many => format!("Opening {} files\u{2026}", many.len()),
+    };
+    Some(Notice::info(text))
+}
+
+fn setup_notice(result: Result<(), String>) -> Notice {
+    match result {
+        Ok(()) => Notice::info("Voices are ready. Paste something and press Listen now."),
+        Err(detail) => Notice {
+            detail: Some(detail),
+            action: Some(NoticeAction::DownloadVoices),
+            ..Notice::error("The voices didn't install. Check your connection and try again.")
+        },
     }
 }
 
@@ -401,6 +547,7 @@ impl Desk {
     /// One frame of the whole window.
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
+        self.age_notices(ctx);
         self.refresh();
         self.apply_first_run_zoom(ctx);
         // egui's own zoom keys reach 0.2 and 5.0; the desk supports 0.5 to 3.0.
@@ -415,23 +562,21 @@ impl Desk {
 
         let tokens = theme::Tokens::of(self.prefs.look);
         let world = self.world.clone();
-        let events = egui::Panel::bottom("player")
+        let player_out = egui::Panel::bottom("player")
             .exact_size(player::HEIGHT)
             .resizable(false)
             .frame(egui::Frame::new().fill(tokens.panel))
-            .show(ui, |ui| player::show(ui, &world, narrow(ctx), &tokens, &mut self.prefs))
-            .inner;
-        for ev in events {
+            .show(ui, |ui| player::show(ui, &world, narrow(ctx), &tokens, &mut self.prefs));
+        let player_rect = player_out.response.rect;
+        for ev in player_out.inner {
             self.perform(ev);
         }
         if !self.setup_ok {
             egui::Panel::top("setup_banner").show(ui, |ui| ui_setup_banner(ui, self));
         }
-        // The old status line and capture strip sit directly above the player,
-        // and the old shelf list on the left; a later plan replaces all three.
-        egui::Panel::bottom("status")
-            .show(ui, |ui| ui.label(egui::RichText::new(&self.status).weak()));
-        egui::Panel::bottom("capture").show(ui, |ui| ui_capture(ui, self));
+        // The old capture strip sits directly above the player and the old
+        // shelf list on the left, until later tasks replace both.
+        let capture_rect = egui::Panel::bottom("capture").show(ui, |ui| ui_capture(ui, self)).response.rect;
         if !narrow(ctx) {
             egui::Panel::left("library")
                 .default_size(260.0)
@@ -457,6 +602,13 @@ impl Desk {
         self.file_dialog.update(ctx);
         if let Some(path) = self.file_dialog.take_picked() {
             self.capture_path = path.display().to_string();
+        }
+
+        // Notices sit above the player and, while it remains, the capture strip.
+        let tokens = theme::Tokens::of(self.prefs.look);
+        let anchor = player_rect.union(capture_rect);
+        if let Some(a) = self.notices.show(ctx, anchor, &tokens, &self.prefs) {
+            self.notice_action(a);
         }
     }
 }
@@ -508,26 +660,7 @@ fn ui_setup_banner(ui: &mut egui::Ui, app: &mut Desk) {
             ui.spinner();
             ui.label(egui::RichText::new("running ear-cli setup… (downloads ~400 MB of voice models)").weak());
         } else if ui.button("Run setup now").clicked() {
-            app.setup_running = true;
-            let tx = app.bg_tx.clone();
-            let ctx = app.ctx.clone();
-            std::thread::spawn(move || {
-                let exe = std::env::current_exe()
-                    .ok()
-                    .map(|me| me.with_file_name("ear-cli"))
-                    .filter(|p| p.is_file())
-                    .unwrap_or_else(|| "ear-cli".into());
-                let out = std::process::Command::new(exe).arg("setup").output();
-                let _ = tx.send(match out {
-                    Ok(o) if o.status.success() => "setup complete — engines ready".into(),
-                    Ok(o) => format!(
-                        "setup failed: {}",
-                        String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("unknown error")
-                    ),
-                    Err(e) => format!("setup failed to launch: {e}"),
-                });
-                ctx.request_repaint();
-            });
+            app.start_setup();
         }
     });
 }
@@ -556,16 +689,14 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
                     }
                     ui.horizontal(|ui| {
                         if ui.small_button("retry").clicked() {
-                            match ear::shelf::respawn_render(&app.base, &slug) {
-                                Ok(()) => app.set_status(format!("retrying render: {slug}")),
-                                Err(e) => app.set_status(format!("{e}")),
+                            if let Err(e) = ear::shelf::respawn_render(&app.base, &slug) {
+                                app.fail(&e);
                             }
                             app.poller.nudge();
                         }
                         if ui.small_button("dismiss").clicked() {
-                            match ear::shelf::dismiss_render(&app.base, &slug) {
-                                Ok(()) => app.set_status(format!("dismissed render: {slug}")),
-                                Err(e) => app.set_status(format!("{e}")),
+                            if let Err(e) = ear::shelf::dismiss_render(&app.base, &slug) {
+                                app.fail(&e);
                             }
                             app.poller.nudge();
                         }
@@ -596,9 +727,8 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
                 // Truncating fixed-width title button: the panel's drag width
                 // rules the titles, never the other way around.
                 if left_title_button(ui, &label) {
-                    match ear::shelf::play_item(&app.base, &slug) {
-                        Ok(()) => app.set_status(format!("playing shelf: {slug}")),
-                        Err(e) => app.set_status(format!("{e}")),
+                    if let Err(e) = ear::shelf::play_item(&app.base, &slug) {
+                        app.fail(&e);
                     }
                     app.poller.nudge();
                 }
@@ -606,10 +736,10 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
                 if armed_remove_button(ui, app, &key) {
                     match ear::shelf::remove_item(&app.base, &slug) {
                         Ok(t) => {
-                            app.set_status(format!("removed: {t}"));
+                            app.notices.push(Notice::info(format!("Removed {}.", data::display_title(&t))));
                             app.poller.nudge();
                         }
-                        Err(e) => app.set_status(format!("{e}")),
+                        Err(e) => app.fail(&e),
                     }
                 }
             });
@@ -635,10 +765,11 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
                 if armed_remove_button(ui, app, &key) {
                     match ear::play::clear_resume(&app.base, &sid) {
                         Ok(()) => {
-                            app.set_status(format!("cleared resume point: {title}"));
+                            let t = data::display_title(&title);
+                            app.notices.push(Notice::info(format!("Removed {t} from Continue.")));
                             app.poller.nudge();
                         }
-                        Err(e) => app.set_status(format!("{e}")),
+                        Err(e) => app.fail(&e),
                     }
                 }
             });

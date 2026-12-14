@@ -111,6 +111,23 @@ pub fn arrow_up(painter: &Painter, rect: Rect, color: Color32) {
     g.line(painter, &[(4.0, 8.0), (9.0, 3.0), (14.0, 8.0)], color);
 }
 
+/// A warning: a triangle in outline with an exclamation mark inside.
+pub fn warning(painter: &Painter, rect: Rect, color: Color32) {
+    let g = Grid::new(painter, rect);
+    let edge = [(9.0, 2.0), (16.6, 15.6), (1.4, 15.6)];
+    let edge = edge.iter().map(|&(x, y)| g.free(x, y)).collect();
+    painter.add(Shape::closed_line(edge, g.stroke(color)));
+    g.line(painter, &[(9.0, 6.8), (9.0, 10.6)], color);
+    g.bar(painter, (8.1, 12.2), (9.9, 14.0), color);
+}
+
+/// A cross: close.
+pub fn close(painter: &Painter, rect: Rect, color: Color32) {
+    let g = Grid::new(painter, rect);
+    g.line(painter, &[(4.0, 4.0), (14.0, 14.0)], color);
+    g.line(painter, &[(14.0, 4.0), (4.0, 14.0)], color);
+}
+
 /// An arrow pointing down.
 pub fn arrow_down(painter: &Painter, rect: Rect, color: Color32) {
     let g = Grid::new(painter, rect);
