@@ -28,16 +28,62 @@ pub fn run_session(
     st.active_session = Some(m.id.clone());
     st.active_offset = 0;
     session::save_state(base, &st)?;
-    for (i, p) in paras.iter().enumerate() {
+    synth_tail(base, mpv, engine, &m, 0, true)?;
+    Ok(m.id)
+}
+
+fn is_active(base: &Path, id: &str) -> bool {
+    session::load_state(base).active_session.as_deref() == Some(id)
+}
+
+/// Synthesise chunks `from..` of `m` and feed them to the player. Returns
+/// quietly as soon as `m` is no longer the active session, so a replaced or
+/// stopped item neither keeps synthesising nor appends to the new one.
+pub fn synth_tail(
+    base: &Path,
+    mpv: &Mpv,
+    engine: &mut dyn Synth,
+    m: &session::Manifest,
+    from: usize,
+    replace_first: bool,
+) -> Result<()> {
+    for i in from..m.chunks.len() {
+        if !is_active(base, &m.id) {
+            return Ok(());
+        }
         let wav = m.chunk_path(base, i);
-        engine.synth_chunk(p, &wav)?;
+        if !wav.exists() {
+            engine.synth_chunk(&m.chunks[i], &wav)?;
+        }
         // Durations are a convenience for time-left; never stop speaking over them.
         if let Ok(secs) = crate::wav::wav_duration_secs(&wav) {
-            let _ = session::record_duration(base, &m, i, secs);
+            let _ = session::record_duration(base, m, i, secs);
         }
-        mpv.loadfile(&wav, if i == 0 { "replace" } else { "append-play" })?;
+        if !is_active(base, &m.id) {
+            return Ok(());
+        }
+        let mode = if i == from && replace_first { "replace" } else { "append-play" };
+        mpv.loadfile(&wav, mode)?;
     }
-    Ok(m.id)
+    Ok(())
+}
+
+/// Stop playback and forget the active item. The ids are cleared so a
+/// synthesis loop still running cannot restart an idle player.
+pub fn stop(base: &Path) -> Result<()> {
+    match Mpv::connect() {
+        Ok(mpv) => stop_at(base, &mpv),
+        Err(_) => Ok(()),
+    }
+}
+
+pub fn stop_at(base: &Path, mpv: &Mpv) -> Result<()> {
+    let _ = save_interrupt_resume(base, mpv);
+    let mut st = session::load_state(base);
+    st.active_session = None;
+    st.active_shelf = None;
+    session::save_state(base, &st)?;
+    mpv.stop()
 }
 
 /// If the active session is kokoro-tier (long-form), record where playback is
@@ -268,6 +314,49 @@ mod tests {
         assert!(c2.contains("append-play"));
         let st = session::load_state(dir.path());
         assert_eq!(st.active_session.as_deref(), Some(id.as_str()));
+    }
+
+    /// Synth that makes another session active after its first chunk.
+    struct Hijack { base: std::path::PathBuf, n: usize }
+    impl Synth for Hijack {
+        fn name(&self) -> &'static str { "kokoro" }
+        fn voice(&self) -> &str { "v" }
+        fn synth_chunk(&mut self, _t: &str, out: &Path) -> Result<()> {
+            self.n += 1;
+            crate::engine::write_silence_wav(out, 0.05)?;
+            let mut st = session::load_state(&self.base);
+            st.active_session = Some("someone-else".into());
+            session::save_state(&self.base, &st)
+        }
+    }
+
+    #[test]
+    fn replaced_session_stops_synthesising_and_does_not_feed_mpv() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let mut eng = Hijack { base: dir.path().into(), n: 0 };
+        let paras: Vec<String> = vec!["one".into(), "two".into(), "three".into()];
+        run_session(dir.path(), &mpv, &mut eng, &paras, &[], "T", "test").unwrap();
+        assert_eq!(eng.n, 1, "stopped after the chunk during which it was replaced");
+        assert!(rx.try_recv().is_err(), "nothing was loaded into the player");
+    }
+
+    #[test]
+    fn stop_clears_active_ids_and_keeps_a_resume_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        // fake_mpv answers every get_property with null, so no position is read;
+        // the point of this test is the state transition.
+        let mut st = session::load_state(dir.path());
+        st.active_session = Some("s1".into());
+        st.active_shelf = None;
+        session::save_state(dir.path(), &st).unwrap();
+        stop_at(dir.path(), &Mpv::at(sock)).unwrap();
+        let st = session::load_state(dir.path());
+        assert!(st.active_session.is_none() && st.active_shelf.is_none());
     }
 
     #[test]

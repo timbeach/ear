@@ -128,11 +128,7 @@ fn main() -> Result<()> {
         Some(Cmd::Next) => Mpv::connect()?.next(),
         Some(Cmd::Prev) => Mpv::connect()?.prev(),
         Some(Cmd::Speed { rate }) => Mpv::connect()?.set_speed(rate),
-        Some(Cmd::Stop) => {
-            let mpv = Mpv::connect()?;
-            let _ = play::save_interrupt_resume(&base, &mpv);
-            mpv.stop()
-        }
+        Some(Cmd::Stop) => play::stop(&base),
         Some(Cmd::Resume) => play::resume(&base, &cfg),
         Some(Cmd::Status { short }) => {
             println!("{}", status::status(&base, short));
