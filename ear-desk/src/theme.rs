@@ -2,19 +2,21 @@
 //!
 //! Every colour the desk draws comes from [`Tokens`]; views never use literals.
 
-// The tokens, sizes and helpers below are consumed by the views of later tasks.
-#![allow(dead_code)]
-
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke,
     TextStyle, Vec2,
 };
 use serde::{Deserialize, Serialize};
 
+#[expect(dead_code, reason = "used from the reader view")]
 pub const READER_PT: f32 = 20.0;
+#[expect(dead_code, reason = "used from the reader view")]
 pub const LINE_HEIGHT: f32 = 1.55;
+#[expect(dead_code, reason = "used from the player bar")]
 pub const PLAY_SIZE: f32 = 46.0;
+#[expect(dead_code, reason = "used from the player bar")]
 pub const CTL_SIZE: f32 = 40.0;
+#[expect(dead_code, reason = "used from the library rows")]
 pub const ROW_MIN: f32 = 48.0;
 pub const RADIUS: f32 = 8.0;
 
@@ -36,13 +38,16 @@ pub struct Tokens {
     pub line: Color32,
     pub edge: Color32,
     pub text: Color32,
+    #[cfg_attr(not(test), expect(dead_code, reason = "used from the library and player views"))]
     pub text2: Color32,
     pub dim: Color32,
     pub accent: Color32,
+    #[cfg_attr(not(test), expect(dead_code, reason = "used from the primary buttons"))]
     pub on_accent: Color32,
     pub lit_fill: Color32,
     pub lit_text: Color32,
     pub danger: Color32,
+    #[expect(dead_code, reason = "used from the dialog backdrop")]
     pub scrim: Color32,
 }
 
@@ -108,6 +113,7 @@ fn luminance(c: Color32) -> f32 {
 }
 
 /// WCAG contrast ratio of two colours (alpha ignored), always at least 1.0.
+#[cfg_attr(not(test), expect(dead_code, reason="used by the tests only so far; a later view may drop this"))]
 pub fn contrast(a: Color32, b: Color32) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
@@ -213,7 +219,9 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
 }
 
 /// Draws `text` with every ASCII digit in a cell as wide as `0`, so changing
-/// numbers do not shift their neighbours.
+/// numbers do not shift their neighbours. It lays out each character on its
+/// own, so it is meant for short number strings, not prose.
+#[expect(dead_code, reason = "used from the player bar clock")]
 pub fn tabular(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) -> egui::Response {
     let cell = ui.ctx().fonts_mut(|f| f.glyph_width(&font, '0'));
     let galleys: Vec<_> = text
