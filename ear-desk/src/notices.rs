@@ -50,6 +50,12 @@ impl Notice {
         Notice { action: Some(NoticeAction::Undo), secs: Some(8.0), ..Notice::info(text) }
     }
 
+    /// Information about work under way: it stays until the desk retires it
+    /// when the work ends.
+    pub fn working(text: impl Into<String>) -> Notice {
+        Notice { secs: None, ..Notice::info(text) }
+    }
+
     /// An error, showing until closed.
     pub fn error(text: impl Into<String>) -> Notice {
         Notice { tone: Tone::Error, text: text.into(), detail: None, action: None, secs: None }
@@ -175,8 +181,13 @@ const MAX_W: f32 = 760.0;
 const RADIUS: u8 = 10;
 const FONT_PT: f32 = 15.0;
 
+/// Names one pushed notice, so the desk can take it away again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NoticeId(u64);
+
 /// A notice and the job its Try again runs, if it has one.
 struct Entry<J> {
+    id: NoticeId,
     notice: Notice,
     job: Option<J>,
 }
@@ -193,29 +204,46 @@ pub struct Notices<J = ()> {
     drawn: Option<Notice>,
     /// The job of the notice whose action was pressed last.
     acted: Option<J>,
+    /// The id the next pushed notice gets.
+    next_id: u64,
 }
 
 impl<J> Default for Notices<J> {
     fn default() -> Self {
-        Notices { shown: None, queue: VecDeque::new(), gone: Vec::new(), drawn: None, acted: None }
+        Notices {
+            shown: None,
+            queue: VecDeque::new(),
+            gone: Vec::new(),
+            drawn: None,
+            acted: None,
+            next_id: 0,
+        }
     }
 }
 
 impl<J> Notices<J> {
-    pub fn push(&mut self, n: Notice) {
-        self.push_entry(Entry { notice: n, job: None });
+    /// Pushes a notice. The id names it for `retire`; a duplicate of the
+    /// notice showing or last queued is not pushed and gets that one's id.
+    pub fn push(&mut self, n: Notice) -> NoticeId {
+        self.push_entry(n, None)
     }
 
     /// Pushes a notice with the job its Try again runs.
-    pub fn push_with(&mut self, n: Notice, job: J) {
-        self.push_entry(Entry { notice: n, job: Some(job) });
+    pub fn push_with(&mut self, n: Notice, job: J) -> NoticeId {
+        self.push_entry(n, Some(job))
     }
 
-    fn push_entry(&mut self, e: Entry<J>) {
-        let same = |o: &Entry<J>| o.notice.tone == e.notice.tone && o.notice.text == e.notice.text;
-        if self.shown.as_ref().is_some_and(|(s, _)| same(s)) || self.queue.back().is_some_and(same) {
-            return;
+    fn push_entry(&mut self, notice: Notice, job: Option<J>) -> NoticeId {
+        let same = |o: &Entry<J>| o.notice.tone == notice.tone && o.notice.text == notice.text;
+        if let Some((s, _)) = self.shown.as_ref().filter(|(s, _)| same(s)) {
+            return s.id;
         }
+        if let Some(q) = self.queue.back().filter(|q| same(q)) {
+            return q.id;
+        }
+        let id = NoticeId(self.next_id);
+        self.next_id += 1;
+        let e = Entry { id, notice, job };
         match &self.shown {
             None => self.shown = Some((e, 0.0)),
             Some((cur, _)) if cur.notice.tone == Tone::Error => {
@@ -229,6 +257,16 @@ impl<J> Notices<J> {
                     self.went_early(old.notice);
                 }
             }
+        }
+        id
+    }
+
+    /// Takes away the notice `id`, showing or waiting, once what it spoke
+    /// about is over. The next one in line shows. Nothing if it is gone.
+    pub fn retire(&mut self, id: NoticeId) {
+        self.queue.retain(|e| e.id != id);
+        if self.shown.as_ref().is_some_and(|(e, _)| e.id == id) {
+            self.dismiss();
         }
     }
 
@@ -584,6 +622,46 @@ mod tests {
         n.push_with(again("B failed."), 2);
         n.dismiss();
         assert_eq!(n.take_action(), Some((NoticeAction::TryAgain, Some(2))));
+    }
+
+    #[test]
+    fn a_working_notice_stays_until_retired() {
+        let mut n: Notices = Notices::default();
+        let w = n.push(Notice::working("Fetching the page\u{2026}"));
+        assert!(n.tick(60.0).is_empty(), "work under way does not fade");
+        assert_eq!(n.current().unwrap().text, "Fetching the page\u{2026}");
+        n.retire(w);
+        assert!(n.current().is_none());
+        n.retire(w);
+        assert!(n.current().is_none(), "retiring twice is harmless");
+
+        // retiring one notice leaves the others alone
+        let w = n.push(Notice::working("Opening a.pdf\u{2026}"));
+        let e = n.push(Notice::error("bad"));
+        n.retire(w);
+        assert_eq!(n.current().unwrap().text, "bad");
+        n.retire(e);
+        assert!(n.current().is_none());
+    }
+
+    #[test]
+    fn a_retired_notice_waiting_in_line_never_shows() {
+        let mut n: Notices = Notices::default();
+        n.push(Notice::error("first"));
+        let again = Notice { action: Some(NoticeAction::TryAgain), ..Notice::working("Opening a.pdf\u{2026}") };
+        let w = n.push(again);
+        n.push(Notice::error("second"));
+        n.retire(w);
+        n.dismiss();
+        assert_eq!(n.current().unwrap().text, "second", "the retired one left the queue");
+    }
+
+    #[test]
+    fn a_duplicate_push_names_the_notice_already_there() {
+        let mut n: Notices = Notices::default();
+        let a = n.push(Notice::working("Fetching the page\u{2026}"));
+        let b = n.push(Notice::working("Fetching the page\u{2026}"));
+        assert_eq!(a, b);
     }
 
     #[test]

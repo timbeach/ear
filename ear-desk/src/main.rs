@@ -12,7 +12,7 @@ mod theme;
 use composer::{Composer, ComposerEvent, Payload};
 use ear::config::{self, Config};
 use ear::mpv::Mpv;
-use notices::{plain_error, plain_error_at, Notice, NoticeAction, Notices};
+use notices::{plain_error, plain_error_at, Notice, NoticeAction, NoticeId, Notices};
 use player::PlayerEvent;
 use poll::{Phase, Poller, World};
 use prefs::Prefs;
@@ -143,7 +143,9 @@ impl Desk {
     /// run again it loses the button.
     fn notify(&mut self, mut n: Notice, job: Option<Job>) {
         match job {
-            Some(j) if n.action == Some(NoticeAction::TryAgain) => self.notices.push_with(n, j),
+            Some(j) if n.action == Some(NoticeAction::TryAgain) => {
+                self.notices.push_with(n, j);
+            }
             _ => {
                 if n.action == Some(NoticeAction::TryAgain) {
                     n.action = None;
@@ -227,10 +229,18 @@ impl Desk {
                     self.notify(setup_notice(result), None);
                 }
                 Report::Done { notice, job } => {
+                    // A submission that failed comes back to the box, if the
+                    // box is still empty, to be fixed and sent again.
+                    if let (Job::Submit { payload, .. }, Some(n)) = (&job, &notice) {
+                        if n.tone == notices::Tone::Error {
+                            self.composer.restore(payload);
+                        }
+                    }
                     if let Some(n) = notice {
                         self.notify(n, Some(job));
                     }
                 }
+                Report::Opened(id) => self.notices.retire(id),
                 Report::Listening(on) => {
                     self.listens = if on { self.listens + 1 } else { self.listens.saturating_sub(1) };
                     self.poller.set_listen_in_flight(self.listens > 0);
@@ -389,15 +399,31 @@ impl Desk {
         match job {
             Job::Submit { payload, to_shelf } => self.submit(payload, to_shelf),
             Job::Resume { sid, title } => self.spawn_resume(sid, title),
+            Job::PlayShelf { slug } => self.play_shelf(slug),
         }
     }
 
     /// Runs `work` on a background thread; its notice, if any, comes back
     /// with the job so Try again can run it once more.
     fn spawn_job(&mut self, job: Job, work: impl FnOnce() -> Option<Notice> + Send + 'static) {
+        self.spawn_job_working(job, None, work);
+    }
+
+    /// As `spawn_job`, where `working` names a notice saying the job is
+    /// under way: it is taken away when the job ends, however it ends.
+    fn spawn_job_working(
+        &mut self,
+        job: Job,
+        working: Option<NoticeId>,
+        work: impl FnOnce() -> Option<Notice> + Send + 'static,
+    ) {
         let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Report::Done { notice: work(), job });
+            let notice = work();
+            if let Some(id) = working {
+                let _ = tx.send(Report::Opened(id));
+            }
+            let _ = tx.send(Report::Done { notice, job });
             ctx.request_repaint();
         });
     }
@@ -414,19 +440,30 @@ impl Desk {
         });
     }
 
+    /// Starts a shelf item on a background thread: the player may first
+    /// have to be started, which can take seconds.
+    fn play_shelf(&mut self, slug: String) {
+        let base = self.base.clone();
+        let job = Job::PlayShelf { slug: slug.clone() };
+        self.spawn_job(job, move || {
+            ear::shelf::play_item(&base, &slug).err().map(|e| plain_error(&format!("{e:#}"), None))
+        });
+    }
+
     /// Sends what the composer holds: to the player (Listen now) or to the
     /// shelf. Opening, fetching and speaking run on a background thread; a
     /// failure comes back as a notice whose Try again sends it once more.
     fn submit(&mut self, payload: Payload, to_shelf: bool) {
         let (base, cfg) = (self.base.clone(), self.cfg.clone());
-        if let Payload::Inputs(inputs) = &payload {
-            if let Some(n) = opening_notice(inputs) {
-                self.notify(n, None);
-            }
-        }
+        // Opening a file or fetching a page shows a notice that stays until
+        // the text is ready or the job ends.
+        let working = match &payload {
+            Payload::Inputs(inputs) => opening_notice(inputs).map(|n| self.notices.push(n)),
+            Payload::Text(_) => None,
+        };
         let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
         let job = Job::Submit { payload: payload.clone(), to_shelf };
-        self.spawn_job(job, move || {
+        self.spawn_job_working(job, working, move || {
             let (ings, first) = match &payload {
                 Payload::Text(text) => (vec![ear::ingest::ingest_text_plain(text, "desk paste")], None),
                 Payload::Inputs(inputs) => {
@@ -442,19 +479,20 @@ impl Desk {
                     (ings, inputs.first().cloned())
                 }
             };
-            let title = ings.first().map(|i| data::display_title(&i.title)).unwrap_or_default();
+            if let Some(id) = working {
+                let _ = tx.send(Report::Opened(id));
+                ctx.request_repaint();
+            }
+            let title = ings.first().map(|i| data::notice_title(&i.title)).unwrap_or_default();
             let r = if to_shelf {
                 ear::shelf::add(&base, ings, &cfg)
             } else {
-                // The text is ready: from here the new item is getting ready.
-                let say = |on| {
-                    let _ = tx.send(Report::Listening(on));
-                    ctx.request_repaint();
-                };
-                say(true);
-                let r = ear::play::speak(&base, ings, &Default::default(), &cfg);
-                say(false);
-                r
+                // The text is ready: from here the new item is getting ready,
+                // until the guard reports the end, even if speak panics.
+                let _ = tx.send(Report::Listening(true));
+                ctx.request_repaint();
+                let _listening = ListenGuard { tx: tx.clone(), ctx: ctx.clone() };
+                ear::play::speak(&base, ings, &Default::default(), &cfg)
             };
             match r {
                 Ok(()) if to_shelf => Some(saving_notice(&title)),
@@ -536,12 +574,7 @@ impl Desk {
             ComposerEvent::Close => self.close_sheet(),
             ComposerEvent::ContinueLast => match last_continue(&self.world.lib) {
                 Some(Last { target: Target::Session(sid), title, .. }) => self.spawn_resume(sid, title),
-                Some(Last { target: Target::Shelf(slug), .. }) => {
-                    if let Err(e) = ear::shelf::play_item(&self.base, &slug) {
-                        self.fail(&e);
-                    }
-                    self.poller.nudge();
-                }
+                Some(Last { target: Target::Shelf(slug), .. }) => self.play_shelf(slug),
                 None => {}
             },
         }
@@ -624,6 +657,21 @@ impl Desk {
 enum Job {
     Submit { payload: Payload, to_shelf: bool },
     Resume { sid: String, title: String },
+    PlayShelf { slug: String },
+}
+
+/// Reports the end of a listen when dropped, so the poller's flag cannot
+/// stay set if speaking panics.
+struct ListenGuard {
+    tx: mpsc::Sender<Report>,
+    ctx: egui::Context,
+}
+
+impl Drop for ListenGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Report::Listening(false));
+        self.ctx.request_repaint();
+    }
 }
 
 /// What a background thread sends back to the window.
@@ -634,6 +682,9 @@ enum Report {
     Setup(Result<(), String>),
     /// A listen's text is ready and it is starting (true), or it ended (false).
     Listening(bool),
+    /// The text of a submission is ready (or its job ended): the notice
+    /// saying it was being opened goes.
+    Opened(NoticeId),
     /// The clipboard's text, or the raw error from reading it.
     Clipboard(Result<String, String>),
 }
@@ -663,7 +714,7 @@ fn opening_notice(inputs: &[String]) -> Option<Notice> {
         [one] => format!("Opening {}\u{2026}", input_name(one)),
         many => format!("Opening {} files\u{2026}", many.len()),
     };
-    Some(Notice::info(text))
+    Some(Notice::working(text))
 }
 
 fn setup_notice(result: Result<(), String>) -> Notice {
@@ -989,16 +1040,13 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
                 // Truncating fixed-width title button: the panel's drag width
                 // rules the titles, never the other way around.
                 if left_title_button(ui, &label) {
-                    if let Err(e) = ear::shelf::play_item(&app.base, &slug) {
-                        app.fail(&e);
-                    }
-                    app.poller.nudge();
+                    app.play_shelf(slug.clone());
                 }
                 let key = format!("shelf:{slug}");
                 if armed_remove_button(ui, app, &key) {
                     match ear::shelf::remove_item(&app.base, &slug) {
                         Ok(t) => {
-                            app.notices.push(Notice::info(format!("Removed {}.", data::display_title(&t))));
+                            app.notices.push(Notice::info(format!("Removed {}.", data::notice_title(&t))));
                             app.poller.nudge();
                         }
                         Err(e) => app.fail(&e),
@@ -1027,7 +1075,7 @@ fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
                 if armed_remove_button(ui, app, &key) {
                     match ear::play::clear_resume(&app.base, &sid) {
                         Ok(()) => {
-                            let t = data::display_title(&title);
+                            let t = data::notice_title(&title);
                             app.notices.push(Notice::info(format!("Removed {t} from Continue.")));
                             app.poller.nudge();
                         }

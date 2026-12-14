@@ -73,6 +73,15 @@ pub fn display_title(title: &str) -> String {
     }
 }
 
+/// A title to set inside a notice's sentence: as `display_title`, without
+/// trailing sentence punctuation, so "Notes." does not read "Notes. is on
+/// your shelf."
+pub fn notice_title(title: &str) -> String {
+    display_title(title)
+        .trim_end_matches(|c: char| matches!(c, '.' | ':' | ';' | ',') || c.is_whitespace())
+        .to_string()
+}
+
 /// What kind of thing an item was made from, in words for the reader.
 pub fn source_label(source: &str, on_shelf: bool) -> &'static str {
     if on_shelf {
@@ -452,6 +461,15 @@ mod tests {
         assert_eq!(display_title("dream_outline"), "dream outline");
         assert_eq!(display_title("Machines of Loving Grace - an essay"), "Machines of Loving Grace - an essay");
         assert_eq!(display_title("  Padded  "), "Padded");
+    }
+
+    #[test]
+    fn titles_in_notices_drop_trailing_punctuation() {
+        assert_eq!(notice_title("Another short note for the shelf."), "Another short note for the shelf");
+        assert_eq!(notice_title("Chapter one: ;, "), "Chapter one");
+        assert_eq!(notice_title("deep_dive"), "deep dive");
+        assert_eq!(notice_title("What now?"), "What now?");
+        assert_eq!(notice_title("v1.2 notes"), "v1.2 notes");
     }
 
     #[test]

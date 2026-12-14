@@ -3,7 +3,7 @@
 //! has changed; an idle desk draws no frames.
 
 use crate::data::{
-    current_paragraph, display_title, load_doc, scan_library_with, session_doc, snapshot, Library, ReaderDoc,
+    current_paragraph, load_doc, notice_title, scan_library_with, session_doc, snapshot, Library, ReaderDoc,
     SidecarCache, Snapshot,
 };
 use ear::session::{self, Manifest, State};
@@ -82,7 +82,7 @@ pub fn set_aside(prev: &World, cur: &World) -> Option<String> {
     };
     let now = place(&cur.snap.state)?;
     (place(&prev.snap.state) != Some(now))
-        .then(|| format!("Set aside {}. It is under Continue.", display_title(&old.title)))
+        .then(|| format!("Set aside {}. It is under Continue.", notice_title(&old.title)))
 }
 
 /// "Title is on your shelf." for each render that was running and whose
@@ -92,7 +92,7 @@ pub fn renders_finished(prev: &Library, cur: &Library) -> Vec<String> {
         .iter()
         .filter(|r| !r.stalled && !cur.rendering.iter().any(|c| c.slug == r.slug))
         .filter_map(|r| cur.shelf.iter().find(|s| s.slug == r.slug))
-        .map(|s| format!("{} is on your shelf.", display_title(&s.title)))
+        .map(|s| format!("{} is on your shelf.", notice_title(&s.title)))
         .collect()
 }
 
@@ -192,14 +192,14 @@ impl Poller {
         Arc::clone(&lock(&self.shared.world))
     }
 
-    /// Look again now instead of at the next tick. Call after any action so
-    /// the window reacts at once.
     /// Tells the poller a listen the desk started is under way (or is over),
     /// so an active session with nothing loaded yet reads as getting ready.
     pub fn set_listen_in_flight(&self, on: bool) {
         self.shared.listen_in_flight.store(on, Ordering::Relaxed);
     }
 
+    /// Look again now instead of at the next tick. Call after any action so
+    /// the window reacts at once.
     pub fn nudge(&self) {
         lock(&self.shared.wake).nudged = true;
         self.shared.cv.notify_one();
