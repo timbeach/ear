@@ -48,17 +48,38 @@ pub fn piper_program() -> &'static str {
     })
 }
 
-/// Is any TTS engine actually usable? True if the kokoro venv exists under
-/// `base` or a piper binary is on PATH. The pre-flight for anything that
-/// would otherwise fail in a background worker nobody is watching.
-pub fn engine_available(base: &Path) -> bool {
+/// The kokoro venv python exists under `base`.
+pub fn kokoro_usable(base: &Path) -> bool {
     base.join("kokoro/venv/bin/python").exists()
-        || Command::new("sh")
-            .arg("-c")
-            .arg(format!("command -v {} >/dev/null 2>&1", piper_program()))
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+}
+
+/// The piper binary is on the path and the configured voice model file exists.
+pub fn piper_usable(cfg: &Config) -> bool {
+    let on_path = Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {} >/dev/null 2>&1", piper_program()))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    on_path && piper_engine(cfg, None).model.exists()
+}
+
+/// Is any TTS engine actually usable? True if the kokoro venv exists under
+/// `base` or piper is installed with its voice model. The pre-flight for
+/// anything that would otherwise fail in a background worker nobody is watching.
+pub fn engine_available(base: &Path) -> bool {
+    kokoro_usable(base) || piper_usable(&config::load())
+}
+
+/// The tier to actually use: the wanted one, unless its engine is missing and
+/// the other one is usable. With neither usable the wanted tier stands, so the
+/// caller's own error is the one reported.
+pub fn effective_tier(wanted: Tier, piper_ok: bool, kokoro_ok: bool) -> Tier {
+    match wanted {
+        Tier::Fast if !piper_ok && kokoro_ok => Tier::Rich,
+        Tier::Rich if !kokoro_ok && piper_ok => Tier::Fast,
+        t => t,
+    }
 }
 
 pub struct Piper {
@@ -291,6 +312,16 @@ mod tests {
         assert_eq!(pick_tier(100, 1500, None), Tier::Fast);
         assert_eq!(pick_tier(1500, 1500, None), Tier::Rich);
         assert_eq!(pick_tier(100, 1500, Some(Tier::Rich)), Tier::Rich);
+    }
+
+    #[test]
+    fn falls_to_the_other_voice_when_one_is_missing() {
+        use Tier::*;
+        assert_eq!(effective_tier(Fast, true, true), Fast);
+        assert_eq!(effective_tier(Fast, false, true), Rich);
+        assert_eq!(effective_tier(Rich, true, false), Fast);
+        assert_eq!(effective_tier(Rich, true, true), Rich);
+        assert_eq!(effective_tier(Fast, false, false), Fast); // nothing usable: let the caller's error stand
     }
 
     #[test]
