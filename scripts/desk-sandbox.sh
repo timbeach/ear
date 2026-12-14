@@ -7,7 +7,7 @@
 #
 # Usage:
 #   desk-sandbox.sh start [--size WxH] [--scale N] [--env NAME=VALUE]... [--empty] [--no-voices] [--release]
-#                                      --release runs an optimised desk (as installed); the default is the debug build
+#                                      --release runs the desk built with --release; the default is the debug build
 #   desk-sandbox.sh shot NAME          writes target/desk-sandbox/shots/NAME.png
 #   desk-sandbox.sh click X Y
 #   desk-sandbox.sh drag X1 Y1 X2 Y2  press at X1 Y1, move in steps, release at X2 Y2
@@ -80,8 +80,11 @@ cmd_start() {
     command -v "$tool" >/dev/null || die "need $tool"
   done
 
+  # The whole workspace in either profile: the desk runs ear-cli from beside
+  # itself for shelf renders and setup, and would otherwise fall back to an
+  # installed one on the path.
   (cd "$ROOT" && cargo build --workspace)
-  [ "$profile" = debug ] || (cd "$ROOT" && cargo build --release -p ear-desk)
+  [ "$profile" = debug ] || (cd "$ROOT" && cargo build --release --workspace)
 
   mkdir -p "$SB/data/ear" "$SB/run/ear" "$SB/config" "$SB/shots"
   chmod 700 "$SB/run"
@@ -107,12 +110,21 @@ for r in json.load(open(sys.argv[1])).get("resume", []):
       [ -d "$REAL_DATA/sessions/$s" ] || continue
       [ -e "$SB/data/ear/sessions/$s" ] || cp -r --reflink=auto "$REAL_DATA/sessions/$s" "$SB/data/ear/sessions/$s"
     done
-    # Shelf: a real directory of per-file symlinks, never a folder symlink.
+    # Shelf: a real directory, never a folder symlink. The audio is linked,
+    # file by file; the .json sidecars are copied as real files, afresh on
+    # every start, because the desk writes sidecars (Rename) and a write
+    # through a link would change real data. The old entry is removed before
+    # copying, so cp never writes through a link left by an older sandbox.
     mkdir -p "$SB/data/ear/shelf"
-    local f
+    local f dest
     for f in "$REAL_DATA/shelf/"*; do
       [ -e "$f" ] || continue
-      ln -sfn "$f" "$SB/data/ear/shelf/$(basename "$f")"
+      dest="$SB/data/ear/shelf/$(basename "$f")"
+      rm -f "$dest"
+      case "$f" in
+        *.json) cp -- "$f" "$dest" ;;
+        *) ln -s "$f" "$dest" ;;
+      esac
     done
     if [ "$voices" = 1 ]; then
       for f in kokoro piper; do

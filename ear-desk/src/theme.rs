@@ -6,6 +6,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke,
     TextStyle, Vec2,
 };
+use crate::prefs::Motion;
 use serde::{Deserialize, Serialize};
 
 #[expect(dead_code, reason = "used from the reader view")]
@@ -153,8 +154,21 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Sets text styles, spacing and every visuals colour from the tokens.
-pub fn apply(ctx: &egui::Context, t: &Tokens) {
+/// How long egui's own fades last under a Motion setting: none when Off, at
+/// most 0.15 s when Reduced, egui's default when Full.
+pub fn animation_time(motion: Motion) -> f32 {
+    motion.dur(egui::Style::default().animation_time)
+}
+
+/// Ties egui's own fades to the Motion setting. Call whenever it changes.
+pub fn apply_motion(ctx: &egui::Context, motion: Motion) {
+    let secs = animation_time(motion);
+    ctx.all_styles_mut(move |s| s.animation_time = secs);
+}
+
+/// Sets text styles, spacing, every visuals colour from the tokens, and the
+/// length of egui's own fades from the Motion setting.
+pub fn apply(ctx: &egui::Context, t: &Tokens, motion: Motion) {
     let focus = Stroke::new(2.0, t.accent);
     let radius = CornerRadius::same(RADIUS as u8);
     let mut v = if luminance(t.page) < 0.5 {
@@ -211,6 +225,7 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
         s.spacing.interact_size.y = 36.0;
         s.spacing.window_margin = Margin::same(12);
     });
+    apply_motion(ctx, motion);
 }
 
 /// Draws `text` with every ASCII digit in a cell as wide as `0`, so changing
@@ -285,6 +300,20 @@ mod tests {
             at_least(t.edge, t.page, 3.0, "edge on page");
             at_least(t.edge, t.panel, 3.0, "edge on panel");
         }
+    }
+
+    #[test]
+    fn egui_fades_follow_the_motion_setting() {
+        let default = egui::Style::default().animation_time;
+        assert_eq!(animation_time(Motion::Off), 0.0);
+        assert_eq!(animation_time(Motion::Reduced), default.min(0.15));
+        assert_eq!(animation_time(Motion::Full), default);
+
+        let ctx = egui::Context::default();
+        apply(&ctx, &Tokens::of(Look::Night), Motion::Off);
+        assert_eq!(ctx.global_style().animation_time, 0.0);
+        apply_motion(&ctx, Motion::Full);
+        assert_eq!(ctx.global_style().animation_time, default);
     }
 
     #[test]

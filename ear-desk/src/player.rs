@@ -5,7 +5,7 @@
 use crate::data::{display_title, source_label, ReaderDoc, Snapshot};
 use crate::icons;
 use crate::poll::{Phase, World};
-use crate::prefs::{LineWidth, Motion, Prefs};
+use crate::prefs::{self, LineWidth, Motion, Prefs};
 use crate::theme::{self, Look, Tokens, BOLD, CTL_SIZE, PLAY_SIZE};
 use eframe::egui::{
     self, text::LayoutJob, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame,
@@ -47,6 +47,8 @@ const SPEAKER: f32 = 18.0;
 const VOLUME_W: f32 = 70.0;
 const VOLUME_RAIL_H: f32 = 4.0;
 const VOLUME_KNOB: f32 = 10.0;
+/// Height of the volume slider's hit area: no target under 36 points.
+const VOLUME_HIT_H: f32 = 36.0;
 /// The spinner ring around play: how far it stands out and how thick it is.
 const RING_OUT: f32 = 5.0;
 const RING_W: f32 = 3.0;
@@ -71,6 +73,12 @@ pub enum PlayerEvent {
     SeekSecs(f64),
     Speed(f64),
     Volume(f64),
+}
+
+/// True while the player holds the item, playing or paused: only then do the
+/// transport, the progress bar and their keys act.
+pub fn transport_live(phase: Phase) -> bool {
+    matches!(phase, Phase::Playing | Phase::Paused)
 }
 
 /// Where a point on the progress bar leads.
@@ -273,7 +281,10 @@ pub fn show(
     let aa_rect = Rect::from_center_size(Pos2::new(x - CTL_SIZE / 2.0, cy), Vec2::splat(CTL_SIZE));
     x -= CTL_SIZE + RIGHT_GAP;
     if !narrow {
-        let vol_rect = Rect::from_min_max(Pos2::new(x - volume_w, cy - TOP_H / 2.0), Pos2::new(x, cy + TOP_H / 2.0));
+        let vol_rect = Rect::from_min_max(
+            Pos2::new(x - volume_w, cy - VOLUME_HIT_H / 2.0),
+            Pos2::new(x, cy + VOLUME_HIT_H / 2.0),
+        );
         volume(ui, vol_rect, world, t, &mut events);
         x -= volume_w + RIGHT_GAP;
     }
@@ -305,7 +316,9 @@ fn progress_bar(
 ) {
     let id = ui.scope_id().with("progress");
     let doc = doc.filter(|d| d.total_secs.is_some_and(|s| s > 0.0) || !d.texts.is_empty());
-    let sense = if doc.is_some() { Sense::click_and_drag() } else { Sense::hover() };
+    // Without a loaded item there is nothing to seek in: the bar only draws.
+    let live = transport_live(world.phase);
+    let sense = if doc.is_some() && live { Sense::click_and_drag() } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense);
     // The rail stops half a knob short of each end, so the knob stays inside.
     let rail = Rect::from_min_max(
@@ -317,8 +330,8 @@ fn progress_bar(
     let Some(doc) = doc else { return };
 
     let frac_at = |p: Pos2| ((p.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
-    let pointer = resp.interact_pointer_pos().or_else(|| resp.hover_pos());
-    let held = resp.dragged() || resp.is_pointer_button_down_on();
+    let pointer = if live { resp.interact_pointer_pos().or_else(|| resp.hover_pos()) } else { None };
+    let held = live && (resp.dragged() || resp.is_pointer_button_down_on());
     // At the end the player holds nothing, so there is no position to read.
     let reported = if world.phase == Phase::Ended {
         1.0
@@ -326,7 +339,7 @@ fn progress_bar(
         progress(doc, current, world.snap.time_pos)
     };
     let pending_id = id.with("pending");
-    if resp.drag_stopped() || resp.clicked() {
+    if live && (resp.drag_stopped() || resp.clicked()) {
         if let Some(p) = pointer {
             let f = frac_at(p);
             events.push(match seek_target(doc, f) {
@@ -355,7 +368,10 @@ fn progress_bar(
     painter.rect_filled(fill, CornerRadius::same(3), t.accent);
     painter.circle_filled(Pos2::new(x, rail.center().y), KNOB / 2.0, t.accent);
 
-    resp.widget_info(|| WidgetInfo::slider(true, shown as f64, "Position"));
+    resp.widget_info(|| WidgetInfo::slider(live, shown as f64, "Position"));
+    if !live {
+        return;
+    }
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if let Some(p) = resp.hover_pos().or(pointer) {
         let tip = match seek_target(doc, frac_at(p)) {
@@ -416,8 +432,7 @@ fn transport(
     motion: Motion,
     events: &mut Vec<PlayerEvent>,
 ) {
-    let phase = world.phase;
-    let live = phase != Phase::Nothing;
+    let live = transport_live(world.phase);
     let cy = mid.center().y;
     let prev = Rect::from_center_size(Pos2::new(mid.left() + CTL_SIZE / 2.0, cy), Vec2::splat(CTL_SIZE));
     let play = Rect::from_center_size(
@@ -485,7 +500,10 @@ fn square_button(
 /// The big round play or pause button, with a spinner ring while preparing.
 fn play_button(ui: &mut egui::Ui, rect: Rect, world: &World, t: &Tokens, motion: Motion) -> bool {
     let phase = world.phase;
-    let enabled = phase != Phase::Nothing;
+    // Drawn as live from the moment an item is chosen, but it only takes a
+    // click while the player holds the item.
+    let shown_live = phase != Phase::Nothing;
+    let enabled = transport_live(phase);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, ui.scope_id().with("play"), sense);
     let painter = ui.painter();
@@ -494,7 +512,7 @@ fn play_button(ui: &mut egui::Ui, rect: Rect, world: &World, t: &Tokens, motion:
     let c = rect.center();
     let playing = phase == Phase::Playing || (phase == Phase::Preparing && !world.snap.paused);
     let icon_rect = Rect::from_center_size(c, Vec2::splat(ICON * scale));
-    if enabled {
+    if shown_live {
         painter.circle_filled(c, r, t.accent);
         if playing {
             icons::pause(painter, icon_rect, t.on_accent);
@@ -513,10 +531,10 @@ fn play_button(ui: &mut egui::Ui, rect: Rect, world: &World, t: &Tokens, motion:
     }
     let name = if playing { "Pause" } else { "Play" };
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
-    let resp = if enabled {
-        resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Play or pause (Space)")
-    } else {
-        resp.on_hover_text(NOTHING_HINT)
+    let resp = match phase {
+        _ if enabled => resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Play or pause (Space)"),
+        Phase::Preparing => resp.on_hover_text("Getting ready"),
+        _ => resp.on_hover_text(NOTHING_HINT),
     };
     enabled && resp.clicked()
 }
@@ -689,10 +707,10 @@ fn menu_rows(ui: &mut egui::Ui, t: &Tokens, prefs: &mut Prefs) {
     };
 
     row(ui, "Text size", &mut |ui| {
-        if option(ui, t, "A+", false, prefs.reader_pt < 32.0) {
+        if option(ui, t, "A+", false, prefs.reader_pt < prefs::READER_PT_MAX) {
             prefs.bump_reader(1);
         }
-        if option(ui, t, "A\u{2212}", false, prefs.reader_pt > 16.0) {
+        if option(ui, t, "A\u{2212}", false, prefs.reader_pt > prefs::READER_PT_MIN) {
             prefs.bump_reader(-1);
         }
     });
@@ -713,12 +731,13 @@ fn menu_rows(ui: &mut egui::Ui, t: &Tokens, prefs: &mut Prefs) {
     });
     if look != prefs.look {
         prefs.look = look;
-        theme::apply(ui.ctx(), &Tokens::of(look));
+        theme::apply(ui.ctx(), &Tokens::of(look), prefs.motion);
     }
     row(ui, "Motion", &mut |ui| {
         for (m, name) in [(Motion::Off, "Off"), (Motion::Reduced, "Reduced"), (Motion::Full, "Full")] {
-            if option(ui, t, name, prefs.motion == m, true) {
+            if option(ui, t, name, prefs.motion == m, true) && prefs.motion != m {
                 prefs.motion = m;
+                theme::apply_motion(ui.ctx(), m);
             }
         }
     });
@@ -800,5 +819,36 @@ mod tests {
         assert_eq!(neighbour_start(&d.times, Some(0), -1), None);
         assert_eq!(neighbour_start(&d.times, Some(2), 1), None);
         assert_eq!(neighbour_start(&d.times, None, 1), None);
+    }
+
+    #[test]
+    fn the_transport_is_live_only_while_something_is_loaded() {
+        assert!(transport_live(Phase::Playing));
+        assert!(transport_live(Phase::Paused));
+        assert!(!transport_live(Phase::Nothing));
+        assert!(!transport_live(Phase::Preparing));
+        assert!(!transport_live(Phase::Ended));
+    }
+
+    fn snap_at(time_pos: f64) -> Snapshot {
+        let mut s = Snapshot::player_down(Default::default());
+        s.mpv_up = true;
+        s.pos = 0;
+        s.time_pos = time_pos;
+        s
+    }
+
+    #[test]
+    fn time_left_on_a_shelf_item_counts_from_inside_the_current_paragraph() {
+        // three paragraphs of ten minutes each; 15 minutes in is 5 minutes into the second
+        let mut d = doc(3, Some(1800.0));
+        d.times = vec![(0.0, 600.0), (600.0, 1200.0), (1200.0, 1800.0)];
+        d.durations = vec![Some(600.0); 3];
+        assert_eq!(time_left(&d, Some(1), &snap_at(900.0)), "about 15 min left");
+    }
+
+    #[test]
+    fn time_left_is_empty_with_no_current_paragraph() {
+        assert_eq!(time_left(&doc(3, Some(30.0)), None, &snap_at(5.0)), "");
     }
 }

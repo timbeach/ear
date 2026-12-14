@@ -376,6 +376,11 @@ pub fn show(
         if let Some((p, frac)) = place {
             prev_off = TOP_PAD + follow::place_after(&fresh.tops, &fresh.slot_h, p, frac);
             restored = true;
+        } else if doc_changed && cur.is_none() {
+            // Nothing to follow yet: a new document starts at its top, not at
+            // the old one's offset.
+            prev_off = 0.0;
+            restored = true;
         }
         st.layout = Some(fresh);
         st.glide = None;
@@ -778,12 +783,16 @@ mod tests {
         }
 
         fn frames(&mut self, n: usize, d: &Arc<ReaderDoc>, cur: usize) {
+            self.frames_at(n, d, Some(cur), Phase::Playing);
+        }
+
+        fn frames_at(&mut self, n: usize, d: &Arc<ReaderDoc>, cur: Option<usize>, phase: Phase) {
             let world = World {
                 snap: crate::data::Snapshot::player_down(Default::default()),
                 lib: Default::default(),
                 doc: Some(Arc::clone(d)),
-                current: Some(cur),
-                phase: Phase::Playing,
+                current: cur,
+                phase,
             };
             let tokens = Tokens::of(crate::theme::Look::Night);
             let prefs = Prefs::default();
@@ -834,6 +843,21 @@ mod tests {
         h.frames(30, &long, 1500);
         assert_eq!(h.offset(), held);
         assert!(!h.st.follow.suspended);
+    }
+
+    #[test]
+    fn a_new_document_with_no_current_paragraph_starts_at_the_top() {
+        let mut long = doc(vec![ParaKind::Body; 2000]);
+        long.key = "long".into();
+        let mut short = doc(vec![ParaKind::Body; 12]);
+        short.key = "short".into();
+        let (long, short) = (Arc::new(long), Arc::new(short));
+
+        let mut h = Harness::new();
+        h.frames(5, &long, 1500);
+        assert!(h.offset() > 10_000.0, "deep in the long document first");
+        h.frames_at(5, &short, None, Phase::Preparing);
+        assert_eq!(h.offset(), 0.0);
     }
 
     #[test]

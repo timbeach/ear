@@ -85,7 +85,7 @@ impl Prefs {
     }
 
     pub fn bump_reader(&mut self, steps: i32) {
-        self.reader_pt = (self.reader_pt + 2.0 * steps as f32).clamp(16.0, 32.0);
+        self.reader_pt = (self.reader_pt + 2.0 * steps as f32).clamp(READER_PT_MIN, READER_PT_MAX);
     }
 
     pub fn remember_dir(&mut self, dir: &Path) {
@@ -94,6 +94,31 @@ impl Prefs {
         self.recent_dirs.insert(0, dir.to_path_buf());
         self.recent_dirs.truncate(RECENT_DIRS);
     }
+}
+
+/// Reader text sizes the menu offers, in points.
+pub const READER_PT_MIN: f32 = 16.0;
+pub const READER_PT_MAX: f32 = 32.0;
+
+impl Prefs {
+    /// Brings values from a hand-edited file back into range.
+    pub fn sanitized(mut self) -> Prefs {
+        self.reader_pt = if self.reader_pt.is_finite() {
+            self.reader_pt.clamp(READER_PT_MIN, READER_PT_MAX)
+        } else {
+            Prefs::default().reader_pt
+        };
+        self
+    }
+}
+
+/// The zoom range the desk supports; egui's own keys go further.
+pub const ZOOM_MIN: f32 = 0.5;
+pub const ZOOM_MAX: f32 = 3.0;
+
+/// `zoom` brought into the supported range.
+pub fn clamp_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() { zoom.clamp(ZOOM_MIN, ZOOM_MAX) } else { 1.0 }
 }
 
 /// The zoom to start with on the very first launch, or `None` to leave it at 1.0.
@@ -173,6 +198,22 @@ mod tests {
         assert_eq!(Motion::Reduced.dur(0.32), 0.15);
         assert_eq!(Motion::Off.dur(0.32), 0.0);
         assert!(Motion::Full.scrolls() && !Motion::Reduced.scrolls() && !Motion::Off.scrolls());
+    }
+
+    #[test]
+    fn a_hand_edited_reader_size_comes_back_into_range() {
+        let load = |text: &str| ron::from_str::<Prefs>(text).unwrap().sanitized().reader_pt;
+        assert_eq!(load("(reader_pt: 400.0)"), 32.0);
+        assert_eq!(load("(reader_pt: 2.0)"), 16.0);
+        assert_eq!(load("(reader_pt: 22.0)"), 22.0);
+    }
+
+    #[test]
+    fn zoom_stays_in_the_supported_range() {
+        assert_eq!(clamp_zoom(0.2), 0.5);
+        assert_eq!(clamp_zoom(5.0), 3.0);
+        assert_eq!(clamp_zoom(1.5), 1.5);
+        assert_eq!(clamp_zoom(f32::NAN), 1.0);
     }
 
     #[test]

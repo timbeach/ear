@@ -331,6 +331,10 @@ pub fn current_paragraph(snap: &Snapshot, doc: &ReaderDoc) -> Option<usize> {
         let idx = snap.state.active_offset + snap.pos as usize;
         (idx < doc.texts.len()).then_some(idx)
     } else {
+        // An idle player reads as time 0: that is no place in the item.
+        if snap.pos < 0 {
+            return None;
+        }
         let t = snap.time_pos;
         doc.times.iter().position(|(s, e)| t >= *s && t < *e)
     }
@@ -387,7 +391,7 @@ mod tests {
     #[test]
     fn current_paragraph_session_and_shelf() {
         let dir = tempfile::tempdir().unwrap();
-        let mut snap = snapshot(dir.path()); // mpv down -> defaults
+        let mut snap = Snapshot::player_down(session::load_state(dir.path()));
         snap.pos = 2;
         snap.state.active_offset = 10;
         let sdoc = ReaderDoc {
@@ -406,6 +410,24 @@ mod tests {
         };
         snap.time_pos = 3.0;
         assert_eq!(current_paragraph(&snap, &shdoc), Some(1));
+    }
+
+    #[test]
+    fn a_shelf_item_has_no_current_paragraph_while_the_player_holds_nothing() {
+        let shdoc = ReaderDoc {
+            key: "k".into(), title: "t".into(), session: false,
+            texts: vec!["a".to_string(), "b".to_string()].into(),
+            times: vec![(0.0, 2.0), (2.0, 4.0)],
+            kinds: Vec::new(), chars: Vec::new(), durations: Vec::new(),
+            total_secs: None, source: String::new(),
+        };
+        let mut snap = Snapshot::player_down(State::default());
+        snap.mpv_up = true;
+        snap.pos = -1;
+        snap.time_pos = 0.0;
+        assert_eq!(current_paragraph(&snap, &shdoc), None);
+        snap.pos = 0;
+        assert_eq!(current_paragraph(&snap, &shdoc), Some(0));
     }
 
     #[test]

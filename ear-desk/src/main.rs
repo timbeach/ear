@@ -35,9 +35,9 @@ fn main() -> eframe::Result {
                 .storage
                 .and_then(|s| eframe::get_value(s, eframe::APP_KEY));
             let first_run = saved.is_none();
-            let prefs = saved.unwrap_or_default();
+            let prefs = saved.unwrap_or_default().sanitized();
             theme::install_fonts(&cc.egui_ctx);
-            theme::apply(&cc.egui_ctx, &theme::Tokens::of(prefs.look));
+            theme::apply(&cc.egui_ctx, &theme::Tokens::of(prefs.look), prefs.motion);
             Ok(Box::new(Desk::new(prefs, first_run, cc.egui_ctx.clone())))
         }),
     )
@@ -166,8 +166,17 @@ impl Desk {
         }
     }
 
-    /// Carries out what the player or a key asked for.
+    /// Carries out what the player or a key asked for. The transport acts
+    /// only while the player holds the item, and speed and volume only while
+    /// the player is up. Nothing here waits on the player.
     fn perform(&mut self, ev: PlayerEvent) {
+        let allowed = match ev {
+            PlayerEvent::Speed(_) | PlayerEvent::Volume(_) => self.world.snap.mpv_up,
+            _ => player::transport_live(self.world.phase),
+        };
+        if !allowed {
+            return;
+        }
         let doc = self.world.doc.clone();
         match ev {
             PlayerEvent::Toggle => {
@@ -183,14 +192,14 @@ impl Desk {
                     }
                     Some(d) => {
                         if let Some(t) = player::neighbour_start(&d.times, self.world.current, dir) {
-                            self.mpv_do(move |m| m.seek_absolute(t));
+                            self.seek_secs(t);
                         }
                     }
                     None => {}
                 }
             }
             PlayerEvent::SeekPara(i) => self.seek_paragraph(i),
-            PlayerEvent::SeekSecs(s) => self.mpv_do(move |m| m.seek_absolute(s)),
+            PlayerEvent::SeekSecs(s) => self.seek_secs(s),
             PlayerEvent::Speed(v) => {
                 self.speed_asked = Some((v, Instant::now()));
                 self.mpv_do(move |m| m.set_speed(v));
@@ -216,32 +225,41 @@ impl Desk {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        // The file dialog reads its own keys (Escape cancels it): take none.
+        if matches!(self.file_dialog.state(), egui_file_dialog::DialogState::Open) {
+            return;
+        }
         // An open menu closes on Escape by itself; leave the key to it.
         let menu_open = egui::Popup::is_any_open(ctx);
-        use egui::{Key, Modifiers};
+        use egui::Key;
+        // Holding an arrow skips paragraphs; every other key acts once per press.
         let (toggle, prev, next, slower, faster, escape) = ctx.input_mut(|i| {
-            let mut n = |k| i.count_and_consume_key(Modifiers::NONE, k);
+            let mut n = |k, repeats| presses(&mut i.events, k, repeats);
             (
-                n(Key::Space),
-                n(Key::ArrowLeft),
-                n(Key::ArrowRight),
-                n(Key::OpenBracket),
-                n(Key::CloseBracket),
-                !menu_open && i.consume_key(Modifiers::NONE, Key::Escape),
+                n(Key::Space, false),
+                n(Key::ArrowLeft, true),
+                n(Key::ArrowRight, true),
+                n(Key::OpenBracket, false),
+                n(Key::CloseBracket, false),
+                !menu_open && n(Key::Escape, false) > 0,
             )
         });
-        if toggle % 2 == 1 {
-            self.perform(PlayerEvent::Toggle);
-        }
-        if prev > 0 {
-            self.perform(PlayerEvent::Prev);
-        }
-        if next > 0 {
-            self.perform(PlayerEvent::Next);
-        }
-        let steps = faster as i32 - slower as i32;
-        if faster + slower > 0 && steps != 0 {
-            self.perform(PlayerEvent::Speed(player::step_speed(self.speed(), steps)));
+        // The player's keys act only while it holds the item. They are taken
+        // either way, so a press now does not reach a widget instead.
+        if player::transport_live(self.world.phase) {
+            if toggle % 2 == 1 {
+                self.perform(PlayerEvent::Toggle);
+            }
+            if prev > 0 {
+                self.perform(PlayerEvent::Prev);
+            }
+            if next > 0 {
+                self.perform(PlayerEvent::Next);
+            }
+            let steps = faster as i32 - slower as i32;
+            if faster + slower > 0 && steps != 0 {
+                self.perform(PlayerEvent::Speed(player::step_speed(self.speed(), steps)));
+            }
         }
         if escape {
             // A key: back without the glide.
@@ -249,12 +267,9 @@ impl Desk {
         }
     }
 
-    /// "Title (ear)" while something is loaded, "ear" otherwise; sent only on change.
+    /// The window title, sent only on change.
     fn update_title(&mut self, ctx: &egui::Context) {
-        let title = match &self.world.doc {
-            Some(d) => format!("{} (ear)", data::display_title(&d.title)),
-            None => "ear".to_string(),
-        };
+        let title = window_title(self.world.doc.as_deref(), self.world.phase);
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -272,15 +287,21 @@ impl Desk {
             self.mpv_do(move |mpv| ear::play::seek_to_paragraph(&base, mpv, &m, idx));
         } else {
             let start = doc.times.get(idx).map(|t| t.0).unwrap_or(0.0);
-            self.mpv_do(move |mpv| {
-                mpv.cmd(vec![
-                    serde_json::json!("seek"),
-                    serde_json::json!(start),
-                    serde_json::json!("absolute"),
-                ])
-                .map(|_| ())
-            });
+            self.seek_secs(start);
         }
+    }
+
+    /// One seek command to an absolute time. Never the engine's retrying
+    /// seek: that waits up to 3 seconds on a player that holds no file.
+    fn seek_secs(&mut self, secs: f64) {
+        self.mpv_do(move |mpv| {
+            mpv.cmd(vec![
+                serde_json::json!("seek"),
+                serde_json::json!(secs),
+                serde_json::json!("absolute"),
+            ])
+            .map(|_| ())
+        });
     }
 
     fn spawn_text(&mut self, text: String, to_shelf: bool) {
@@ -382,6 +403,12 @@ impl Desk {
         let ctx = &ui.ctx().clone();
         self.refresh();
         self.apply_first_run_zoom(ctx);
+        // egui's own zoom keys reach 0.2 and 5.0; the desk supports 0.5 to 3.0.
+        // Set only when out of range: an idle desk is not woken by this.
+        let zoom = ctx.zoom_factor();
+        if prefs::clamp_zoom(zoom) != zoom {
+            ctx.set_zoom_factor(prefs::clamp_zoom(zoom));
+        }
 
         self.keys(ctx);
         self.update_title(ctx);
@@ -432,6 +459,35 @@ impl Desk {
             self.capture_path = path.display().to_string();
         }
     }
+}
+
+/// "Title (ear)" while an item is chosen and the player has it, is getting
+/// it ready or has just finished it; "ear" otherwise.
+fn window_title(doc: Option<&data::ReaderDoc>, phase: poll::Phase) -> String {
+    let shows_item = player::transport_live(phase)
+        || matches!(phase, poll::Phase::Preparing | poll::Phase::Ended);
+    match doc {
+        Some(d) if shows_item => format!("{} (ear)", data::display_title(&d.title)),
+        _ => "ear".to_string(),
+    }
+}
+
+/// Takes every press of `key` with no command modifier out of `events`, so
+/// no widget sees it, and counts them; key repeats count only if `repeats`.
+fn presses(events: &mut Vec<egui::Event>, key: egui::Key, repeats: bool) -> usize {
+    let mut count = 0;
+    events.retain(|e| match e {
+        egui::Event::Key { key: k, pressed: true, repeat, modifiers, .. }
+            if *k == key && modifiers.matches_logically(egui::Modifiers::NONE) =>
+        {
+            if repeats || !repeat {
+                count += 1;
+            }
+            false
+        }
+        _ => true,
+    });
+    count
 }
 
 /// True when the window is too narrow for the player's title, volume and time left.
@@ -671,4 +727,49 @@ fn ui_capture(ui: &mut egui::Ui, app: &mut Desk) {
         }
     });
     ui.add_space(4.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+    use poll::Phase;
+
+    fn key(k: Key, repeat: bool) -> Event {
+        Event::Key { key: k, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn held_keys_act_once_except_the_arrows() {
+        // Space held: one press, then the system's repeats
+        let mut ev = vec![key(Key::Space, false), key(Key::Space, true), key(Key::Space, true)];
+        assert_eq!(presses(&mut ev, Key::Space, false), 1);
+        assert!(ev.is_empty(), "the repeats are taken too, so no widget sees them");
+        let mut ev = vec![key(Key::Space, true)];
+        assert_eq!(presses(&mut ev, Key::Space, false), 0);
+        // an arrow held keeps skipping
+        let mut ev = vec![key(Key::ArrowRight, false), key(Key::ArrowRight, true)];
+        assert_eq!(presses(&mut ev, Key::ArrowRight, true), 2);
+        // a shortcut with Ctrl is not a bare key
+        let mut ev = vec![Event::Key {
+            key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND,
+        }];
+        assert_eq!(presses(&mut ev, Key::Space, false), 0);
+        assert_eq!(ev.len(), 1);
+    }
+
+    #[test]
+    fn the_title_names_the_item_only_while_it_is_in_play() {
+        let d = data::ReaderDoc {
+            key: "k".into(), title: "deep_dive".into(), session: false,
+            texts: vec!["a".to_string()].into(), times: vec![(0.0, 1.0)],
+            kinds: Vec::new(), chars: vec![1], durations: vec![Some(1.0)],
+            total_secs: None, source: String::new(),
+        };
+        for p in [Phase::Playing, Phase::Paused, Phase::Preparing, Phase::Ended] {
+            assert_eq!(window_title(Some(&d), p), "deep dive (ear)", "{p:?}");
+        }
+        assert_eq!(window_title(Some(&d), Phase::Nothing), "ear");
+        assert_eq!(window_title(None, Phase::Playing), "ear");
+    }
 }
