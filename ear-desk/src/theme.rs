@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 #[expect(dead_code, reason = "used from the reader view")]
 pub const READER_PT: f32 = 20.0;
-#[expect(dead_code, reason = "used from the reader view")]
 pub const LINE_HEIGHT: f32 = 1.55;
 #[expect(dead_code, reason = "used from the player bar")]
 pub const PLAY_SIZE: f32 = 46.0;
@@ -38,11 +37,9 @@ pub struct Tokens {
     pub line: Color32,
     pub edge: Color32,
     pub text: Color32,
-    #[cfg_attr(not(test), expect(dead_code, reason = "used from the library and player views"))]
     pub text2: Color32,
     pub dim: Color32,
     pub accent: Color32,
-    #[cfg_attr(not(test), expect(dead_code, reason = "used from the primary buttons"))]
     pub on_accent: Color32,
     pub lit_fill: Color32,
     pub lit_text: Color32,

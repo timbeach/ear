@@ -2,6 +2,7 @@ mod data;
 mod follow;
 mod poll;
 mod prefs;
+mod reader;
 mod theme;
 
 use ear::config::{self, Config};
@@ -46,12 +47,10 @@ struct Desk {
     poller: Poller,
     /// The poller's latest look, taken at the start of each frame.
     world: Arc<World>,
-    /// The paragraph shown last frame, so the reader scrolls only when it moves.
-    last_current: Option<usize>,
+    reader: reader::ReaderState,
     /// Wakes the window when a background job reports back.
     ctx: egui::Context,
     last_setup_check: Instant,
-    follow: bool,
     capture_text: String,
     capture_path: String,
     status: String,
@@ -75,10 +74,9 @@ impl Desk {
         Desk {
             world: poller.world(),
             poller,
-            last_current: None,
+            reader: reader::ReaderState::default(),
             ctx,
             last_setup_check: Instant::now(),
-            follow: true,
             capture_text: String::new(),
             capture_path: String::new(),
             status: String::new(),
@@ -268,7 +266,16 @@ impl eframe::App for Desk {
             .default_size(260.0)
             .size_range(120.0..=600.0)
             .show(ui, |ui| ui_library(ui, self));
-        egui::CentralPanel::default().show(ui, |ui| ui_reader(ui, self));
+        let tokens = theme::Tokens::of(self.prefs.look);
+        let seek = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(tokens.page))
+            .show(ui, |ui| {
+                reader::show(ui, &mut self.reader, &self.world, &tokens, &self.prefs)
+            })
+            .inner;
+        if let Some(reader::ReaderEvent::Seek(i)) = seek {
+            self.seek_paragraph(i);
+        }
 
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
             self.spawn_inputs(vec![f.path().display().to_string()], false);
@@ -278,8 +285,6 @@ impl eframe::App for Desk {
         if let Some(path) = self.file_dialog.take_picked() {
             self.capture_path = path.display().to_string();
         }
-
-        self.last_current = self.world.current;
     }
 }
 
@@ -365,65 +370,7 @@ fn ui_player_bar(ui: &mut egui::Ui, app: &mut Desk) {
         {
             app.mpv_do(move |m| m.set_volume(vol as f64));
         }
-        ui.checkbox(&mut app.follow, "follow");
     });
-}
-
-fn ui_reader(ui: &mut egui::Ui, app: &mut Desk) {
-    let world = app.world.clone();
-    let Some(doc) = world.doc.as_ref() else {
-        ui.centered_and_justified(|ui| {
-            ui.label(
-                egui::RichText::new("nothing playing — capture below, or pick from the library")
-                    .weak(),
-            );
-        });
-        return;
-    };
-    let texts = Arc::clone(&doc.texts);
-    let cur = world.current;
-    let moved = world.current != app.last_current;
-    let family = egui::FontFamily::Proportional;
-    let mut clicked: Option<usize> = None;
-    let scrolled = ui.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(e, egui::Event::MouseWheel { delta, modifiers, .. } if delta.y != 0.0 && !modifiers.shift)
-        })
-    });
-    if scrolled {
-        app.follow = false;
-    }
-    egui::ScrollArea::vertical()
-        .auto_shrink([false; 2])
-        .show(ui, |ui| {
-            ui.add_space(8.0);
-            for (i, text) in texts.iter().enumerate() {
-                let is_cur = Some(i) == cur;
-                let rt = egui::RichText::new(text).font(egui::FontId::new(17.0, family.clone()));
-                let rt = if is_cur { rt.strong() } else { rt.weak() };
-                let label = egui::Label::new(rt).wrap().sense(egui::Sense::click());
-                let resp = if is_cur {
-                    egui::Frame::new()
-                        .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.25))
-                        .inner_margin(6.0)
-                        .corner_radius(4.0)
-                        .show(ui, |ui| ui.add(label))
-                        .inner
-                } else {
-                    ui.add(label)
-                };
-                if is_cur && app.follow && moved {
-                    resp.scroll_to_me(Some(egui::Align::Center));
-                }
-                if resp.clicked() {
-                    clicked = Some(i);
-                }
-                ui.add_space(10.0);
-            }
-        });
-    if let Some(i) = clicked {
-        app.seek_paragraph(i);
-    }
 }
 
 fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {

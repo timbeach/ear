@@ -7,7 +7,6 @@
 use std::ops::Range;
 
 /// Whether the view follows the current paragraph.
-#[cfg_attr(not(test), expect(dead_code, reason = "the reader view uses it in the next commit"))]
 #[derive(Default)]
 pub struct Follow {
     /// The person scrolled the reader themselves; the view stays put.
@@ -15,14 +14,12 @@ pub struct Follow {
 }
 
 /// Which way the way-back pill points: toward the current paragraph.
-#[cfg_attr(not(test), expect(dead_code, reason = "the reader view uses it in the next commit"))]
 #[derive(PartialEq, Debug, Clone, Copy)]
 pub enum PillDir {
     Up,
     Down,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the reader view uses it in the next commit"))]
 impl Follow {
     /// Wheel, scrollbar or paging over the reader.
     pub fn user_scrolled(&mut self) {
@@ -54,14 +51,12 @@ impl Follow {
 }
 
 /// Scroll offset that holds a paragraph's top 30 percent down the view.
-#[cfg_attr(not(test), expect(dead_code, reason = "the reader view uses it in the next commit"))]
 pub fn anchor_offset(para_top: f32, view_h: f32) -> f32 {
     (para_top - 0.30 * view_h).max(0.0)
 }
 
 /// A move farther than one and a half screens, or one that comes hard on the
 /// heels of the last, jumps instead of travelling.
-#[cfg_attr(not(test), expect(dead_code, reason = "the reader view uses it in the next commit"))]
 pub fn should_snap(distance: f32, view_h: f32, ms_since_last_move: u64) -> bool {
     distance.abs() > 1.5 * view_h || ms_since_last_move < 300
 }
@@ -69,7 +64,6 @@ pub fn should_snap(distance: f32, view_h: f32, ms_since_last_move: u64) -> bool 
 /// The smallest run of paragraphs covering `scroll_top - overscan` to
 /// `scroll_top + view_h + overscan`. `tops` ascend; `total_h` is the bottom
 /// of the last paragraph. Never empty unless `tops` is.
-#[cfg_attr(not(test), expect(dead_code, reason = "the reader view uses it in the next commit"))]
 pub fn visible_range(
     tops: &[f32],
     total_h: f32,

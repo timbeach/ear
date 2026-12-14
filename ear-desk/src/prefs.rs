@@ -14,7 +14,6 @@ pub enum LineWidth {
     Wide,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the reader view reads it in a later task"))]
 impl LineWidth {
     /// Column width in ems of the reader text.
     pub fn em(self) -> f32 {
@@ -34,7 +33,6 @@ pub enum Motion {
     Off,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "views read it in a later task"))]
 impl Motion {
     /// Duration to use for an animation that nominally takes `secs`.
     pub fn dur(self, secs: f32) -> f32 {

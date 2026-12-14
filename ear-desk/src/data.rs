@@ -261,10 +261,8 @@ pub struct ReaderDoc {
     /// Shared so views never copy the text.
     pub texts: Arc<[String]>,
     pub times: Vec<(f64, f64)>, // empty for session docs
-    #[cfg_attr(not(test), expect(dead_code, reason = "the reader view reads it in a later task"))]
     pub kinds: Vec<ParaKind>,
     /// Characters per paragraph.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the reader view reads it in a later task"))]
     pub chars: Vec<usize>,
     /// Spoken length per paragraph where known: sessions fill in as audio
     /// is made, shelf items know every one.
