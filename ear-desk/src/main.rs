@@ -331,8 +331,8 @@ impl Desk {
         self.in_flight += 1;
         self.set_status(format!("resuming {title}"));
         std::thread::spawn(move || {
-            let r = ear::play::resume_session(&base, &cfg, &sid).and_then(|next| match next {
-                Some(from) => ear::play::continue_session(&base, &cfg, &sid, from),
+            let r = ear::play::resume_session(&base, &cfg, &sid).and_then(|r| match r.missing_from {
+                Some(from) => ear::play::continue_session(&base, &cfg, &sid, from, r.activation),
                 None => Ok(()),
             });
             let _ = tx.send(match r {

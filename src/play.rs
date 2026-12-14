@@ -64,6 +64,22 @@ pub fn synth_tail(
     replace_first: bool,
 ) -> Result<()> {
     let activation = session::load_state(base).activation;
+    synth_tail_bound(base, mpv, engine, m, from, replace_first, activation, &mut || {})
+}
+
+/// `synth_tail` bound to the given `activation` instead of the one current
+/// when it starts. `loaded` is called after each chunk is handed to the player.
+#[allow(clippy::too_many_arguments)]
+fn synth_tail_bound(
+    base: &Path,
+    mpv: &Mpv,
+    engine: &mut dyn Synth,
+    m: &session::Manifest,
+    from: usize,
+    replace_first: bool,
+    activation: u64,
+    loaded: &mut dyn FnMut(),
+) -> Result<()> {
     for i in from..m.chunks.len() {
         if !still_current(base, &m.id, activation) {
             return Ok(());
@@ -81,6 +97,7 @@ pub fn synth_tail(
         }
         let mode = if i == from && replace_first { "replace" } else { "append-play" };
         mpv.loadfile(&wav, mode)?;
+        loaded();
     }
     Ok(())
 }
@@ -310,8 +327,9 @@ pub fn resume(base: &Path, cfg: &Config) -> Result<()> {
     let Some(rp) = latest_resume(&st).cloned() else {
         bail!("nothing to resume");
     };
-    if let Some(from) = resume_session(base, cfg, &rp.session)? {
-        continue_session(base, cfg, &rp.session, from)?;
+    let r = resume_session(base, cfg, &rp.session)?;
+    if let Some(from) = r.missing_from {
+        continue_session(base, cfg, &rp.session, from, r.activation)?;
     }
     Ok(())
 }
@@ -322,10 +340,18 @@ fn latest_resume(st: &session::State) -> Option<&ResumePoint> {
     st.resume.iter().max_by_key(|r| r.saved_at)
 }
 
-/// Resume a saved point: play the chunks that already exist. Returns the
-/// first chunk index (at or after the saved paragraph) still lacking audio,
-/// or `None` when everything from the saved paragraph on exists.
-pub fn resume_session(base: &Path, cfg: &Config, session_id: &str) -> Result<Option<usize>> {
+/// What a resume did: where audio is still missing, and the activation it
+/// established, which `continue_session` binds its loop to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Resumed {
+    /// First chunk index (at or after the saved paragraph) still lacking
+    /// audio, or `None` when everything from the saved paragraph on exists.
+    pub missing_from: Option<usize>,
+    pub activation: u64,
+}
+
+/// Resume a saved point: play the chunks that already exist.
+pub fn resume_session(base: &Path, cfg: &Config, session_id: &str) -> Result<Resumed> {
     let mpv = Mpv::connect_or_spawn()?;
     resume_session_at(base, cfg, &mpv, session_id)
 }
@@ -335,7 +361,7 @@ fn resume_session_at(
     cfg: &Config,
     mpv: &Mpv,
     session_id: &str,
-) -> Result<Option<usize>> {
+) -> Result<Resumed> {
     // Read the point before saving the interrupted item, which may be this
     // same session and would overwrite it.
     let Some(rp) = session::load_state(base)
@@ -352,6 +378,7 @@ fn resume_session_at(
     // loop stops instead of appending to the resumed playlist.
     let mut st = session::load_state(base);
     session::activate(&mut st, Some(rp.session.clone()), None);
+    let activation = st.activation;
     st.active_offset = rp.chunk_idx;
     session::save_state(base, &st)?;
     let _ = mpv.stop();
@@ -376,12 +403,22 @@ fn resume_session_at(
     }
     session::save_state(base, &st)?;
     println!("resuming: {} (paragraph {})", rp.title, rp.chunk_idx + 1);
-    Ok((next < m.chunks.len()).then_some(next))
+    Ok(Resumed { missing_from: (next < m.chunks.len()).then_some(next), activation })
 }
 
 /// Synthesise and play the chunks of a resumed session from `from` on.
-/// Blocking; pair it with `resume_session`.
-pub fn continue_session(base: &Path, cfg: &Config, session_id: &str, from: usize) -> Result<()> {
+/// Blocking; pair it with `resume_session`, passing its `activation`: the
+/// loop belongs to that activation and does nothing once another has begun.
+pub fn continue_session(
+    base: &Path,
+    cfg: &Config,
+    session_id: &str,
+    from: usize,
+    activation: u64,
+) -> Result<()> {
+    if session::load_state(base).activation != activation {
+        return Ok(());
+    }
     let m = session::load_manifest(base, session_id)?;
     let mpv = Mpv::connect_or_spawn()?;
     let mut engine: Box<dyn Synth> = if m.engine == "piper" {
@@ -389,21 +426,37 @@ pub fn continue_session(base: &Path, cfg: &Config, session_id: &str, from: usize
     } else {
         Box::new(engine::kokoro_engine(cfg, Some(&m.voice)))
     };
-    continue_session_at(base, &mpv, engine.as_mut(), &m, from)
+    continue_session_at(base, &mpv, engine.as_mut(), &m, from, activation)
 }
 
 /// `continue_session` with the player and engine given. When nothing was
 /// loaded by the resume (`from` is the resumed paragraph), the first chunk
-/// replaces the playlist; otherwise it is appended after what is there.
+/// replaces the playlist; otherwise it is appended after what is there. Once
+/// the first chunk is loaded, the session's resume point is dropped.
 fn continue_session_at(
     base: &Path,
     mpv: &Mpv,
     engine: &mut dyn Synth,
     m: &session::Manifest,
     from: usize,
+    activation: u64,
 ) -> Result<()> {
-    let resumed_at = session::load_state(base).active_offset;
-    synth_tail(base, mpv, engine, m, from, from == resumed_at)
+    let st = session::load_state(base);
+    if st.activation != activation {
+        return Ok(());
+    }
+    let mut dropped = false;
+    synth_tail_bound(base, mpv, engine, m, from, from == st.active_offset, activation, &mut || {
+        if !dropped {
+            dropped = true;
+            let mut st = session::load_state(base);
+            let before = st.resume.len();
+            st.resume.retain(|r| r.session != m.id);
+            if st.resume.len() != before {
+                let _ = session::save_state(base, &st);
+            }
+        }
+    })
 }
 
 /// Drop a saved resume point. The session it pointed at becomes eligible for
@@ -498,7 +551,8 @@ mod tests {
         let rx = fake_mpv(&sock);
         let m = session_with_resume(dir.path(), &[0, 1, 2], 1);
         let out = resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
-        assert_eq!(out, Some(3));
+        assert_eq!(out.missing_from, Some(3));
+        assert_eq!(out.activation, session::load_state(dir.path()).activation);
         let cmds: Vec<String> = rx.try_iter().collect();
         assert_eq!(cmds.iter().filter(|c| c.contains("loadfile")).count(), 2); // chunks 1 and 2
         let st = session::load_state(dir.path());
@@ -514,7 +568,7 @@ mod tests {
         let _rx = fake_mpv(&sock);
         let m = session_with_resume(dir.path(), &[], 2);
         let out = resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
-        assert_eq!(out, Some(2));
+        assert_eq!(out.missing_from, Some(2));
         let st = session::load_state(dir.path());
         assert_eq!(st.resume.len(), 1, "nothing is playing yet, so the place is kept");
         assert_eq!(st.resume[0].chunk_idx, 2);
@@ -526,7 +580,7 @@ mod tests {
         let sock = dir.path().join("mpv.sock");
         let _rx = fake_mpv(&sock);
         let m = session_with_resume(dir.path(), &[0, 1, 2, 3, 4], 3);
-        assert_eq!(resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap(), None);
+        assert_eq!(resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap().missing_from, None);
     }
 
     #[test]
@@ -907,7 +961,7 @@ mod tests {
         let mut st = session::load_state(dir.path());
         session::activate(&mut st, Some(m.id.clone()), None);
         session::save_state(dir.path(), &st).unwrap();
-        assert_eq!(resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap(), Some(1));
+        assert_eq!(resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap().missing_from, Some(1));
         let st = session::load_state(dir.path());
         assert_eq!(st.resume.len(), 1);
         assert_eq!(st.resume[0].chunk_idx, 1, "the point resumed from, not the interrupted one");
@@ -972,9 +1026,10 @@ mod tests {
         let rx = fake_mpv(&sock);
         let mpv = Mpv::at(sock);
         let m = session_with_resume(dir.path(), &[], 2);
-        let from = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap().unwrap();
+        let r = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap();
+        let from = r.missing_from.unwrap();
         let _: Vec<String> = rx.try_iter().collect();
-        continue_session_at(dir.path(), &mpv, &mut FakeSynth::new(), &m, from).unwrap();
+        continue_session_at(dir.path(), &mpv, &mut FakeSynth::new(), &m, from, r.activation).unwrap();
         let loads: Vec<String> = rx.try_iter().filter(|c| c.contains("loadfile")).collect();
         assert_eq!(loads.len(), 3);
         assert!(loads[0].contains("\"replace\""), "{}", loads[0]);
@@ -988,12 +1043,47 @@ mod tests {
         let rx = fake_mpv(&sock);
         let mpv = Mpv::at(sock);
         let m = session_with_resume(dir.path(), &[0, 1, 2], 1);
-        let from = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap().unwrap();
+        let r = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap();
+        let from = r.missing_from.unwrap();
         assert_eq!(from, 3);
         let _: Vec<String> = rx.try_iter().collect();
-        continue_session_at(dir.path(), &mpv, &mut FakeSynth::new(), &m, from).unwrap();
+        continue_session_at(dir.path(), &mpv, &mut FakeSynth::new(), &m, from, r.activation).unwrap();
         let loads: Vec<String> = rx.try_iter().filter(|c| c.contains("loadfile")).collect();
         assert_eq!(loads.len(), 2);
         assert!(loads.iter().all(|c| c.contains("append-play") && !c.contains("\"replace\"")));
+    }
+
+    #[test]
+    fn a_continue_bound_to_a_stale_activation_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let m = session_with_resume(dir.path(), &[], 0);
+        let first = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap();
+        // A second resume of the same session (a double click) supersedes the first.
+        let second = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap();
+        assert_ne!(first.activation, second.activation);
+        let _: Vec<String> = rx.try_iter().collect();
+        let mut fake = FakeSynth::new();
+        continue_session_at(dir.path(), &mpv, &mut fake, &m, 0, first.activation).unwrap();
+        assert!(fake.texts.is_empty(), "nothing synthesised");
+        assert!(rx.try_iter().all(|c| !c.contains("loadfile")), "nothing loaded");
+        // The newer one still works.
+        continue_session_at(dir.path(), &mpv, &mut fake, &m, 0, second.activation).unwrap();
+        assert_eq!(fake.texts.len(), 5);
+    }
+
+    #[test]
+    fn continuing_drops_the_resume_point_once_audio_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let m = session_with_resume(dir.path(), &[], 2);
+        let r = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap();
+        assert_eq!(session::load_state(dir.path()).resume.len(), 1, "kept while nothing plays");
+        continue_session_at(dir.path(), &mpv, &mut FakeSynth::new(), &m, r.missing_from.unwrap(), r.activation).unwrap();
+        assert!(session::load_state(dir.path()).resume.is_empty());
     }
 }
