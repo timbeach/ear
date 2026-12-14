@@ -6,7 +6,7 @@
 # --ao=null, so nothing can reach the real display, player socket or speakers.
 #
 # Usage:
-#   desk-sandbox.sh start [--size WxH] [--scale N] [--empty] [--no-voices]
+#   desk-sandbox.sh start [--size WxH] [--scale N] [--env NAME=VALUE]... [--empty] [--no-voices]
 #   desk-sandbox.sh shot NAME          writes target/desk-sandbox/shots/NAME.png
 #   desk-sandbox.sh click X Y
 #   desk-sandbox.sh key KEYS           xdotool key names, space separated
@@ -59,10 +59,12 @@ desk_window() {
 
 cmd_start() {
   local size="1100x750" scale="" empty=0 voices=1
+  local -a desk_env=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --size) size="$2"; shift 2 ;;
       --scale) scale="$2"; shift 2 ;;
+      --env) [[ "${2:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]] || die "bad --env (want NAME=VALUE)"; desk_env+=("$2"); shift 2 ;;
       --empty) empty=1; shift ;;
       --no-voices) voices=0; shift ;;
       *) die "unknown start option: $1" ;;
@@ -137,9 +139,9 @@ for r in json.load(open(sys.argv[1])).get("resume", []):
 
   # 3. The desk
   if [ -n "$scale" ]; then
-    env "${SBX_ENV[@]}" WINIT_X11_SCALE_FACTOR="$scale" "$ROOT/target/debug/ear" >"$SB/desk.log" 2>&1 &
+    env "${SBX_ENV[@]}" ${desk_env[@]+"${desk_env[@]}"} WINIT_X11_SCALE_FACTOR="$scale" "$ROOT/target/debug/ear" >"$SB/desk.log" 2>&1 &
   else
-    env "${SBX_ENV[@]}" "$ROOT/target/debug/ear" >"$SB/desk.log" 2>&1 &
+    env "${SBX_ENV[@]}" ${desk_env[@]+"${desk_env[@]}"} "$ROOT/target/debug/ear" >"$SB/desk.log" 2>&1 &
   fi
   record_pid desk $!
 
@@ -173,6 +175,27 @@ cmd_stop() {
       elif [ "$now" != "$start" ]; then
         echo "desk-sandbox: $name pid $pid is not ours (start time differs), skipping" >&2
       else
+        if [ "$name" = desk ]; then
+          # Ask the desk to close its window first so eframe saves its preferences.
+          local dwin
+          dwin="$(desk_window || true)"
+          # (No window manager runs here, so send WM_DELETE_WINDOW ourselves; needs python-xlib, else falls back to SIGTERM.)
+          [ -z "$dwin" ] || sbx python3 - "$dwin" 2>/dev/null <<'PY' || true
+import sys
+from Xlib import X, display, protocol
+d = display.Display()
+w = d.create_resource_object("window", int(sys.argv[1]))
+ev = protocol.event.ClientMessage(
+    window=w,
+    client_type=d.intern_atom("WM_PROTOCOLS"),
+    data=(32, [d.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0]),
+)
+w.send_event(ev, event_mask=X.NoEventMask)
+d.flush()
+d.sync()
+PY
+          for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        fi
         kill "$pid" 2>/dev/null || true
         for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
         if kill -0 "$pid" 2>/dev/null && [ "$(starttime "$pid")" = "$start" ]; then

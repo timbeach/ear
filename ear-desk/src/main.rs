@@ -1,9 +1,11 @@
 mod data;
+mod prefs;
 mod theme;
 
 use data::{current_paragraph, load_doc, scan_library, snapshot, Library, ReaderDoc, Snapshot};
 use ear::config::{self, Config};
 use ear::mpv::Mpv;
+use prefs::Prefs;
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -12,15 +14,24 @@ use std::time::{Duration, Instant};
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 750.0]),
+        // Preferences and egui memory (zoom, panel widths) live beside config.toml.
+        persistence_path: Some(config::config_path().with_file_name("desk.ron")),
+        // Saved window geometry misplaces windows under a tiling window manager.
+        persist_window: false,
         ..Default::default()
     };
     eframe::run_native(
         "ear",
         options,
         Box::new(|cc| {
+            let saved: Option<Prefs> = cc
+                .storage
+                .and_then(|s| eframe::get_value(s, eframe::APP_KEY));
+            let first_run = saved.is_none();
+            let prefs = saved.unwrap_or_default();
             theme::install_fonts(&cc.egui_ctx);
-            theme::apply(&cc.egui_ctx, &theme::Tokens::of(theme::Look::default()));
-            Ok(Box::new(Desk::new()))
+            theme::apply(&cc.egui_ctx, &theme::Tokens::of(prefs.look));
+            Ok(Box::new(Desk::new(prefs, first_run)))
         }),
     )
 }
@@ -45,10 +56,13 @@ struct Desk {
     file_dialog: egui_file_dialog::FileDialog,
     bg_tx: mpsc::Sender<String>,
     bg_rx: mpsc::Receiver<String>,
+    prefs: Prefs,
+    /// No saved preferences at startup: pick a starting zoom once the monitor is known.
+    pending_first_run_zoom: bool,
 }
 
 impl Desk {
-    fn new() -> Self {
+    fn new(prefs: Prefs, first_run: bool) -> Self {
         let base = config::data_dir();
         let (bg_tx, bg_rx) = mpsc::channel();
         Desk {
@@ -71,6 +85,24 @@ impl Desk {
             bg_tx,
             bg_rx,
             base,
+            prefs,
+            pending_first_run_zoom: first_run,
+        }
+    }
+
+    /// On a first launch, choose a zoom once the viewport reports its monitor.
+    fn apply_first_run_zoom(&mut self, ctx: &egui::Context) {
+        if !self.pending_first_run_zoom {
+            return;
+        }
+        let (native, monitor_pts) =
+            ctx.input(|i| (i.viewport().native_pixels_per_point, i.viewport().monitor_size));
+        let Some(native) = native else { return };
+        self.pending_first_run_zoom = false;
+        // monitor_size is in points; the rule wants physical pixels.
+        let monitor_px = monitor_pts.map(|m| m.x * ctx.pixels_per_point());
+        if let Some(z) = prefs::first_run_zoom(native, |k| std::env::var(k).ok(), monitor_px) {
+            ctx.set_zoom_factor(z);
         }
     }
 
@@ -213,28 +245,14 @@ impl Desk {
 }
 
 impl eframe::App for Desk {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.prefs);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.refresh();
-
-        // Ctrl+= / Ctrl+- / Ctrl+0: zoom the whole UI (fonts included).
-        let (zin, zout, zreset) = ctx.input_mut(|i| {
-            let m = egui::Modifiers::COMMAND;
-            (
-                i.consume_key(m, egui::Key::Plus) || i.consume_key(m, egui::Key::Equals),
-                i.consume_key(m, egui::Key::Minus),
-                i.consume_key(m, egui::Key::Num0),
-            )
-        });
-        if zin {
-            ctx.set_zoom_factor((ctx.zoom_factor() + 0.1).min(3.0));
-        }
-        if zout {
-            ctx.set_zoom_factor((ctx.zoom_factor() - 0.1).max(0.5));
-        }
-        if zreset {
-            ctx.set_zoom_factor(1.0);
-        }
+        self.apply_first_run_zoom(ctx);
 
         egui::Panel::top("player").show(ui, |ui| ui_player_bar(ui, self));
         if !self.setup_ok {
