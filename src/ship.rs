@@ -150,6 +150,8 @@ pub fn ship(base: &Path, cfg: &Config) -> Result<()> {
         .arg("--delete")
         .arg("--exclude")
         .arg("*.rendering")
+        .arg("--exclude")
+        .arg(".trash/")
         .arg(format!("{}/", shelf_dir.display()))
         .arg(&cfg.ship_remote)
         .status()

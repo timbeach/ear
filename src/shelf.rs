@@ -34,6 +34,27 @@ fn shelf_dir(base: &Path) -> PathBuf {
     base.join("shelf")
 }
 
+fn trash_dir(base: &Path) -> PathBuf {
+    shelf_dir(base).join(".trash")
+}
+
+/// `slugify(title)`, with `-2`, `-3`, and so on added while a finished item
+/// or a render in progress already uses the name.
+pub fn unique_slug(base: &Path, title: &str) -> String {
+    let root = slugify(title);
+    let dir = shelf_dir(base);
+    let taken = |s: &str| {
+        dir.join(format!("{s}.ogg")).exists() || dir.join(format!("{s}.rendering")).exists()
+    };
+    if !taken(&root) {
+        return root;
+    }
+    (2..)
+        .map(|n| format!("{root}-{n}"))
+        .find(|s| !taken(s))
+        .expect("unbounded range")
+}
+
 /// The background render worker must always be the `ear` CLI binary —
 /// NOT whatever binary is calling this (ear-desk links this lib too, and
 /// spawning ear-desk as a worker opens a phantom GUI window instead of
@@ -85,12 +106,30 @@ pub fn add(base: &Path, ings: Vec<Ingested>, cfg: &Config) -> Result<()> {
             &ing.paragraphs,
             &ing.kinds,
         )?;
-        let slug = slugify(&ing.title);
+        let slug = unique_slug(base, &ing.title);
         std::fs::write(shelf_dir(base).join(format!("{slug}.rendering")), &m.id)?;
         spawn_render_worker(base, &m.id, &slug)?;
         println!("rendering to shelf: {} ({slug})", ing.title);
     }
     Ok(())
+}
+
+/// Build the shelf input for a saved session: its text and paragraph kinds.
+/// Does not touch the session or its audio.
+pub fn ingested_from_session(base: &Path, session_id: &str) -> Result<Ingested> {
+    let m = session::load_manifest(base, session_id)?;
+    let kinds = (0..m.chunks.len()).map(|i| m.kind(i)).collect();
+    Ok(Ingested {
+        title: m.title.clone(),
+        source_desc: m.source.clone(),
+        paragraphs: m.chunks.clone(),
+        kinds,
+    })
+}
+
+/// Put an existing session on the shelf (renders in the background).
+pub fn add_from_session(base: &Path, cfg: &Config, session_id: &str) -> Result<()> {
+    add(base, vec![ingested_from_session(base, session_id)?], cfg)
 }
 
 /// Relaunch a render whose worker died (marker still present, no process).
@@ -289,6 +328,87 @@ pub fn remove_item(base: &Path, slug: &str) -> Result<String> {
     Ok(title)
 }
 
+/// Change only the title in an item's sidecar.
+pub fn rename_item(base: &Path, slug: &str, new_title: &str) -> Result<()> {
+    let title = new_title.trim();
+    if title.is_empty() {
+        bail!("a title can't be empty");
+    }
+    let path = shelf_dir(base).join(format!("{slug}.json"));
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("no shelf item '{slug}'"))?;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    v["title"] = serde_json::Value::String(title.to_string());
+    std::fs::write(&path, v.to_string()).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Like `remove_item`, but moves the files into `shelf/.trash/` so the
+/// removal can be undone, and keeps the saved position. Returns the title.
+pub fn trash_item(base: &Path, slug: &str) -> Result<String> {
+    let ogg = shelf_dir(base).join(format!("{slug}.ogg"));
+    if !ogg.exists() {
+        bail!("no shelf item '{slug}'");
+    }
+    let title = std::fs::read_to_string(ogg.with_extension("json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["title"].as_str().map(String::from))
+        .unwrap_or_else(|| slug.to_string());
+    let mut st = session::load_state(base);
+    if st.active_shelf.as_deref() == Some(slug) {
+        if let Ok(mpv) = Mpv::connect() {
+            let _ = mpv.stop();
+        }
+        st.active_shelf = None;
+        session::save_state(base, &st)?;
+    }
+    let trash = trash_dir(base);
+    std::fs::create_dir_all(&trash)?;
+    std::fs::rename(&ogg, trash.join(format!("{slug}.ogg")))
+        .with_context(|| format!("moving {} to the trash", ogg.display()))?;
+    let json = ogg.with_extension("json");
+    if json.exists() {
+        std::fs::rename(&json, trash.join(format!("{slug}.json")))?;
+    }
+    Ok(title)
+}
+
+/// Undo `trash_item`: move the files back onto the shelf.
+pub fn restore_item(base: &Path, slug: &str) -> Result<()> {
+    let trash = trash_dir(base);
+    let ogg = trash.join(format!("{slug}.ogg"));
+    if !ogg.exists() {
+        bail!("nothing to restore for '{slug}'");
+    }
+    let shelf = shelf_dir(base);
+    std::fs::rename(&ogg, shelf.join(format!("{slug}.ogg")))?;
+    let json = trash.join(format!("{slug}.json"));
+    if json.exists() {
+        std::fs::rename(&json, shelf.join(format!("{slug}.json")))?;
+    }
+    Ok(())
+}
+
+/// Delete everything in the trash for good, and forget saved positions of
+/// items that are no longer on the shelf.
+pub fn purge_trash(base: &Path) -> Result<()> {
+    let trash = trash_dir(base);
+    if trash.exists() {
+        std::fs::remove_dir_all(&trash)
+            .with_context(|| format!("emptying {}", trash.display()))?;
+    }
+    let mut st = session::load_state(base);
+    let gone = |slug: &String| !shelf_dir(base).join(format!("{slug}.ogg")).exists();
+    let before = (st.shelf_resume.len(), st.shelf_resume_at.len());
+    st.shelf_resume.retain(|k, _| !gone(k));
+    st.shelf_resume_at.retain(|k, _| !gone(k));
+    if before != (st.shelf_resume.len(), st.shelf_resume_at.len()) {
+        session::save_state(base, &st)?;
+    }
+    Ok(())
+}
+
 /// Remove by the 1-based number shown in `ear ls`.
 pub fn rm(base: &Path, n: usize) -> Result<String> {
     let oggs = shelf_oggs(base);
@@ -485,5 +605,74 @@ mod tests {
         assert_eq!(start_position(Some(140.0), Some(100.0)), None);
         assert_eq!(start_position(Some(10.0), None), Some(10.0)); // no sidecar duration
         assert_eq!(start_position(None, Some(100.0)), None);
+    }
+
+    fn fake_item(base: &Path, slug: &str, title: &str) {
+        std::fs::create_dir_all(shelf_dir(base)).unwrap();
+        std::fs::write(shelf_dir(base).join(format!("{slug}.ogg")), b"x").unwrap();
+        std::fs::write(shelf_dir(base).join(format!("{slug}.json")),
+            format!(r#"{{"title":"{title}","duration":10.0,"paragraphs":[]}}"#)).unwrap();
+    }
+
+    #[test]
+    fn unique_slug_never_collides() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(unique_slug(dir.path(), "My Book"), "my-book");
+        fake_item(dir.path(), "my-book", "My Book");
+        assert_eq!(unique_slug(dir.path(), "My Book"), "my-book-2");
+        std::fs::write(shelf_dir(dir.path()).join("my-book-2.rendering"), "sid").unwrap();
+        assert_eq!(unique_slug(dir.path(), "My Book"), "my-book-3");
+    }
+
+    #[test]
+    fn rename_changes_only_the_title() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_item(dir.path(), "a", "Old");
+        rename_item(dir.path(), "a", "  New name ").unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(shelf_dir(dir.path()).join("a.json")).unwrap()).unwrap();
+        assert_eq!(v["title"], "New name");
+        assert_eq!(v["duration"], 10.0);
+        assert!(rename_item(dir.path(), "a", "   ").is_err());
+        assert!(rename_item(dir.path(), "missing", "X").is_err());
+    }
+
+    #[test]
+    fn trash_restore_and_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_item(dir.path(), "a", "A");
+        fake_item(dir.path(), "b", "B");
+        let mut st = session::load_state(dir.path());
+        st.shelf_resume.insert("a".into(), 5.0);
+        st.shelf_resume.insert("b".into(), 6.0);
+        session::save_state(dir.path(), &st).unwrap();
+
+        assert_eq!(trash_item(dir.path(), "a").unwrap(), "A");
+        assert!(!shelf_dir(dir.path()).join("a.ogg").exists());
+        assert_eq!(session::load_state(dir.path()).shelf_resume["a"], 5.0, "place kept while undo is possible");
+
+        restore_item(dir.path(), "a").unwrap();
+        assert!(shelf_dir(dir.path()).join("a.ogg").exists());
+        assert!(shelf_dir(dir.path()).join("a.json").exists());
+
+        trash_item(dir.path(), "b").unwrap();
+        purge_trash(dir.path()).unwrap();
+        assert!(restore_item(dir.path(), "b").is_err());
+        let st = session::load_state(dir.path());
+        assert!(st.shelf_resume.contains_key("a") && !st.shelf_resume.contains_key("b"));
+        purge_trash(dir.path()).unwrap(); // idempotent, and fine with nothing there
+    }
+
+    #[test]
+    fn add_from_session_reuses_text_and_kinds_without_touching_the_session() {
+        // add() would spawn a real render worker, so test the part that is ours:
+        let dir = tempfile::tempdir().unwrap();
+        let m = session::new_session_kinds(dir.path(), "Talk", "paste", "piper", "v",
+            &["H".into(), "body".into()],
+            &[session::ParaKind::Heading, session::ParaKind::Body]).unwrap();
+        let ing = ingested_from_session(dir.path(), &m.id).unwrap();
+        assert_eq!(ing.title, "Talk");
+        assert_eq!(ing.paragraphs, vec!["H", "body"]);
+        assert_eq!(ing.kinds, vec![session::ParaKind::Heading, session::ParaKind::Body]);
     }
 }
