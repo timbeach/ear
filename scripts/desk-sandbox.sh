@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# Run and screenshot the ear desk inside a sandbox that cannot touch live data.
+#
+# Everything lives under target/desk-sandbox/. Every process started here gets
+# DISPLAY=:97 and XDG_* pointing inside the sandbox, and the sandbox mpv uses
+# --ao=null, so nothing can reach the real display, player socket or speakers.
+#
+# Usage:
+#   desk-sandbox.sh start [--size WxH] [--scale N] [--empty] [--no-voices]
+#   desk-sandbox.sh shot NAME          writes target/desk-sandbox/shots/NAME.png
+#   desk-sandbox.sh click X Y
+#   desk-sandbox.sh key KEYS           xdotool key names, space separated
+#   desk-sandbox.sh type TEXT
+#   desk-sandbox.sh scroll X Y up|down N
+#   desk-sandbox.sh mpv 'JSON'         one JSON command line to the sandbox mpv
+#   desk-sandbox.sh cli ARGS...        run ear-cli inside the sandbox
+#   desk-sandbox.sh resume             ear-cli resume (most recent resume point)
+#   desk-sandbox.sh play N             ear-cli play N (N as shown by `cli ls`)
+#   desk-sandbox.sh stop
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SB="$ROOT/target/desk-sandbox"
+PIDS="$SB/pids"
+SOCK="$SB/run/ear/mpv.sock"
+SANDBOX_DISPLAY=":97"
+# Resolved once, before any sandbox variable is exported. Only ever read from.
+REAL_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/ear"
+
+die() { echo "desk-sandbox: $*" >&2; exit 1; }
+
+# The sandbox environment. Background launches use `env "${SBX_ENV[@]}" cmd &`
+# directly (no shell function) so that $! is the pid of the program itself.
+SBX_ENV=(
+  -u WAYLAND_DISPLAY
+  DISPLAY="$SANDBOX_DISPLAY"
+  XDG_DATA_HOME="$SB/data"
+  XDG_RUNTIME_DIR="$SB/run"
+  XDG_CONFIG_HOME="$SB/config"
+)
+
+# Run a command in the foreground with the sandbox environment.
+sbx() { env "${SBX_ENV[@]}" "$@"; }
+
+need_running() { [ -s "$PIDS" ] || die "sandbox is not running (use start)"; }
+
+desk_window() {
+  local pid
+  pid="$(sed -n 's/^desk //p' "$PIDS")"
+  sbx xdotool search --pid "$pid" 2>/dev/null | head -n1
+}
+
+cmd_start() {
+  local size="1100x750" scale="" empty=0 voices=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --size) size="$2"; shift 2 ;;
+      --scale) scale="$2"; shift 2 ;;
+      --empty) empty=1; shift ;;
+      --no-voices) voices=0; shift ;;
+      *) die "unknown start option: $1" ;;
+    esac
+  done
+  [[ "$size" =~ ^[0-9]+x[0-9]+$ ]] || die "bad --size: $size"
+  [ ! -s "$PIDS" ] || die "sandbox already started (run stop first)"
+  command -v Xvfb xdotool maim socat mpv >/dev/null || die "need Xvfb xdotool maim socat mpv"
+
+  (cd "$ROOT" && cargo build --workspace)
+
+  mkdir -p "$SB/data/ear" "$SB/run/ear" "$SB/config" "$SB/shots"
+  chmod 700 "$SB/run"
+
+  if [ "$empty" = 0 ]; then
+    [ -f "$REAL_DATA/state.json" ] || die "no state.json in $REAL_DATA"
+    python3 - "$REAL_DATA/state.json" "$SB/data/ear/state.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["active_session"] = None
+d["active_shelf"] = None
+json.dump(d, open(sys.argv[2], "w"), indent=2)
+PY
+    # Sessions named by the resume points, plus the newest folder.
+    mkdir -p "$SB/data/ear/sessions"
+    local names newest s
+    names="$(python3 -c '
+import json, sys
+for r in json.load(open(sys.argv[1])).get("resume", []):
+    print(r["session"])' "$SB/data/ear/state.json")"
+    newest="$(ls -t "$REAL_DATA/sessions" 2>/dev/null | head -n1 || true)"
+    for s in $names $newest; do
+      [ -d "$REAL_DATA/sessions/$s" ] || continue
+      [ -e "$SB/data/ear/sessions/$s" ] || cp -r --reflink=auto "$REAL_DATA/sessions/$s" "$SB/data/ear/sessions/$s"
+    done
+    # Shelf: a real directory of per-file symlinks, never a folder symlink.
+    mkdir -p "$SB/data/ear/shelf"
+    local f
+    for f in "$REAL_DATA/shelf/"*; do
+      [ -e "$f" ] || continue
+      ln -sfn "$f" "$SB/data/ear/shelf/$(basename "$f")"
+    done
+    if [ "$voices" = 1 ]; then
+      for f in kokoro piper; do
+        [ -e "$REAL_DATA/$f" ] && ln -sfn "$REAL_DATA/$f" "$SB/data/ear/$f"
+      done
+    fi
+  fi
+
+  : >"$PIDS"
+  # 1. Virtual display
+  Xvfb "$SANDBOX_DISPLAY" -screen 0 "${size}x24" >"$SB/xvfb.log" 2>&1 &
+  echo "xvfb $!" >>"$PIDS"
+  sleep 1
+  kill -0 "$(sed -n 's/^xvfb //p' "$PIDS")" 2>/dev/null || { rm -f "$PIDS"; die "Xvfb failed, see $SB/xvfb.log"; }
+
+  # 2. Silent player, before the desk, so nothing else can spawn one
+  rm -f "$SOCK"
+  env "${SBX_ENV[@]}" mpv --idle=yes --no-video --no-terminal --ao=null \
+    --input-ipc-server="$SOCK" >"$SB/mpv.log" 2>&1 &
+  echo "mpv $!" >>"$PIDS"
+  local i
+  for i in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
+  [ -S "$SOCK" ] || die "sandbox mpv socket did not appear"
+
+  # 3. The desk
+  if [ -n "$scale" ]; then
+    env "${SBX_ENV[@]}" WINIT_X11_SCALE_FACTOR="$scale" "$ROOT/target/debug/ear" >"$SB/desk.log" 2>&1 &
+  else
+    env "${SBX_ENV[@]}" "$ROOT/target/debug/ear" >"$SB/desk.log" 2>&1 &
+  fi
+  echo "desk $!" >>"$PIDS"
+
+  local win=""
+  for i in $(seq 1 60); do
+    win="$(desk_window || true)"
+    [ -n "$win" ] && break
+    sleep 0.5
+  done
+  [ -n "$win" ] || die "desk window did not appear, see $SB/desk.log"
+  local w="${size%x*}" h="${size#*x}"
+  sbx xdotool windowmove "$win" 0 0
+  sbx xdotool windowsize "$win" "$w" "$h"
+  sbx xdotool windowfocus "$win"
+  echo "sandbox up: display $SANDBOX_DISPLAY, window $win, ${size}"
+}
+
+cmd_stop() {
+  [ -f "$PIDS" ] || { echo "sandbox not running"; return 0; }
+  local name pid
+  # Desk first, then player, then the display.
+  for name in desk mpv xvfb; do
+    pid="$(sed -n "s/^$name //p" "$PIDS")"
+    [ -n "$pid" ] || continue
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+  done
+  rm -f "$PIDS" "$SOCK"
+  echo "sandbox stopped"
+}
+
+focus_desk() {
+  local win
+  win="$(desk_window)"
+  [ -n "$win" ] || die "desk window not found"
+  sbx xdotool windowfocus "$win"
+}
+
+cmd_cli() {
+  [ -x "$ROOT/target/debug/ear-cli" ] || die "build first (start does it)"
+  sbx "$ROOT/target/debug/ear-cli" "$@"
+}
+
+cmd="${1:-}"
+[ $# -eq 0 ] || shift
+case "$cmd" in
+  start) cmd_start "$@" ;;
+  stop) cmd_stop ;;
+  shot)
+    need_running; [ $# -eq 1 ] || die "shot NAME"
+    [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad shot name"
+    mkdir -p "$SB/shots"
+    sbx maim "$SB/shots/$1.png"
+    echo "$SB/shots/$1.png" ;;
+  click)
+    need_running; [ $# -eq 2 ] || die "click X Y"
+    sbx xdotool mousemove "$1" "$2" click 1 ;;
+  key)
+    need_running; [ $# -ge 1 ] || die "key KEYS"
+    focus_desk; sbx xdotool key "$@" ;;
+  type)
+    need_running; [ $# -ge 1 ] || die "type TEXT"
+    focus_desk; sbx xdotool type --delay 20 -- "$*" ;;
+  scroll)
+    need_running; [ $# -eq 4 ] || die "scroll X Y up|down N"
+    case "$3" in up) b=4 ;; down) b=5 ;; *) die "scroll direction must be up or down" ;; esac
+    sbx xdotool mousemove "$1" "$2" click --repeat "$4" --delay 30 "$b" ;;
+  mpv)
+    need_running; [ $# -eq 1 ] || die "mpv 'JSON'"
+    printf '%s\n' "$1" | socat - "UNIX-CONNECT:$SOCK" ;;
+  cli) need_running; cmd_cli "$@" ;;
+  resume) need_running; cmd_cli resume ;;
+  play) need_running; [ $# -eq 1 ] || die "play N"; cmd_cli play "$1" ;;
+  *) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
