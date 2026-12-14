@@ -21,6 +21,8 @@ anyhow = "1"
 serde_json = "1"
 egui-file-dialog = "0.17"
 serde = { version = "1", features = ["derive"] }
+# Title bar on Wayland desktops without server decorations (was in eframe 0.31 defaults); keep in step with the winit eframe uses.
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
 
 [dev-dependencies]
 tempfile = "3"
