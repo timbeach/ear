@@ -7,7 +7,16 @@ license = "MIT"
 
 [dependencies]
 ear = { path = ".." }
-eframe = { version = "0.38", features = ["persistence"] }
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "persistence",
+    "wayland",
+    "x11",
+] }
 anyhow = "1"
 serde_json = "1"
 egui-file-dialog = "0.17"
