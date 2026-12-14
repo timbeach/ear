@@ -73,22 +73,72 @@ pub fn synth_tail(
 pub fn stop(base: &Path) -> Result<()> {
     match Mpv::connect() {
         Ok(mpv) => stop_at(base, &mpv),
-        Err(_) => Ok(()),
+        Err(_) => clear_active(base),
     }
 }
 
 pub fn stop_at(base: &Path, mpv: &Mpv) -> Result<()> {
     let _ = save_interrupt_resume(base, mpv);
-    let mut st = session::load_state(base);
-    st.active_session = None;
-    st.active_shelf = None;
-    session::save_state(base, &st)?;
+    clear_active(base)?;
     mpv.stop()
 }
 
-/// If the active session is kokoro-tier (long-form), record where playback is
-/// so `ear resume` can pick it back up.
+/// Forget the active item (session and shelf) in the saved state.
+fn clear_active(base: &Path) -> Result<()> {
+    let mut st = session::load_state(base);
+    st.active_session = None;
+    st.active_shelf = None;
+    session::save_state(base, &st)
+}
+
+/// Toggle pause. When that leaves the player paused, save the place so a
+/// paused item is never lost.
+pub fn toggle(base: &Path) -> Result<()> {
+    let mpv = Mpv::connect()?;
+    mpv.toggle()?;
+    let paused = mpv.get_prop("pause").ok().and_then(|v| v.as_bool()).unwrap_or(false);
+    if paused {
+        save_position(base, &mpv)?;
+    }
+    Ok(())
+}
+
+/// The active item played to its end: forget its place and the active ids.
+pub fn mark_finished(base: &Path) -> Result<()> {
+    let mut st = session::load_state(base);
+    if let Some(slug) = st.active_shelf.take() {
+        st.shelf_resume.remove(&slug);
+        st.shelf_resume_at.remove(&slug);
+    }
+    if let Some(id) = st.active_session.take() {
+        st.resume.retain(|r| r.session != id);
+    }
+    session::save_state(base, &st)
+}
+
+/// Put a removed resume point back, replacing any point for the same
+/// session. Used by the desk's Undo.
+pub fn restore_resume(base: &Path, rp: ResumePoint) -> Result<()> {
+    let mut st = session::load_state(base);
+    st.resume.retain(|r| r.session != rp.session);
+    st.resume.push(rp);
+    session::save_state(base, &st)
+}
+
+/// `save_position`, then forget the active shelf item: used when something
+/// else is about to replace it.
 pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
+    save_position(base, mpv)?;
+    let mut st = session::load_state(base);
+    if st.active_shelf.take().is_some() {
+        session::save_state(base, &st)?;
+    }
+    Ok(())
+}
+
+/// If the active item is a shelf item or a kokoro-tier (long-form) session,
+/// record where playback is, stamped with the time, so it can be resumed.
+pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
     let mut st = session::load_state(base);
     if let Some(slug) = st.active_shelf.clone() {
         let secs = mpv
@@ -97,9 +147,9 @@ pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         if secs > 1.0 {
-            st.shelf_resume.insert(slug, secs);
+            st.shelf_resume.insert(slug.clone(), secs);
+            st.shelf_resume_at.insert(slug, session::now_epoch());
         }
-        st.active_shelf = None;
         return session::save_state(base, &st);
     }
     let Some(active) = st.active_session.clone() else {
@@ -131,6 +181,7 @@ pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
         chunk_idx: st.active_offset + pos as usize,
         secs,
         title: m.title.clone(),
+        saved_at: session::now_epoch(),
     });
     session::save_state(base, &st)
 }
@@ -325,7 +376,7 @@ mod tests {
         }
         let mut st = session::load_state(dir);
         st.resume.push(ResumePoint { session: m.id.clone(), chunk_idx: at, secs: 0.0,
-            title: "Book".into() });
+            title: "Book".into(), saved_at: 0 });
         session::save_state(dir, &st).unwrap();
         m
     }
@@ -487,7 +538,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut st = session::load_state(dir.path());
         st.resume.push(ResumePoint {
-            session: "s1".into(), chunk_idx: 3, secs: 1.0, title: "T".into(),
+            session: "s1".into(), chunk_idx: 3, secs: 1.0, title: "T".into(), saved_at: 0,
         });
         session::save_state(dir.path(), &st).unwrap();
         clear_resume(dir.path(), "s1").unwrap();
@@ -529,6 +580,47 @@ mod tests {
         let first = rx.recv().unwrap();
         assert!(first.contains("stop"));
         assert_eq!(session::load_state(dir.path()).active_offset, 1);
+    }
+
+    #[test]
+    fn mark_finished_forgets_the_place_and_the_active_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = session::load_state(dir.path());
+        st.active_shelf = Some("book".into());
+        st.shelf_resume.insert("book".into(), 99.0);
+        st.shelf_resume_at.insert("book".into(), 5);
+        st.resume.push(ResumePoint { session: "other".into(), chunk_idx: 1, secs: 0.0,
+            title: "O".into(), saved_at: 1 });
+        session::save_state(dir.path(), &st).unwrap();
+        mark_finished(dir.path()).unwrap();
+        let st = session::load_state(dir.path());
+        assert!(st.active_shelf.is_none() && st.active_session.is_none());
+        assert!(!st.shelf_resume.contains_key("book") && !st.shelf_resume_at.contains_key("book"));
+        assert_eq!(st.resume.len(), 1, "other items keep their place");
+    }
+
+    #[test]
+    fn restore_resume_replaces_any_point_for_the_same_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = |idx| ResumePoint { session: "s1".into(), chunk_idx: idx, secs: 0.0,
+            title: "T".into(), saved_at: 7 };
+        restore_resume(dir.path(), rp(2)).unwrap();
+        restore_resume(dir.path(), rp(4)).unwrap();
+        let st = session::load_state(dir.path());
+        assert_eq!(st.resume.len(), 1);
+        assert_eq!(st.resume[0].chunk_idx, 4);
+    }
+
+    #[test]
+    fn stop_without_a_player_still_clears_the_active_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = session::load_state(dir.path());
+        st.active_session = Some("s1".into());
+        st.active_shelf = Some("book".into());
+        session::save_state(dir.path(), &st).unwrap();
+        clear_active(dir.path()).unwrap();
+        let st = session::load_state(dir.path());
+        assert!(st.active_session.is_none() && st.active_shelf.is_none());
     }
 
     #[test]

@@ -223,7 +223,7 @@ mod tests {
         std::fs::write(base.join("shelf/cooking.rendering"), &m.id).unwrap();
         let mut st = session::load_state(base);
         st.resume.push(ResumePoint {
-            session: m.id.clone(), chunk_idx: 1, secs: 0.0, title: "Cooking".into(),
+            session: m.id.clone(), chunk_idx: 1, secs: 0.0, title: "Cooking".into(), saved_at: 0,
         });
         st.shelf_resume.insert("book".into(), 42.0);
         session::save_state(base, &st).unwrap();

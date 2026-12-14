@@ -233,14 +233,33 @@ pub fn play_item(base: &Path, slug: &str) -> Result<()> {
     let mut st = session::load_state(base);
     st.active_session = None;
     st.active_shelf = Some(slug.to_string());
+    let duration = std::fs::read_to_string(ogg.with_extension("json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["duration"].as_f64());
     let saved = st.shelf_resume.get(slug).copied();
+    let start = start_position(saved, duration);
+    if saved.is_some() && start.is_none() {
+        st.shelf_resume.remove(slug);
+        st.shelf_resume_at.remove(slug);
+    }
     session::save_state(base, &st)?;
     mpv.loadfile(&ogg, "replace")?;
     let _ = mpv.unpause();
-    if let Some(secs) = saved {
+    if let Some(secs) = start {
         let _ = mpv.seek_absolute(secs);
     }
     Ok(())
+}
+
+/// Where to start a shelf item: the saved seconds, unless they sit at or
+/// past the end (within 2 s of the duration), which means start again.
+fn start_position(saved: Option<f64>, duration: Option<f64>) -> Option<f64> {
+    let secs = saved?;
+    match duration {
+        Some(d) if secs >= d - 2.0 => None,
+        _ => Some(secs),
+    }
 }
 
 /// Delete a shelf item (ogg + sidecar), forget its resume position, and stop
@@ -263,6 +282,7 @@ pub fn remove_item(base: &Path, slug: &str) -> Result<String> {
         st.active_shelf = None;
     }
     st.shelf_resume.remove(slug);
+    st.shelf_resume_at.remove(slug);
     session::save_state(base, &st)?;
     std::fs::remove_file(&ogg).with_context(|| format!("removing {}", ogg.display()))?;
     std::fs::remove_file(ogg.with_extension("json")).ok();
@@ -456,5 +476,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("shelf")).unwrap();
         assert!(play(dir.path(), 1).is_err());
+    }
+
+    #[test]
+    fn a_position_at_the_end_means_start_again() {
+        assert_eq!(start_position(Some(10.0), Some(100.0)), Some(10.0));
+        assert_eq!(start_position(Some(98.5), Some(100.0)), None);
+        assert_eq!(start_position(Some(140.0), Some(100.0)), None);
+        assert_eq!(start_position(Some(10.0), None), Some(10.0)); // no sidecar duration
+        assert_eq!(start_position(None, Some(100.0)), None);
     }
 }

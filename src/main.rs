@@ -124,7 +124,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Some(Cmd::Sel) => play::speak(&base, vec![ingest::ingest(&Source::Sel)?], &opts, &cfg),
         Some(Cmd::Clip) => play::speak(&base, vec![ingest::ingest(&Source::Clip)?], &opts, &cfg),
-        Some(Cmd::Toggle) => Mpv::connect()?.toggle(),
+        Some(Cmd::Toggle) => play::toggle(&base),
         Some(Cmd::Next) => Mpv::connect()?.next(),
         Some(Cmd::Prev) => Mpv::connect()?.prev(),
         Some(Cmd::Speed { rate }) => Mpv::connect()?.set_speed(rate),

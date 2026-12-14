@@ -45,6 +45,10 @@ pub struct ResumePoint {
     pub chunk_idx: usize,
     pub secs: f64,
     pub title: String,
+    /// Epoch seconds when this place was saved; 0 for points saved before
+    /// timestamps existed.
+    #[serde(default)]
+    pub saved_at: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -62,11 +66,14 @@ pub struct State {
     /// Saved listening positions per shelf slug, in seconds.
     #[serde(default)]
     pub shelf_resume: std::collections::BTreeMap<String, f64>,
+    /// Epoch seconds each shelf position was saved, per slug.
+    #[serde(default)]
+    pub shelf_resume_at: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
     pub resume: Vec<ResumePoint>,
 }
 
-fn now_epoch() -> u64 {
+pub(crate) fn now_epoch() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -247,6 +254,18 @@ mod tests {
     }
 
     #[test]
+    fn old_state_without_timestamps_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"),
+            r#"{"active_session":null,"shelf_resume":{"book":42.0},
+                "resume":[{"session":"s1","chunk_idx":3,"secs":1.5,"title":"T"}]}"#).unwrap();
+        let st = load_state(dir.path());
+        assert_eq!(st.resume[0].saved_at, 0);
+        assert!(st.shelf_resume_at.is_empty());
+        assert_eq!(st.shelf_resume["book"], 42.0);
+    }
+
+    #[test]
     fn state_roundtrip_and_default() {
         let dir = tempfile::tempdir().unwrap();
         assert!(load_state(dir.path()).active_session.is_none());
@@ -255,11 +274,13 @@ mod tests {
             active_offset: 0,
             active_shelf: None,
             shelf_resume: Default::default(),
+            shelf_resume_at: Default::default(),
             resume: vec![ResumePoint {
                 session: "x".into(),
                 chunk_idx: 2,
                 secs: 1.5,
                 title: "t".into(),
+                saved_at: 0,
             }],
         };
         save_state(dir.path(), &st).unwrap();
@@ -280,11 +301,13 @@ mod tests {
             active_offset: 0,
             active_shelf: None,
             shelf_resume: Default::default(),
+            shelf_resume_at: Default::default(),
             resume: vec![ResumePoint {
                 session: "0000000000-s".into(),
                 chunk_idx: 0,
                 secs: 0.0,
                 title: "t".into(),
+                saved_at: 0,
             }],
         };
         save_state(base, &st).unwrap();
