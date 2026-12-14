@@ -1,4 +1,5 @@
 mod data;
+mod theme;
 
 use data::{current_paragraph, load_doc, scan_library, snapshot, Library, ReaderDoc, Snapshot};
 use ear::config::{self, Config};
@@ -17,28 +18,11 @@ fn main() -> eframe::Result {
         "ear",
         options,
         Box::new(|cc| {
-            setup_fonts(&cc.egui_ctx);
+            theme::install_fonts(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx, &theme::Tokens::of(theme::Look::default()));
             Ok(Box::new(Desk::new()))
         }),
     )
-}
-
-const ATKINSON: &str = "atkinson";
-
-fn setup_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        ATKINSON.into(),
-        egui::FontData::from_static(include_bytes!("../assets/AtkinsonHyperlegible-Regular.ttf"))
-            .into(),
-    );
-    // atkinson family = atkinson first, default proportional fonts as fallback
-    let mut fam = vec![ATKINSON.to_string()];
-    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
-        fam.extend(prop.iter().cloned());
-    }
-    fonts.families.insert(egui::FontFamily::Name(ATKINSON.into()), fam);
-    ctx.set_fonts(fonts);
 }
 
 struct Desk {
@@ -51,7 +35,6 @@ struct Desk {
     current: Option<usize>,
     last_current: Option<usize>,
     follow: bool,
-    use_atkinson: bool,
     capture_text: String,
     capture_path: String,
     status: String,
@@ -76,7 +59,6 @@ impl Desk {
             current: None,
             last_current: None,
             follow: true,
-            use_atkinson: true,
             capture_text: String::new(),
             capture_path: String::new(),
             status: String::new(),
@@ -360,7 +342,6 @@ fn ui_player_bar(ui: &mut egui::Ui, app: &mut Desk) {
             app.mpv_do(move |m| m.set_volume(vol as f64));
         }
         ui.checkbox(&mut app.follow, "follow");
-        ui.checkbox(&mut app.use_atkinson, "Aa");
     });
 }
 
@@ -377,11 +358,7 @@ fn ui_reader(ui: &mut egui::Ui, app: &mut Desk) {
     let texts = doc.texts.clone();
     let cur = app.current;
     let moved = app.current != app.last_current;
-    let family = if app.use_atkinson {
-        egui::FontFamily::Name(ATKINSON.into())
-    } else {
-        egui::FontFamily::Proportional
-    };
+    let family = egui::FontFamily::Proportional;
     let mut clicked: Option<usize> = None;
     let scrolled = ui.input(|i| {
         i.events.iter().any(|e| {
