@@ -159,16 +159,25 @@ impl Layout {
             }
             let g = self.galley(ctx, doc, i);
             let h = space_above(doc, i) + PAD_Y + g.size().y + PAD_Y + GAP;
-            if i < anchor {
-                grew_above += h - self.slot_h[i];
-            }
-            self.slot_h[i] = h;
-            self.measured[i] = true;
-            self.tops_dirty = true;
+            grew_above += self.record(i, h, anchor);
             any = true;
         }
         self.refresh_tops();
         any.then_some(grew_above)
+    }
+
+    /// Records paragraph `i`'s measured slot height. Returns how much that
+    /// moved everything below it, if `i` is above `anchor`; zero otherwise.
+    fn record(&mut self, i: usize, slot_h: f32, anchor: usize) -> f32 {
+        let grew = if i < anchor {
+            slot_h - self.slot_h[i]
+        } else {
+            0.0
+        };
+        self.slot_h[i] = slot_h;
+        self.measured[i] = true;
+        self.tops_dirty = true;
+        grew
     }
 }
 
@@ -279,9 +288,10 @@ pub struct ReaderState {
     was_playing: bool,
     left_playing_at: Option<f64>,
     pill_dir: Option<PillDir>,
-    /// Atlas fill after last frame; a drop means egui cleared the glyph
-    /// atlas, and galleys laid out before point into the old one.
-    atlas_fill: f32,
+    /// A tiny galley laid out through egui's cache every frame. egui empties
+    /// that cache whenever its glyph atlas is reset, fonts or text options
+    /// change; a different galley back means ours point into an old atlas.
+    probe: Option<Arc<Galley>>,
 }
 
 impl ReaderState {
@@ -300,6 +310,11 @@ pub fn show(
     prefs: &Prefs,
 ) -> Option<ReaderEvent> {
     let Some(doc) = world.doc.as_deref() else {
+        // Not drawn this frame, so the probe below misses frames: start afresh.
+        if let Some(lay) = st.layout.as_mut() {
+            lay.galleys.clear();
+        }
+        st.probe = None;
         ui.centered_and_justified(|ui| {
             ui.label(
                 egui::RichText::new("Nothing playing. Paste text below, or pick from the library.")
@@ -323,16 +338,34 @@ pub fn show(
     let n = doc.texts.len();
     let cur = world.current.filter(|&c| c < n);
 
+    let mut prev_off = st
+        .scroll_id
+        .and_then(|id| egui::scroll_area::State::load(&ctx, id))
+        .map_or(0.0, |s| s.clamped_offset().y);
+
     // A new document, column width or text size: start the layout afresh and
-    // put the current paragraph back at the anchor.
+    // put the current paragraph back at the anchor. When follow is suspended
+    // the anchor does not apply, so keep the person's place: the same
+    // paragraph at the same depth into it.
     let doc_changed = st.layout.as_ref().is_none_or(|l| l.doc != doc.key);
     let mut jump = false;
+    let mut restored = false;
     if !st
         .layout
         .as_ref()
         .is_some_and(|l| l.fits(doc, col_w, pt, ppp))
     {
-        st.layout = Some(Layout::new(doc, col_w, pt, ppp));
+        let place = st
+            .layout
+            .as_ref()
+            .filter(|_| !doc_changed)
+            .map(|old| follow::place_before(&old.tops, &old.slot_h, prev_off - TOP_PAD));
+        let fresh = Layout::new(doc, col_w, pt, ppp);
+        if let Some((p, frac)) = place {
+            prev_off = TOP_PAD + follow::place_after(&fresh.tops, &fresh.slot_h, p, frac);
+            restored = true;
+        }
+        st.layout = Some(fresh);
         st.glide = None;
         if doc_changed {
             st.follow.back();
@@ -340,16 +373,22 @@ pub fn show(
         }
         jump = true;
     }
-    let fill = ctx.fonts(|f| f.font_atlas_fill_ratio());
     let lay = st.layout.as_mut().expect("layout was just made");
-    if fill < st.atlas_fill {
+    let probe = ctx.fonts_mut(|f| {
+        f.layout_no_wrap(
+            "ear".into(),
+            FontId::new(pt, FontFamily::Proportional),
+            Color32::PLACEHOLDER,
+        )
+    });
+    if !st
+        .probe
+        .as_ref()
+        .is_some_and(|old| Arc::ptr_eq(old, &probe))
+    {
         lay.galleys.clear();
     }
-
-    let prev_off = st
-        .scroll_id
-        .and_then(|id| egui::scroll_area::State::load(&ctx, id))
-        .map_or(0.0, |s| s.clamped_offset().y);
+    st.probe = Some(probe);
     let max_off = |lay: &Layout| (lay.content_h(view_h) - view_h).max(0.0);
     let anchor_of = |lay: &Layout, p: usize| {
         follow::anchor_offset(lay.block(doc, p).0, view_h).min(max_off(lay))
@@ -436,7 +475,7 @@ pub fn show(
 
     // Measure what will be seen before placing it, so nothing jumps.
     let mut off = paged_to.unwrap_or(prev_off);
-    let mut set_off = paged_to.is_some();
+    let mut set_off = paged_to.is_some() || restored;
     for _ in 0..4 {
         match &drive {
             Drive::Jump(p) => off = anchor_of(lay, *p),
@@ -456,12 +495,20 @@ pub fn show(
         let cur_grew = cur.and_then(|c| lay.measure(&ctx, doc, c..c + 1, first_seen));
         let seen_grew = lay.measure(&ctx, doc, range, first_seen);
         match cur_grew.into_iter().chain(seen_grew).reduce(|a, b| a + b) {
-            Some(grew) => {
-                if matches!(drive, Drive::Free) && grew != 0.0 {
+            Some(grew) if grew != 0.0 => match &drive {
+                Drive::Free => {
                     off += grew;
                     set_off = true;
                 }
-            }
+                // Keep the glide's start in step with the content under it.
+                Drive::Gliding(_) => {
+                    if let Some(g) = st.glide.as_mut() {
+                        g.from += grew;
+                    }
+                }
+                Drive::Jump(_) => {}
+            },
+            Some(_) => {}
             None => break,
         }
     }
@@ -592,7 +639,6 @@ pub fn show(
             ctx.request_repaint();
         }
     }
-    st.atlas_fill = ctx.fonts(|f| f.font_atlas_fill_ratio());
     event
 }
 
@@ -655,4 +701,59 @@ fn pill_ui(
     ui.interact(rect, ui.make_persistent_id("reader-pill"), Sense::CLICK)
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(kinds: Vec<ParaKind>) -> ReaderDoc {
+        let n = kinds.len();
+        ReaderDoc {
+            key: "k".into(),
+            title: "t".into(),
+            session: true,
+            texts: vec!["x".repeat(100); n].into(),
+            times: Vec::new(),
+            kinds,
+            chars: vec![100; n],
+            durations: vec![None; n],
+            total_secs: None,
+            source: String::new(),
+        }
+    }
+
+    #[test]
+    fn measuring_above_the_view_reports_the_growth_and_moves_what_follows() {
+        use ParaKind::{Body, Heading};
+        let d = doc(vec![Heading, Body, Body, Body, Body]);
+        let mut lay = Layout::new(&d, 660.0, 20.0, 1.0);
+        let old_tops = lay.tops.clone();
+
+        // view starts at paragraph 3: changes to 0 and 1 count, 3 and 4 do not
+        let grew = lay.record(0, lay.slot_h[0] + 10.0, 3)
+            + lay.record(1, lay.slot_h[1] - 4.0, 3)
+            + lay.record(3, lay.slot_h[3] + 50.0, 3)
+            + lay.record(4, lay.slot_h[4] + 7.0, 3);
+        assert_eq!(grew, 6.0);
+        lay.refresh_tops();
+        assert_eq!(lay.tops[3], old_tops[3] + 6.0);
+        assert_eq!(lay.total, lay.slot_h.iter().sum::<f32>());
+
+        // the heading's block starts below its extra space; blocks end above the gap
+        let (top, bottom) = lay.block(&d, 0);
+        assert_eq!(top, TOP_PAD + HEADING_ABOVE);
+        assert_eq!(bottom, TOP_PAD + lay.slot_h[0] - GAP);
+        assert_eq!(lay.block(&d, 1).0, TOP_PAD + lay.tops[1]);
+    }
+
+    #[test]
+    fn missing_kinds_read_as_body() {
+        let mut d = doc(vec![ParaKind::Heading]);
+        d.texts = vec!["a".to_string(), "b".to_string()].into();
+        d.chars = vec![1, 1];
+        assert_eq!(kind(&d, 1), ParaKind::Body);
+        assert_eq!(space_above(&d, 1), 0.0);
+        assert!(estimate(&d, 0, 660.0, 20.0) > estimate(&d, 1, 660.0, 20.0));
+    }
 }

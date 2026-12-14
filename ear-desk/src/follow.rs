@@ -81,6 +81,29 @@ pub fn visible_range(
     first..end
 }
 
+/// Where a scroll offset falls: the paragraph whose slot holds it and how
+/// far into that slot, as a fraction. `tops` and `slot_h` describe the slots
+/// (top and height of each, ascending). Offsets before the first slot give
+/// `(0, 0.0)`; offsets past the last give the last at `1.0`.
+pub fn place_before(tops: &[f32], slot_h: &[f32], offset: f32) -> (usize, f32) {
+    if tops.is_empty() {
+        return (0, 0.0);
+    }
+    let p = tops.partition_point(|&t| t <= offset).saturating_sub(1);
+    let h = slot_h[p];
+    let frac = if h > 0.0 { (offset - tops[p]) / h } else { 0.0 };
+    (p, frac.clamp(0.0, 1.0))
+}
+
+/// The offset for a place from [`place_before`], against slots that may have
+/// different heights now.
+pub fn place_after(tops: &[f32], slot_h: &[f32], p: usize, frac: f32) -> f32 {
+    match (tops.get(p), slot_h.get(p)) {
+        (Some(top), Some(h)) => top + frac * h,
+        _ => tops.last().zip(slot_h.last()).map_or(0.0, |(t, h)| t + h),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +154,54 @@ mod tests {
         assert_eq!(visible_range(&tops, 100_000.0, 99_900.0, 600.0, 0.0), 999..1000);
         assert_eq!(visible_range(&tops, 100_000.0, 500_000.0, 600.0, 0.0), 999..1000, "scrolled past the end");
         assert_eq!(visible_range(&[], 0.0, 0.0, 600.0, 0.0), 0..0);
+    }
+
+    fn slots(heights: &[f32]) -> Vec<f32> {
+        let mut y = 0.0;
+        heights
+            .iter()
+            .map(|h| {
+                let top = y;
+                y += h;
+                top
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_place_survives_a_change_of_every_height() {
+        let old_h: Vec<f32> = (0..500).map(|i| 60.0 + (i % 7) as f32 * 31.0).collect();
+        let new_h: Vec<f32> = (0..500).map(|i| 200.0 + (i % 5) as f32 * 47.0).collect();
+        let (old_t, new_t) = (slots(&old_h), slots(&new_h));
+        let old_end = old_t[499] + old_h[499];
+
+        // a quarter of the way into paragraph 300
+        let off = old_t[300] + 0.25 * old_h[300];
+        let (p, frac) = place_before(&old_t, &old_h, off);
+        assert_eq!(p, 300);
+        assert!((frac - 0.25).abs() < 1e-3);
+        let back = place_after(&new_t, &new_h, p, frac);
+        assert!((back - (new_t[300] + 0.25 * new_h[300])).abs() < 0.5);
+        assert_eq!(place_before(&new_t, &new_h, back).0, 300);
+
+        // the first paragraph, at its very top and before it
+        assert_eq!(place_before(&old_t, &old_h, 0.0), (0, 0.0));
+        assert_eq!(place_before(&old_t, &old_h, -40.0), (0, 0.0));
+        assert_eq!(place_after(&new_t, &new_h, 0, 0.0), 0.0);
+
+        // the last paragraph, half way in
+        let (p, frac) = place_before(&old_t, &old_h, old_t[499] + 0.5 * old_h[499]);
+        assert_eq!(p, 499);
+        let back = place_after(&new_t, &new_h, p, frac);
+        assert!((back - (new_t[499] + 0.5 * new_h[499])).abs() < 0.5);
+
+        // past the end: the bottom of the last paragraph, in either table
+        assert_eq!(place_before(&old_t, &old_h, old_end + 5000.0), (499, 1.0));
+        assert_eq!(place_after(&new_t, &new_h, 499, 1.0), new_t[499] + new_h[499]);
+
+        // a paragraph the new table no longer has, and an empty document
+        assert_eq!(place_after(&new_t[..10], &new_h[..10], 300, 0.5), new_t[9] + new_h[9]);
+        assert_eq!(place_before(&[], &[], 100.0), (0, 0.0));
+        assert_eq!(place_after(&[], &[], 0, 0.5), 0.0);
     }
 }
