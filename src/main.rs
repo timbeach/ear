@@ -194,9 +194,10 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The CLI's tests link the engine built normally, where its own
-    /// test-only refusal is not compiled in. Every test here calls this
-    /// first, so nothing it runs can reach the owner's real player.
+    /// The CLI's tests link the engine with the `forbid-real-player`
+    /// feature (a dev-dependency turns it on), so it already refuses the
+    /// real player. Every test here calls this as well, which keeps it safe
+    /// even in a build where the feature is somehow off.
     fn no_real_player() {
         ear::mpv::forbid_real_player();
     }
@@ -204,6 +205,15 @@ mod tests {
     #[test]
     fn after_no_real_player_the_engine_cannot_reach_the_player() {
         no_real_player();
+        let e = ear::mpv::Mpv::connect().err().expect("connect must refuse");
+        assert!(e.to_string().contains("tests never touch the real player"), "{e}");
+        assert!(ear::mpv::Mpv::connect_or_spawn().is_err());
+    }
+
+    #[test]
+    fn the_test_build_refuses_the_real_player_by_itself() {
+        // No forbid_real_player() here on purpose: the test build alone refuses.
+        assert!(ear::mpv::BUILT_TO_FORBID_REAL_PLAYER, "this test build lacks the forbid-real-player feature");
         let e = ear::mpv::Mpv::connect().err().expect("connect must refuse");
         assert!(e.to_string().contains("tests never touch the real player"), "{e}");
         assert!(ear::mpv::Mpv::connect_or_spawn().is_err());

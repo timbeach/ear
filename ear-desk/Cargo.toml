@@ -25,6 +25,8 @@ serde = { version = "1", features = ["derive"] }
 winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
 
 [dev-dependencies]
+# The desk's tests link an engine that refuses the real player.
+ear = { path = "..", features = ["forbid-real-player"] }
 tempfile = "3"
 ron = "0.12"
 

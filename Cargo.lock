@@ -933,6 +933,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "ear",
  "pulldown-cmark",
  "readability",
  "regex",

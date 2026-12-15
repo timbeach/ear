@@ -1,35 +1,85 @@
-// Tests never touch a real player: `connect` and `connect_or_spawn` refuse under test.
-// A test in another crate (the desk, the CLI, tests/) calls `forbid_real_player()` first.
-// To test player commands, use `Mpv::at` with a fake socket (see `tests::fake_mpv`).
+// Tests never touch a real player: `connect` and `connect_or_spawn` refuse in every test build
+// (the `forbid-real-player` feature, on through dev-dependencies). A test in another crate also
+// calls `forbid_real_player()` first. To test player commands, use `Mpv::at` with a fake socket.
 use crate::config;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Set once by `forbid_real_player` and never cleared.
 static REAL_PLAYER_FORBIDDEN: AtomicBool = AtomicBool::new(false);
 
+/// Whether this build of the engine was compiled to refuse the real player.
+/// Every test build in the workspace turns the `forbid-real-player` feature
+/// on through its dev-dependencies; a normal build never has it.
+pub const BUILT_TO_FORBID_REAL_PLAYER: bool = cfg!(feature = "forbid-real-player");
+
 /// From now on, for the rest of this process, nothing may reach the owner's
 /// real player: `Mpv::connect` and `Mpv::connect_or_spawn` refuse, and no
-/// command is sent to the real socket. Tests outside this crate (the desk,
-/// the CLI, integration tests) link the engine built normally, so they call
-/// this first. There is no way to undo it.
+/// command is sent to the real socket. Test builds already refuse through the
+/// `forbid-real-player` feature; tests outside this crate call this as well,
+/// so they stay safe even in a build where the feature is somehow off. There
+/// is no way to undo it.
 pub fn forbid_real_player() {
     REAL_PLAYER_FORBIDDEN.store(true, Ordering::SeqCst);
 }
 
-/// Whether the real player is off limits: always in this crate's own tests,
-/// and anywhere once `forbid_real_player` has been called.
+/// Whether the real player is off limits: in this crate's own tests, in any
+/// build with the `forbid-real-player` feature (every test build in the
+/// workspace), and anywhere once `forbid_real_player` has been called. In a
+/// normal build only the last applies.
+///
+/// ```
+/// // Doc tests build with the feature, so nothing here can reach the player.
+/// assert!(ear::mpv::BUILT_TO_FORBID_REAL_PLAYER);
+/// assert!(ear::mpv::real_player_forbidden());
+/// assert!(ear::mpv::Mpv::connect().is_err());
+/// ```
 pub fn real_player_forbidden() -> bool {
-    cfg!(test) || REAL_PLAYER_FORBIDDEN.load(Ordering::SeqCst)
+    cfg!(test) || BUILT_TO_FORBID_REAL_PLAYER || REAL_PLAYER_FORBIDDEN.load(Ordering::SeqCst)
 }
 
 const FORBIDDEN: &str = "the real player is off limits here: tests never touch the real player";
+
+/// Every path the owner's real socket may live at: where this process would
+/// look, and where a process with `XDG_RUNTIME_DIR` set or unset would look.
+fn real_socket_candidates() -> Vec<PathBuf> {
+    let mut v = vec![Mpv::socket_path()];
+    if let Ok(uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) {
+        v.push(PathBuf::from(format!("/run/user/{uid}/ear/mpv.sock")));
+    }
+    v.push(std::env::temp_dir().join("ear/mpv.sock"));
+    v.dedup();
+    v
+}
+
+/// Whether `p` names the same socket as `real`: the same file when the real
+/// one exists (canonical paths, then device and inode), otherwise the same
+/// spelling, or the same file name in the same real folder.
+fn same_socket(p: &Path, real: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (p.canonicalize(), real.canonicalize()) {
+        return a == b;
+    }
+    if let Ok(rm) = std::fs::metadata(real) {
+        return std::fs::metadata(p).is_ok_and(|pm| pm.dev() == rm.dev() && pm.ino() == rm.ino());
+    }
+    if p == real {
+        return true;
+    }
+    let folder = |x: &Path| x.parent().and_then(|d| d.canonicalize().ok());
+    p.file_name() == real.file_name() && folder(p).is_some() && folder(p) == folder(real)
+}
+
+/// Whether `p` is (or would be) the owner's real player socket.
+fn is_real_socket(p: &Path) -> bool {
+    real_socket_candidates().iter().any(|real| same_socket(p, real))
+}
 
 pub struct Mpv {
     sock_path: PathBuf,
@@ -62,19 +112,30 @@ impl Mpv {
         Self::connect_or_spawn_at(Self::socket_path())
     }
 
-    /// `connect_or_spawn` on a socket of the caller's choosing, so a test can
-    /// run a player of its own. Refuses the real socket while the real player
-    /// is forbidden.
+    /// `connect_or_spawn` on a socket of the caller's choosing. Refuses the
+    /// real socket while the real player is forbidden.
     pub fn connect_or_spawn_at(p: PathBuf) -> Result<Mpv> {
-        if real_player_forbidden() && p == Self::socket_path() {
+        if real_player_forbidden() && is_real_socket(&p) {
             bail!(FORBIDDEN);
         }
         if UnixStream::connect(&p).is_ok() {
             return Ok(Mpv { sock_path: p });
         }
+        // The player outlives us: dropping the handle does not stop it.
+        Self::spawn_at(p).map(|(mpv, _child)| mpv)
+    }
+
+    /// Start a new mpv listening at `p` and return it with its process, so a
+    /// test can stop the player it started. If the socket never appears, the
+    /// process is killed before the error returns. Refuses the real socket
+    /// while the real player is forbidden.
+    pub fn spawn_at(p: PathBuf) -> Result<(Mpv, Child)> {
+        if real_player_forbidden() && is_real_socket(&p) {
+            bail!(FORBIDDEN);
+        }
         let _ = std::fs::remove_file(&p); // stale socket from a dead mpv
         std::fs::create_dir_all(p.parent().unwrap()).context("creating runtime dir")?;
-        Command::new("mpv")
+        let mut child = Command::new("mpv")
             .arg("--idle=yes")
             .arg("--no-video")
             .arg("--no-terminal")
@@ -86,17 +147,19 @@ impl Mpv {
             .context("mpv not found — install: sudo pacman -S mpv")?;
         for _ in 0..50 {
             if UnixStream::connect(&p).is_ok() {
-                return Ok(Mpv { sock_path: p });
+                return Ok((Mpv { sock_path: p }, child));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         bail!("mpv started but its IPC socket never appeared at {}", p.display());
     }
 
     pub fn cmd(&self, args: Vec<Value>) -> Result<Value> {
         // A handle made with `Mpv::at` on the real socket path is refused
         // too, so nothing a test does can send the real player a command.
-        if real_player_forbidden() && self.sock_path == Self::socket_path() {
+        if real_player_forbidden() && is_real_socket(&self.sock_path) {
             bail!(FORBIDDEN);
         }
         let mut stream =
@@ -277,5 +340,36 @@ pub(crate) mod tests {
         let rx = fake_mpv(&sock);
         Mpv::at(sock).stop().unwrap();
         assert_eq!(rx.recv().unwrap(), r#"{"command":["stop"]}"#);
+    }
+
+    #[test]
+    fn another_spelling_of_the_real_socket_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("ear/mpv.sock");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        // Before the socket exists: same spelling, or the same name in the same folder.
+        assert!(same_socket(&real, &real));
+        assert!(same_socket(&dir.path().join("ear/../ear/mpv.sock"), &real));
+        assert!(!same_socket(&dir.path().join("ear/other.sock"), &real));
+        // Once it exists: the same file under any name, a symlink included.
+        let _rx = fake_mpv(&real);
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_socket(&link, &real));
+        assert!(same_socket(&dir.path().join("ear/./mpv.sock"), &real));
+        let other = dir.path().join("other.sock");
+        let _rx2 = fake_mpv(&other);
+        assert!(!same_socket(&other, &real));
+    }
+
+    #[test]
+    fn the_real_socket_is_known_whether_or_not_xdg_runtime_dir_is_set() {
+        let c = real_socket_candidates();
+        assert!(c.contains(&Mpv::socket_path()));
+        assert!(c.contains(&std::env::temp_dir().join("ear/mpv.sock")));
+        assert!(c.iter().any(|p| p.starts_with("/run/user/")));
+        let e = Mpv::at(std::env::temp_dir().join("ear/mpv.sock")).stop().err().unwrap();
+        assert!(e.to_string().contains("tests never touch the real player"), "{e}");
+        assert!(Mpv::spawn_at(Mpv::socket_path()).is_err());
     }
 }

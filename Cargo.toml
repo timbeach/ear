@@ -27,8 +27,16 @@ readability = "0.3"
 x11-clipboard = "0.9"
 url = "2"
 
+[features]
+# Refuse the owner's real player (see src/mpv.rs). Never enable it in a
+# build that should play: it is turned on only through dev-dependencies, so
+# with resolver 2 it reaches test builds and stays out of normal ones.
+forbid-real-player = []
+
 [dev-dependencies]
 tempfile = "3"
+# This package's own tests (unit, CLI, integration, doc) get the feature.
+ear = { path = ".", features = ["forbid-real-player"] }
 
 [workspace]
 members = ["ear-desk"]

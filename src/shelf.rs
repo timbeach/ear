@@ -767,7 +767,8 @@ mod tests {
             let st = session::load_state(dir.path());
             assert!(st.active_shelf.is_none());
             assert_eq!(st.activation, before.wrapping_add(1));
-            assert_eq!(rx.recv().unwrap(), r#"{"command":["stop"]}"#, "the player is stopped");
+            let sent = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("no stop was sent");
+            assert_eq!(sent, r#"{"command":["stop"]}"#, "the player is stopped");
         }
     }
 

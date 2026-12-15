@@ -1,9 +1,19 @@
 //! Real-dependency smoke tests. Run explicitly:
 //!   cargo test --test integration -- --ignored
-//! These link the engine built normally, so each test first forbids the
-//! owner's real player; a test that needs mpv runs one of its own.
+//! These link the engine with the `forbid-real-player` feature (this
+//! package's dev-dependencies turn it on), and each test also forbids the
+//! owner's real player itself; a test that needs mpv runs one of its own.
 use ear::config::Config;
 use ear::engine::{piper_engine, Synth};
+
+#[test]
+fn the_test_build_refuses_the_real_player_by_itself() {
+    // No forbid_real_player() here on purpose: the test build alone refuses.
+    assert!(ear::mpv::BUILT_TO_FORBID_REAL_PLAYER, "this test build lacks the forbid-real-player feature");
+    let e = ear::mpv::Mpv::connect().err().expect("connect must refuse");
+    assert!(e.to_string().contains("tests never touch the real player"), "{e}");
+    assert!(ear::mpv::Mpv::connect_or_spawn().is_err());
+}
 
 #[test]
 fn after_forbidding_the_engine_cannot_reach_the_player() {
@@ -35,8 +45,18 @@ fn mpv_spawns_and_answers() {
     use ear::mpv::Mpv;
     ear::mpv::forbid_real_player();
     let dir = tempfile::tempdir().unwrap();
-    let mpv = Mpv::connect_or_spawn_at(dir.path().join("mpv.sock")).expect("mpv spawn");
-    let v = mpv.get_prop("mpv-version");
-    let _ = mpv.cmd(vec![serde_json::json!("quit")]); // our own player, not the owner's
-    assert!(v.expect("get_property").as_str().unwrap_or("").contains("mpv"));
+    // A fresh folder, so this always starts a player of its own; if the
+    // socket never appears, spawn_at kills that player before returning.
+    let (mpv, child) = Mpv::spawn_at(dir.path().join("mpv.sock")).expect("mpv spawn");
+    // Kill the player this test started, by its handle, however the test ends.
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _reap = Reap(child);
+    let v = mpv.get_prop("mpv-version").expect("get_property");
+    assert!(v.as_str().unwrap_or("").contains("mpv"));
 }
