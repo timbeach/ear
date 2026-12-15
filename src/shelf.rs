@@ -307,6 +307,12 @@ fn start_position(saved: Option<f64>, duration: Option<f64>) -> Option<f64> {
 /// Delete a shelf item (ogg + sidecar), forget its resume position, and stop
 /// playback first if it's the item currently playing. Returns the title.
 pub fn remove_item(base: &Path, slug: &str) -> Result<String> {
+    remove_item_with(base, slug, || Mpv::connect().ok())
+}
+
+/// `remove_item` with the player given. `player` is asked for only when the
+/// item is the one playing, as `remove_item` connects only then.
+fn remove_item_with(base: &Path, slug: &str, player: impl FnOnce() -> Option<Mpv>) -> Result<String> {
     let ogg = shelf_dir(base).join(format!("{slug}.ogg"));
     if !ogg.exists() {
         bail!("no shelf item '{slug}'");
@@ -318,7 +324,7 @@ pub fn remove_item(base: &Path, slug: &str) -> Result<String> {
         .unwrap_or_else(|| slug.to_string());
     let mut st = session::load_state(base);
     if st.active_shelf.as_deref() == Some(slug) {
-        if let Ok(mpv) = Mpv::connect() {
+        if let Some(mpv) = player() {
             let _ = mpv.stop();
         }
         let s = st.active_session.clone();
@@ -350,6 +356,13 @@ pub fn rename_item(base: &Path, slug: &str, new_title: &str) -> Result<()> {
 /// Like `remove_item`, but moves the files into `shelf/.trash/` so the
 /// removal can be undone, and keeps the saved position. Returns the title.
 pub fn trash_item(base: &Path, slug: &str) -> Result<String> {
+    trash_item_with(base, slug, || Mpv::connect().ok())
+}
+
+/// `trash_item` with the player given. `player` is asked for only when the
+/// item is the one playing and its state was saved, as `trash_item`
+/// connects only then.
+fn trash_item_with(base: &Path, slug: &str, player: impl FnOnce() -> Option<Mpv>) -> Result<String> {
     let ogg = shelf_dir(base).join(format!("{slug}.ogg"));
     if !ogg.exists() {
         bail!("no shelf item '{slug}'");
@@ -375,7 +388,7 @@ pub fn trash_item(base: &Path, slug: &str) -> Result<String> {
             let _ = move_item(&trash, &shelf_dir(base), slug);
             return Err(e);
         }
-        if let Ok(mpv) = Mpv::connect() {
+        if let Some(mpv) = player() {
             let _ = mpv.stop();
         }
     }
@@ -737,20 +750,38 @@ mod tests {
     #[test]
     fn removing_or_trashing_the_playing_item_counts_as_a_change_of_item() {
         let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = crate::mpv::tests::fake_mpv(&sock);
         for (slug, trash) in [("a", false), ("b", true)] {
             fake_item(dir.path(), slug, "X");
             let mut st = session::load_state(dir.path());
             session::activate(&mut st, None, Some(slug.into()));
             session::save_state(dir.path(), &st).unwrap();
             let before = st.activation;
+            let player = || Some(Mpv::at(sock.clone()));
             if trash {
-                trash_item(dir.path(), slug).unwrap();
+                trash_item_with(dir.path(), slug, player).unwrap();
             } else {
-                remove_item(dir.path(), slug).unwrap();
+                remove_item_with(dir.path(), slug, player).unwrap();
             }
             let st = session::load_state(dir.path());
             assert!(st.active_shelf.is_none());
             assert_eq!(st.activation, before.wrapping_add(1));
+            assert_eq!(rx.recv().unwrap(), r#"{"command":["stop"]}"#, "the player is stopped");
+        }
+    }
+
+    #[test]
+    fn removing_or_trashing_an_item_not_playing_leaves_the_player_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        for (slug, trash) in [("a", false), ("b", true)] {
+            fake_item(dir.path(), slug, "X");
+            let no_player = || -> Option<Mpv> { panic!("the player was asked for") };
+            if trash {
+                trash_item_with(dir.path(), slug, no_player).unwrap();
+            } else {
+                remove_item_with(dir.path(), slug, no_player).unwrap();
+            }
         }
     }
 

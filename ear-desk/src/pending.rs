@@ -101,6 +101,7 @@ mod tests {
     use ear::session;
 
     fn put(base: &Path, slug: &str, title: &str) {
+        crate::testing::no_real_player();
         std::fs::create_dir_all(base.join("shelf")).unwrap();
         std::fs::write(base.join(format!("shelf/{slug}.ogg")), b"x").unwrap();
         std::fs::write(base.join(format!("shelf/{slug}.json")), format!(r#"{{"title":"{title}","paragraphs":[]}}"#))
@@ -117,6 +118,7 @@ mod tests {
 
     #[test]
     fn a_second_removal_finishes_the_first_and_undo_brings_back_the_second() {
+        crate::testing::no_real_player();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         put(base, "a", "Book A");
@@ -149,6 +151,7 @@ mod tests {
 
     #[test]
     fn one_removal_at_a_time_and_a_failed_one_hides_nothing() {
+        crate::testing::no_real_player();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         put(base, "a", "Book A");
@@ -165,6 +168,7 @@ mod tests {
 
     #[test]
     fn a_session_removal_keeps_its_place_until_finished() {
+        crate::testing::no_real_player();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         let p = ResumePoint { session: "s1".into(), chunk_idx: 4, secs: 1.0, title: "Talk".into(), saved_at: 7 };
@@ -189,6 +193,7 @@ mod tests {
 
     #[test]
     fn an_undo_that_fails_keeps_the_removal_pending() {
+        crate::testing::no_real_player();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         put(base, "a", "Book A");
@@ -207,6 +212,7 @@ mod tests {
 
     #[test]
     fn undo_brings_an_item_back_under_a_free_name() {
+        crate::testing::no_real_player();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         put(base, "a", "Book A");
@@ -220,6 +226,7 @@ mod tests {
 
     #[test]
     fn startup_clears_a_trash_left_by_a_crash() {
+        crate::testing::no_real_player();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         put(base, "a", "Book A");

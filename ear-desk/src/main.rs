@@ -11,6 +11,8 @@ mod prefs;
 mod reader;
 mod shelf_panel;
 mod theme;
+#[cfg(test)]
+mod testing;
 
 use composer::{Composer, ComposerEvent, Payload};
 use ear::config::{self, Config};

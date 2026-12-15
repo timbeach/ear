@@ -407,6 +407,7 @@ mod tests {
 
     #[test]
     fn scan_library_reads_all_three_groups() {
+        crate::testing::no_real_player();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         std::fs::create_dir_all(base.join("shelf")).unwrap();
@@ -454,6 +455,7 @@ mod tests {
 
     #[test]
     fn current_paragraph_session_and_shelf() {
+        crate::testing::no_real_player();
         let dir = tempfile::tempdir().unwrap();
         let mut snap = Snapshot::player_down(session::load_state(dir.path()));
         snap.pos = 2;
@@ -496,6 +498,7 @@ mod tests {
 
     #[test]
     fn a_cached_scan_sees_a_changed_sidecar() {
+        crate::testing::no_real_player();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         std::fs::create_dir_all(base.join("shelf")).unwrap();
@@ -539,6 +542,7 @@ mod tests {
 
     #[test]
     fn a_sidecar_from_0_4_1_loads_with_defaults() {
+        crate::testing::no_real_player();
         // no "kind" on paragraphs, no "duration": must load, all Body, total unknown
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("shelf")).unwrap();
