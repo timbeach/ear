@@ -117,7 +117,7 @@ fn one_line(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32)
 
 /// The look of a button.
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     /// Inside the box: a thin outline, the quieter text colour.
     Ghost,
     /// A secondary action: outlined.
@@ -128,13 +128,13 @@ enum Kind {
     New,
 }
 
-struct Btn<'a> {
-    kind: Kind,
-    label: &'a str,
-    icon: Option<fn(&Painter, Rect, Color32)>,
-    key: Option<&'a str>,
-    hover: &'a str,
-    enabled: bool,
+pub(crate) struct Btn<'a> {
+    pub kind: Kind,
+    pub label: &'a str,
+    pub icon: Option<fn(&Painter, Rect, Color32)>,
+    pub key: Option<&'a str>,
+    pub hover: &'a str,
+    pub enabled: bool,
 }
 
 impl Kind {
@@ -179,7 +179,7 @@ fn keycap(painter: &Painter, ui: &egui::Ui, key: &str, left: f32, cy: f32, text:
     rect
 }
 
-fn btn_width(ui: &egui::Ui, b: &Btn) -> f32 {
+pub(crate) fn btn_width(ui: &egui::Ui, b: &Btn) -> f32 {
     let k = b.kind;
     let mut w = 2.0 * k.pad() + galley(ui, b.label, k.font(), Color32::PLACEHOLDER).size().x;
     if b.icon.is_some() {
@@ -192,7 +192,7 @@ fn btn_width(ui: &egui::Ui, b: &Btn) -> f32 {
 }
 
 /// Draws a button in `rect`. True when it was pressed.
-fn button(ui: &mut egui::Ui, rect: Rect, id: Id, b: &Btn, t: &Tokens) -> bool {
+pub(crate) fn button(ui: &mut egui::Ui, rect: Rect, id: Id, b: &Btn, t: &Tokens) -> bool {
     let sense = if b.enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense);
     let mut painter = ui.painter().clone();

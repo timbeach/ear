@@ -4,6 +4,7 @@
 mod view;
 
 pub use view::{box_id, new_button, show_front_door, show_sheet};
+pub(crate) use view::{btn_width, button, Btn, Kind};
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

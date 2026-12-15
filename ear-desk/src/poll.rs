@@ -6,6 +6,7 @@ use crate::data::{
     current_paragraph, load_doc, notice_title, scan_library_with, session_doc, snapshot, Library, ReaderDoc,
     SidecarCache, Snapshot,
 };
+use ear::mpv::Mpv;
 use ear::session::{self, Manifest, State};
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -23,17 +24,37 @@ pub enum Phase {
     Ended,
 }
 
-/// What `phase` decides from.
+/// What `phase` decides from. Everything here is about the item the state
+/// names as active now; when another item takes over, what was known about
+/// the old one is dropped.
+#[derive(Clone, Copy)]
 pub struct PhaseIn {
+    /// The state names an item as active.
     pub has_active: bool,
     pub mpv_up: bool,
+    /// The player is running and holds no file (it is not merely between files).
+    pub idle: bool,
     pub pos: i64,
     pub paused: bool,
+    /// The phase of the previous look.
     pub was: Phase,
+    /// The previous look's current paragraph was the last one.
     pub was_last_para: bool,
-    pub fresh: bool,
+    /// A session: every paragraph has audio and the player's playlist held
+    /// them all.
+    pub all_loaded: bool,
+    /// A shelf item: the previous look's time was within 2 seconds of its end.
+    pub was_near_end: bool,
+    /// A session: a synthesis job for it is known to be running (see `synthesizing`).
+    pub synthesizing: bool,
 }
 
+/// Where the active item stands. It has ended when the player went idle
+/// after it was heard to its end: seen on the last paragraph, or (a last
+/// paragraph shorter than one look) the whole playlist was there and played
+/// out, or (a shelf item) last seen within 2 seconds of its end. An active
+/// item with nothing loaded is getting ready only while its audio is being
+/// made; otherwise nothing is playing.
 pub fn phase(i: &PhaseIn) -> Phase {
     use Phase::*;
     if !i.has_active {
@@ -42,23 +63,56 @@ pub fn phase(i: &PhaseIn) -> Phase {
     if i.mpv_up && i.pos >= 0 {
         return if i.paused { Paused } else { Playing };
     }
-    if matches!(i.was, Playing | Paused) && i.was_last_para {
+    let heard = matches!(i.was, Playing | Paused);
+    let ran_out = i.was_last_para || (heard && i.all_loaded) || i.was_near_end;
+    if i.mpv_up && i.idle && ran_out {
         Ended
-    } else if i.fresh {
+    } else if i.was == Ended && i.mpv_up && i.idle {
+        // Until the end is written down the state still names the item.
+        Ended
+    } else if i.synthesizing {
         Preparing
-    } else if i.was == Ended {
-        Ended
     } else {
         Nothing
     }
 }
 
-/// Whether an active item with nothing loaded yet is still getting ready:
-/// its session was made moments ago, or a listen the desk started is under
-/// way. A shelf item has its audio already, and an item seen to the end stays
-/// ended.
-pub fn fresh(made_recently: bool, listen_in_flight: bool, is_session: bool, same_item: bool, was: Phase) -> bool {
-    (made_recently || (listen_in_flight && is_session)) && !(same_item && was == Phase::Ended)
+/// What is known about the making of an active session's audio.
+#[derive(Clone, Copy)]
+pub struct Synthesis {
+    /// A listen or resume the desk started is under way.
+    pub listen_in_flight: bool,
+    /// Seconds since the session's recorded durations last grew, as seen
+    /// by the poller; `None` when they have not grown while it watched.
+    pub secs_since_growth: Option<f32>,
+    /// Seconds since the session was made.
+    pub age_secs: u64,
+    /// Any of its paragraphs has audio.
+    pub has_audio: bool,
+}
+
+/// How long after a session's durations last grew its synthesis still
+/// counts as running. A paragraph can take this long to make, so without
+/// it a slow paragraph would flicker between getting ready and nothing.
+pub const GROWTH_GRACE_SECS: f32 = 30.0;
+/// A session made this recently and with no audio yet is waiting for its
+/// first paragraph.
+const FIRST_AUDIO_WITHIN_SECS: u64 = 180;
+
+/// Whether a synthesis job for the active session is known to be running.
+pub fn synthesizing(s: &Synthesis) -> bool {
+    s.listen_in_flight
+        || s.secs_since_growth.is_some_and(|t| t <= GROWTH_GRACE_SECS)
+        || (s.age_secs < FIRST_AUDIO_WITHIN_SECS && !s.has_audio)
+}
+
+/// How often the place in a playing item is saved.
+const AUTOSAVE_EVERY_SECS: f32 = 10.0;
+
+/// Whether to save the place now: only while playing, and at most every
+/// 10 seconds.
+pub fn autosave_due(phase: Phase, secs_since_last: f32) -> bool {
+    phase == Phase::Playing && secs_since_last >= AUTOSAVE_EVERY_SECS
 }
 
 /// "Set aside Title. It is under Continue." when the item that was loaded
@@ -137,13 +191,37 @@ pub fn worth_a_repaint(a: &World, b: &World) -> bool {
         || sa.volume != sb.volume
         || sa.time_pos.floor() != sb.time_pos.floor()
         || sa.duration.floor() != sb.duration.floor()
-        || a.lib != b.lib
+        || lib_drawn_differs(a, b)
         || !same_durations
 }
 
-/// A new item counts as fresh for this long after its session was made:
-/// its first audio may still be on the way.
-const FRESH_FOR_SECS: u64 = 180;
+/// True when the libraries differ in anything drawn. While the player holds
+/// the same item in both, its own saved place is not drawn (its row shows
+/// the player's place), so saving it is not a change on screen.
+fn lib_drawn_differs(a: &World, b: &World) -> bool {
+    if a.lib == b.lib {
+        return false;
+    }
+    let holding = |w: &World| matches!(w.phase, Phase::Playing | Phase::Paused);
+    let held = match (&a.doc, &b.doc) {
+        (Some(x), Some(y)) if x.key == y.key && holding(a) && holding(b) => y,
+        _ => return true,
+    };
+    without_place(&a.lib, held) != without_place(&b.lib, held)
+}
+
+/// `lib` with the saved place of item `d` left out.
+fn without_place(lib: &Library, d: &ReaderDoc) -> Library {
+    let mut l = lib.clone();
+    if d.session {
+        l.resume.retain(|r| r.session != d.key);
+    } else if let Some(s) = l.shelf.iter_mut().find(|s| s.slug == d.key) {
+        s.resume_secs = None;
+        s.resume_at = 0;
+    }
+    l
+}
+
 /// The library is read at most this often.
 const LIBRARY_EVERY: Duration = Duration::from_secs(1);
 
@@ -246,6 +324,8 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
     // how many of them woke the window.
     let mut second = Instant::now();
     let (mut looks, mut look_us, mut woke) = (0u64, 0u128, 0u64);
+    // Since when the place was last saved (or playing began).
+    let mut save_clock: Option<Instant> = None;
     loop {
         if let Some(c) = &shared.counts {
             if second.elapsed() >= Duration::from_secs(1) {
@@ -285,6 +365,24 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
         }
         let started = Instant::now();
         let next = looker.look(&prev, shared.listen_in_flight.load(Ordering::Relaxed));
+        if next.phase == Phase::Ended && prev.phase != Phase::Ended {
+            write_down_the_end(&looker.base, &next.snap.state);
+        }
+        // The place is saved here, on this thread, with no lock held: the
+        // window never waits on it, and the next look sees it like any
+        // other change to the state.
+        match next.phase {
+            Phase::Playing => {
+                let since = *save_clock.get_or_insert_with(Instant::now);
+                if autosave_due(next.phase, since.elapsed().as_secs_f32()) {
+                    save_clock = Some(Instant::now());
+                    if let Err(e) = Mpv::connect().and_then(|m| ear::play::save_position(&looker.base, &m)) {
+                        eprintln!("ear: could not save the place: {e:#}");
+                    }
+                }
+            }
+            _ => save_clock = None,
+        }
         let repaint = worth_a_repaint(&prev, &next);
         *lock(&shared.world) = Arc::new(next);
         looks += 1;
@@ -308,6 +406,19 @@ impl World {
     }
 }
 
+/// The item in `seen` was heard to its end: forget its place and let the
+/// state go of it, once. Only if the state still names that same item in
+/// the same activation, so an item started a moment ago is never ended.
+fn write_down_the_end(base: &Path, seen: &State) {
+    let now = session::load_state(base);
+    if now.activation != seen.activation || item_key(&now) != item_key(seen) {
+        return;
+    }
+    if let Err(e) = ear::play::mark_finished(base) {
+        eprintln!("ear: could not mark the item finished: {e:#}");
+    }
+}
+
 /// The poller thread's own memory between looks.
 struct Looker {
     base: PathBuf,
@@ -318,6 +429,12 @@ struct Looker {
     /// The active session's manifest, kept so its durations can be reread
     /// without reading the whole manifest again.
     manifest: Option<Manifest>,
+    /// The item the last look was about, as `session:<id>` or
+    /// `shelf:<slug>`. Kept while an ended item stays on screen after the
+    /// state has let go of it.
+    key: Option<String>,
+    /// When the active session's recorded durations last grew.
+    grew_at: Option<Instant>,
 }
 
 impl Looker {
@@ -328,6 +445,8 @@ impl Looker {
             library_due: false,
             sidecars: SidecarCache::default(),
             manifest: None,
+            key: None,
+            grew_at: None,
         }
     }
 
@@ -354,51 +473,89 @@ impl Looker {
         };
 
         let st = &snap.state;
-        let key = st.active_session.clone().or_else(|| st.active_shelf.clone());
-        let same_item = key.is_some() && prev.doc.as_ref().map(|d| &d.key) == key.as_ref();
-        let mut doc = match &key {
-            None => None,
-            Some(_) if same_item => prev.doc.clone(),
-            Some(_) => self.load(&base, &snap),
+        let key = item_key(st);
+        let same_item = key.is_some() && key == self.key;
+        // An item heard to the end stays on screen, with its end card,
+        // after the state lets go of it.
+        let keep_ended = key.is_none() && prev.phase == Phase::Ended;
+        let mut doc = if same_item || keep_ended {
+            prev.doc.clone()
+        } else if key.is_some() {
+            self.load(&base, &snap)
+        } else {
+            None
         };
-        if key.is_none() || st.active_session.is_none() {
+        if !keep_ended {
+            if !same_item {
+                self.grew_at = None;
+            }
+            self.key = key.clone();
+        }
+        if st.active_session.is_none() {
             self.manifest = None;
         }
 
         let current = doc.as_ref().and_then(|d| current_paragraph(&snap, d));
-        // `was` and `was_last_para` speak about the item that is active now:
-        // when another item takes over, the old one's ending says nothing.
-        let (was, was_last_para) = if same_item || key.is_none() {
-            (prev.phase, was_on_last_para(prev))
-        } else {
-            (Phase::Nothing, false)
-        };
-        let made_recently = self.manifest.as_ref().is_some_and(|m| {
-            now_secs().saturating_sub(m.created_at) < FRESH_FOR_SECS
-        });
-        let is_session = st.active_session.is_some();
-        let fresh = fresh(made_recently, listen_in_flight, is_session, same_item, was);
+        // What was seen last time speaks only about the same item: when
+        // another item takes over, the old one's ending says nothing.
+        let known = same_item || key.is_none();
+        let was = if known { prev.phase } else { Phase::Nothing };
+        let was_last_para = known && was_on_last_para(prev);
+        let was_near_end = known && st.active_shelf.is_some() && was_near_end(&prev.snap);
+
+        // A session's paragraph lengths fill in as its audio is made; they
+        // also say whether its audio is still being made.
+        let mut all_loaded = false;
+        let mut synth = false;
+        if let (Some(id), Some(m)) = (&st.active_session, &self.manifest) {
+            let live = snap.mpv_up && snap.pos >= 0;
+            let durations = match &doc {
+                Some(d) if same_item && live && !matches!(prev.phase, Phase::Preparing | Phase::Playing) => {
+                    d.durations.clone()
+                }
+                Some(d) if !same_item => d.durations.clone(),
+                _ => session::load_durations(&base, m),
+            };
+            if let Some(d) = &doc {
+                let had = d.durations.iter().flatten().count();
+                if same_item && durations.iter().flatten().count() > had {
+                    self.grew_at = Some(Instant::now());
+                }
+                if durations != d.durations {
+                    let mut fresher = ReaderDoc::clone(d);
+                    fresher.durations = durations.clone();
+                    doc = Some(Arc::new(fresher));
+                }
+            }
+            if !live {
+                let has_audio = |i: usize| durations.get(i).is_some_and(Option::is_some) || m.chunk_path(&base, i).exists();
+                let left = m.chunks.len().saturating_sub(st.active_offset);
+                all_loaded = snap.idle
+                    && left > 0
+                    && snap.count == left as i64
+                    && (0..m.chunks.len()).all(has_audio);
+                synth = &m.id == id
+                    && synthesizing(&Synthesis {
+                        listen_in_flight,
+                        secs_since_growth: self.grew_at.map(|t| t.elapsed().as_secs_f32()),
+                        age_secs: now_secs().saturating_sub(m.created_at),
+                        has_audio: durations.iter().any(Option::is_some) || has_audio(st.active_offset),
+                    });
+            }
+        }
+
         let phase = phase(&PhaseIn {
             has_active: key.is_some(),
             mpv_up: snap.mpv_up,
+            idle: snap.idle,
             pos: snap.pos,
             paused: snap.paused,
             was,
             was_last_para,
-            fresh,
+            all_loaded,
+            was_near_end,
+            synthesizing: synth,
         });
-
-        // A session's paragraph lengths fill in as its audio is made.
-        if same_item && matches!(phase, Phase::Preparing | Phase::Playing) {
-            if let (Some(d), Some(m)) = (&doc, &self.manifest) {
-                let durations = session::load_durations(&base, m);
-                if durations != d.durations {
-                    let mut fresher = ReaderDoc::clone(d);
-                    fresher.durations = durations;
-                    doc = Some(Arc::new(fresher));
-                }
-            }
-        }
 
         World { snap, lib, doc, current, phase }
     }
@@ -416,13 +573,26 @@ impl Looker {
     }
 }
 
-/// Was the previous look on the item's last paragraph? For an item with no
-/// paragraph text: was its time within 2 seconds of its end?
+/// The active item as `session:<id>` or `shelf:<slug>`, if there is one.
+fn item_key(st: &State) -> Option<String> {
+    st.active_session
+        .as_ref()
+        .map(|id| format!("session:{id}"))
+        .or_else(|| st.active_shelf.as_ref().map(|s| format!("shelf:{s}")))
+}
+
+/// Was the previous look on the item's last paragraph?
 fn was_on_last_para(prev: &World) -> bool {
     match &prev.doc {
         Some(d) if !d.texts.is_empty() => prev.current == Some(d.texts.len() - 1),
-        _ => prev.snap.duration > 0.0 && prev.snap.time_pos >= prev.snap.duration - 2.0,
+        _ => false,
     }
+}
+
+/// Was the player, at the previous look, within 2 seconds of the end of
+/// the file it held? Only a shelf item is one file from start to end.
+fn was_near_end(prev: &Snapshot) -> bool {
+    prev.mpv_up && prev.pos >= 0 && prev.duration > 0.0 && prev.time_pos >= prev.duration - 2.0
 }
 
 fn now_secs() -> u64 {
@@ -432,28 +602,68 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn i(has_active: bool, mpv_up: bool, pos: i64, paused: bool, was: Phase, last: bool, fresh: bool) -> PhaseIn {
-        PhaseIn { has_active, mpv_up, pos, paused, was, was_last_para: last, fresh }
+    /// The inputs with nothing loaded and nothing known; each row changes
+    /// what it is about.
+    fn base_in() -> PhaseIn {
+        PhaseIn {
+            has_active: true, mpv_up: true, idle: true, pos: -1, paused: false, was: Phase::Nothing,
+            was_last_para: false, all_loaded: false, was_near_end: false, synthesizing: false,
+        }
     }
 
     #[test]
     fn phase_table() {
         use Phase::*;
-        assert_eq!(phase(&i(false, true, -1, false, Nothing, false, false)), Nothing);
-        assert_eq!(phase(&i(true, true, 3, false, Nothing, false, false)), Playing);
-        assert_eq!(phase(&i(true, true, 3, true, Playing, false, false)), Paused);
+        let p = |f: &dyn Fn(&mut PhaseIn)| {
+            let mut i = base_in();
+            f(&mut i);
+            phase(&i)
+        };
+        assert_eq!(p(&|i| i.has_active = false), Nothing);
+        assert_eq!(p(&|i| { i.pos = 3; i.idle = false; }), Playing);
+        assert_eq!(p(&|i| { i.pos = 3; i.idle = false; i.paused = true; i.was = Playing; }), Paused);
         // a new item whose first audio is not ready yet
-        assert_eq!(phase(&i(true, true, -1, false, Nothing, false, true)), Preparing);
+        assert_eq!(p(&|i| i.synthesizing = true), Preparing);
         // played to the end
-        assert_eq!(phase(&i(true, true, -1, false, Playing, true, false)), Ended);
-        assert_eq!(phase(&i(false, true, -1, false, Ended, false, false)), Ended);
+        assert_eq!(p(&|i| { i.was = Playing; i.was_last_para = true; }), Ended);
+        assert_eq!(p(&|i| { i.has_active = false; i.was = Ended; }), Ended);
         // playback caught up with synthesis mid-document: not the end
-        assert_eq!(phase(&i(true, true, -1, false, Playing, false, true)), Preparing);
+        assert_eq!(p(&|i| { i.was = Playing; i.synthesizing = true; }), Preparing);
         // state names an item from a previous run and the player holds nothing
-        assert_eq!(phase(&i(true, true, -1, false, Nothing, false, false)), Nothing);
+        assert_eq!(p(&|_| {}), Nothing);
         // mpv not running at all, or it died mid-item
-        assert_eq!(phase(&i(true, false, -1, false, Nothing, false, false)), Nothing);
-        assert_eq!(phase(&i(true, false, -1, false, Playing, false, false)), Nothing);
+        assert_eq!(p(&|i| { i.mpv_up = false; }), Nothing);
+        assert_eq!(p(&|i| { i.mpv_up = false; i.was = Playing; }), Nothing);
+
+        // New with the reworked rule.
+        // The last paragraph was shorter than one look: never seen as
+        // current, but every paragraph had audio and the playlist ran out.
+        assert_eq!(p(&|i| { i.was = Playing; i.all_loaded = true; }), Ended);
+        // A full playlist that was never seen playing is not an ending.
+        assert_eq!(p(&|i| i.all_loaded = true), Nothing);
+        // A shelf item last seen within 2 seconds of its end.
+        assert_eq!(p(&|i| { i.was = Playing; i.was_near_end = true; }), Ended);
+        // Caught up with synthesis that is no longer running: stalled, not
+        // getting ready and not finished.
+        assert_eq!(p(&|i| i.was = Playing), Nothing);
+        assert_eq!(p(&|i| i.was = Preparing), Nothing);
+        // Ended stays ended while the state still names the item, until
+        // the end is written down, and a synthesis job cannot outrank it.
+        assert_eq!(p(&|i| i.was = Ended), Ended);
+        assert_eq!(p(&|i| { i.was = Playing; i.was_last_para = true; i.synthesizing = true; }), Ended);
+        // The player went away on the last paragraph: it did not finish.
+        assert_eq!(p(&|i| { i.mpv_up = false; i.was = Playing; i.was_last_para = true; }), Nothing);
+        // Loaded but not started yet is not idle: still playing.
+        assert_eq!(p(&|i| { i.pos = 0; i.idle = true; i.was = Ended; }), Playing);
+    }
+
+    #[test]
+    fn autosave_only_while_playing_and_not_too_often() {
+        assert!(!autosave_due(Phase::Playing, 9.0));
+        assert!(autosave_due(Phase::Playing, 10.0));
+        assert!(!autosave_due(Phase::Paused, 60.0));
+        assert!(!autosave_due(Phase::Preparing, 60.0));
+        assert!(!autosave_due(Phase::Nothing, 60.0));
     }
 
     fn doc(key: &str, title: &str, session: bool) -> Arc<ReaderDoc> {
@@ -499,15 +709,35 @@ mod tests {
     }
 
     #[test]
-    fn a_listen_in_flight_keeps_a_session_getting_ready() {
-        // made long ago, nothing loaded: Nothing, unless a listen is under way
-        assert!(!fresh(false, false, true, false, Phase::Nothing));
-        assert!(fresh(false, true, true, false, Phase::Nothing));
-        // only a session can be waiting for audio, not a shelf item
-        assert!(!fresh(false, true, false, false, Phase::Nothing));
-        // an item seen to the end stays ended
-        assert!(!fresh(true, true, true, true, Phase::Ended));
-        assert!(fresh(true, false, true, false, Phase::Nothing));
+    fn a_session_is_getting_ready_only_while_its_audio_is_being_made() {
+        let none = Synthesis { listen_in_flight: false, secs_since_growth: None, age_secs: 9999, has_audio: true };
+        assert!(!synthesizing(&none), "made long ago, nothing growing: not getting ready");
+        assert!(synthesizing(&Synthesis { listen_in_flight: true, ..none }));
+        // its durations grew a moment ago
+        assert!(synthesizing(&Synthesis { secs_since_growth: Some(0.0), ..none }));
+        assert!(synthesizing(&Synthesis { secs_since_growth: Some(GROWTH_GRACE_SECS - 1.0), ..none }));
+        assert!(!synthesizing(&Synthesis { secs_since_growth: Some(GROWTH_GRACE_SECS + 1.0), ..none }));
+        // just made, no audio yet
+        assert!(synthesizing(&Synthesis { age_secs: 10, has_audio: false, ..none }));
+        assert!(!synthesizing(&Synthesis { age_secs: 10, has_audio: true, ..none }), "audio exists: it is not the first chunk we wait for");
+        assert!(!synthesizing(&Synthesis { age_secs: 200, has_audio: false, ..none }), "three minutes on with no audio: given up");
+    }
+
+    #[test]
+    fn saving_the_place_is_not_a_change_on_screen() {
+        let d = doc("book", "Book", false);
+        let mut a = world(Some(Arc::clone(&d)), Phase::Playing, ear::session::State::default());
+        let item = |secs: Option<f64>, at: u64| crate::data::ShelfItem {
+            slug: "book".into(), title: "Book".into(), resume_secs: secs, has_sidecar: true,
+            duration: Some(100.0), created_at: 0, resume_at: at,
+        };
+        a.lib.shelf = vec![item(None, 0)];
+        let mut b = world(Some(Arc::clone(&d)), Phase::Playing, ear::session::State::default());
+        b.lib.shelf = vec![item(Some(42.0), 7)];
+        assert!(!worth_a_repaint(&a, &b), "the loaded item's place is not drawn while it plays");
+        // once the player lets go of it, its place shows under Continue
+        b.phase = Phase::Nothing;
+        assert!(worth_a_repaint(&a, &b));
     }
 
     #[test]

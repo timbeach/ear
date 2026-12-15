@@ -81,6 +81,13 @@ pub fn transport_live(phase: Phase) -> bool {
     matches!(phase, Phase::Playing | Phase::Paused)
 }
 
+/// Whether play takes a press (or Space): while the player holds the item,
+/// at the end (to listen again), and with nothing loaded when there is
+/// something to continue.
+pub fn play_enabled(phase: Phase, can_continue: bool) -> bool {
+    transport_live(phase) || phase == Phase::Ended || (phase == Phase::Nothing && can_continue)
+}
+
 /// Where a point on the progress bar leads.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum SeekTarget {
@@ -203,6 +210,7 @@ pub fn show(
     narrow: bool,
     t: &Tokens,
     prefs: &mut Prefs,
+    continue_title: Option<&str>,
 ) -> Vec<PlayerEvent> {
     let mut events = Vec::new();
     let full = ui.max_rect();
@@ -282,10 +290,10 @@ pub fn show(
 
     if !narrow {
         let title_rect = Rect::from_min_max(row.min, Pos2::new(mid.left() - TITLE_GAP, row.bottom()));
-        title_block(ui, title_rect, doc, phase, t);
+        title_block(ui, title_rect, phase, doc, continue_title, t);
     }
 
-    transport(ui, mid, mid_gap, world, t, prefs.motion, &mut events);
+    transport(ui, mid, mid_gap, world, continue_title, t, prefs.motion, &mut events);
 
     // Right-hand group, laid out from the right edge.
     let cy = row.center().y;
@@ -400,17 +408,28 @@ fn progress_bar(
 }
 
 /// The title on one line, cut short with an ellipsis, and under it the kind
-/// of source.
-fn title_block(ui: &mut egui::Ui, rect: Rect, doc: Option<&ReaderDoc>, phase: Phase, t: &Tokens) {
+/// of source. With nothing loaded: "Nothing playing yet", and what play
+/// would continue.
+fn title_block(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    phase: Phase,
+    doc: Option<&ReaderDoc>,
+    continue_title: Option<&str>,
+    t: &Tokens,
+) {
     if rect.width() < 40.0 {
         return;
     }
     let (title, sub) = match doc {
         Some(d) if phase != Phase::Nothing => (
             display_title(&d.title),
-            Some(source_label(&d.source, !d.session)),
+            Some(source_label(&d.source, !d.session).to_string()),
         ),
-        _ => ("Nothing playing yet".to_string(), None),
+        _ => (
+            "Nothing playing yet".to_string(),
+            continue_title.map(|c| format!("Press play to continue {}", display_title(c))),
+        ),
     };
     let one_line = |text: String, size: f32, color: Color32| {
         let mut job = LayoutJob::single_section(
@@ -421,7 +440,7 @@ fn title_block(ui: &mut egui::Ui, rect: Rect, doc: Option<&ReaderDoc>, phase: Ph
         ui.painter().layout_job(job)
     };
     let title_g = one_line(title.clone(), 16.0, t.text);
-    let sub_g = sub.map(|s| one_line(s.to_string(), 13.0, t.dim));
+    let sub_g = sub.map(|s| one_line(s, 13.0, t.dim));
     let gap = 2.0;
     let h = title_g.size().y + sub_g.as_ref().map_or(0.0, |g| gap + g.size().y);
     let top = (rect.center().y - h / 2.0).round();
@@ -440,11 +459,13 @@ fn title_block(ui: &mut egui::Ui, rect: Rect, doc: Option<&ReaderDoc>, phase: Ph
 }
 
 /// Previous, play or pause, next.
+#[allow(clippy::too_many_arguments)]
 fn transport(
     ui: &mut egui::Ui,
     mid: Rect,
     gap: f32,
     world: &World,
+    continue_title: Option<&str>,
     t: &Tokens,
     motion: Motion,
     events: &mut Vec<PlayerEvent>,
@@ -463,7 +484,7 @@ fn transport(
     if square_button(ui, prev, "prev", live, t, "Back one paragraph (Left)", "Previous paragraph", icons::prev_para) {
         events.push(PlayerEvent::Prev);
     }
-    if play_button(ui, play, world, t, motion) {
+    if play_button(ui, play, world, continue_title, t, motion) {
         events.push(PlayerEvent::Toggle);
     }
     if square_button(ui, next, "next", live, t, "Next paragraph (Right)", "Next paragraph", icons::next_para) {
@@ -515,12 +536,21 @@ fn square_button(
 }
 
 /// The big round play or pause button, with a spinner ring while preparing.
-fn play_button(ui: &mut egui::Ui, rect: Rect, world: &World, t: &Tokens, motion: Motion) -> bool {
+/// With nothing loaded it continues the most recent item, and at the end it
+/// starts the item again.
+fn play_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    world: &World,
+    continue_title: Option<&str>,
+    t: &Tokens,
+    motion: Motion,
+) -> bool {
     let phase = world.phase;
-    // Drawn as live from the moment an item is chosen, but it only takes a
-    // click while the player holds the item.
-    let shown_live = phase != Phase::Nothing;
-    let enabled = transport_live(phase);
+    let enabled = play_enabled(phase, continue_title.is_some());
+    // Drawn as live from the moment an item is chosen, or while a press
+    // would start one, but it only takes a press when `enabled`.
+    let shown_live = phase != Phase::Nothing || enabled;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, ui.scope_id().with("play"), sense);
     let painter = ui.painter();
@@ -546,10 +576,18 @@ fn play_button(ui: &mut egui::Ui, rect: Rect, world: &World, t: &Tokens, motion:
     if resp.has_focus() {
         painter.circle_stroke(c, PLAY_SIZE / 2.0 + 2.0, Stroke::new(2.0, t.accent));
     }
-    let name = if playing { "Pause" } else { "Play" };
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
+    let (name, hover) = match (phase, continue_title) {
+        (Phase::Ended, _) => ("Listen again".to_string(), "Listen again (Space)".to_string()),
+        (Phase::Nothing, Some(c)) => {
+            let c = display_title(c);
+            (format!("Continue {c}"), format!("Continue {c} (Space)"))
+        }
+        _ if playing => ("Pause".to_string(), "Play or pause (Space)".to_string()),
+        _ => ("Play".to_string(), "Play or pause (Space)".to_string()),
+    };
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &name));
     let resp = match phase {
-        _ if enabled => resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Play or pause (Space)"),
+        _ if enabled => resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hover),
         Phase::Preparing => resp.on_hover_text("Getting ready"),
         _ => resp.on_hover_text(NOTHING_HINT),
     };
@@ -849,6 +887,16 @@ mod tests {
         assert_eq!(neighbour_start(&d.times, Some(0), -1), None);
         assert_eq!(neighbour_start(&d.times, Some(2), 1), None);
         assert_eq!(neighbour_start(&d.times, None, 1), None);
+    }
+
+    #[test]
+    fn play_takes_a_press_to_continue_or_to_listen_again() {
+        assert!(play_enabled(Phase::Playing, false));
+        assert!(play_enabled(Phase::Paused, false));
+        assert!(play_enabled(Phase::Ended, false), "Listen again");
+        assert!(play_enabled(Phase::Nothing, true), "continues the most recent item");
+        assert!(!play_enabled(Phase::Nothing, false), "nothing to continue");
+        assert!(!play_enabled(Phase::Preparing, true));
     }
 
     #[test]

@@ -109,7 +109,9 @@ fn now_row(world: &World, d: &ReaderDoc) -> Row {
     let ended = world.phase == Phase::Ended;
     if d.session {
         let saved = lib.resume.iter().find(|r| r.session == d.key).map(|r| r.chunk_idx);
-        let idx = world.current.or(saved).unwrap_or(0);
+        // Heard to the end: on its last paragraph.
+        let last = ended.then(|| d.texts.len().saturating_sub(1));
+        let idx = world.current.or(last).or(saved).unwrap_or(0);
         let (meta, progress) = session_meta(idx, d.texts.len());
         Row {
             key: doc_key(d),
@@ -872,6 +874,9 @@ mod tests {
         let g = groups(&w, None);
         assert!(g.now_ended && g.cont[0].key == "session:s2" && g.cont[0].now);
         assert_eq!(g.cont[0].progress, Some(1.0));
+        // with the player let go, it reads as on its last paragraph
+        w.current = None;
+        assert_eq!(groups(&w, None).cont[0].meta, "\u{b6} 4 of 4");
         // an old state the player does not hold marks nothing
         w.phase = Phase::Nothing;
         assert!(groups(&w, None).cont.iter().all(|r| !r.now));

@@ -6,16 +6,20 @@
 //! cached height (measured once seen, estimated from their length before), so
 //! a book-length document scrolls as smoothly as a short one.
 
-use crate::data::ReaderDoc;
+use crate::composer::{btn_width, button, Btn, Kind};
+use crate::data::{notice_title, ReaderDoc};
 use crate::follow::{self, Follow, PillDir};
 use crate::icons;
+use crate::player::transport_live;
 use crate::poll::{Phase, World};
-use crate::prefs::Prefs;
+use crate::prefs::{Motion, Prefs};
+use crate::shelf_panel::{fmt_dur, Row};
 use crate::theme::{Tokens, BOLD, LINE_HEIGHT};
 use ear::session::ParaKind;
 use eframe::egui::{
-    self, emath, text::LayoutJob, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley,
-    Id, Pos2, Rect, Sense, TextFormat, Vec2,
+    self, emath, text::LayoutJob, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame,
+    Galley, Id, Layout as UiLayout, Margin, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke,
+    TextFormat, UiBuilder, Vec2,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -55,9 +59,57 @@ const PILL_RISE: f32 = 16.0;
 const PILL_PT: f32 = 15.0;
 /// Pause this long before the neighbours brighten, so a brief pause does not flash.
 const BRIGHTEN_AFTER_PAUSE: f64 = 0.6;
+/// The "Getting your audio ready" line above the first paragraph: its
+/// height, with the space around it, and its spinner.
+const PREP_H: f32 = 48.0;
+const PREP_PT: f32 = 16.0;
+const SPIN: f32 = 18.0;
+const SPIN_W: f32 = 2.5;
+const SPIN_GAP: f32 = 12.0;
+const SPIN_TURN_SECS: f64 = 0.9;
+const PREPARING: &str = "Getting your audio ready\u{2026}";
+/// The end card: space above it, below it, and inside it.
+const END_TOP: f32 = 30.0;
+const END_BOTTOM: f32 = 40.0;
+const END_RADIUS: u8 = 14;
+const END_PAD_X: i8 = 24;
+const END_PAD_Y: i8 = 26;
+const END_BIG_PT: f32 = 26.0;
+const END_LINE_PT: f32 = 16.0;
+const END_NEXT_PT: f32 = 15.0;
+const END_BTN_H: f32 = 44.0;
+const END_GHOST_H: f32 = 36.0;
+const END_BTN_GAP: f32 = 10.0;
+/// Before the card has been drawn once, its height is taken to be this.
+const END_GUESS_H: f32 = 260.0;
+/// Where the card's top is held when it scrolls into view, as a share of the view.
+const END_ANCHOR: f32 = 0.3;
+/// The view of an item with no paragraph text.
+const NO_TEXT_W: f32 = 560.0;
+const NO_TEXT_TITLE_PT: f32 = 19.0;
+const NO_TEXT_BAR_H: f32 = 8.0;
 
 pub enum ReaderEvent {
     Seek(usize),
+    End(EndEvent),
+}
+
+/// What the end card asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EndEvent {
+    /// Listen again, from the top.
+    Again,
+    SaveToShelf,
+    /// Play the row with this key, as a click on it would.
+    ContinueNext(String),
+}
+
+/// What the end card offers besides Listen again.
+pub struct EndOffer<'a> {
+    /// The item is a session, which can be saved to the shelf.
+    pub can_save: bool,
+    /// The first Continue row that is not the item that just ended.
+    pub next: Option<&'a Row>,
 }
 
 /// Heights and galleys for one document at one column width and text size.
@@ -66,6 +118,10 @@ struct Layout {
     col_w: f32,
     pt: f32,
     ppp: f32,
+    /// Space above the first paragraph beyond the usual (the preparing line).
+    head: f32,
+    /// Room the end card needs below the last paragraph; 0 when there is none.
+    tail: f32,
     /// Per paragraph: space above, block and gap below.
     slot_h: Vec<f32>,
     measured: Vec<bool>,
@@ -86,6 +142,8 @@ impl Layout {
             col_w,
             pt,
             ppp,
+            head: 0.0,
+            tail: 0.0,
             slot_h: (0..n).map(|i| estimate(doc, i, col_w, pt)).collect(),
             measured: vec![false; n],
             tops: Vec::new(),
@@ -119,14 +177,24 @@ impl Layout {
         self.tops_dirty = false;
     }
 
+    /// Where the first paragraph's slot starts, in content coordinates.
+    fn top(&self) -> f32 {
+        TOP_PAD + self.head
+    }
+
     /// Top and bottom of paragraph `i`'s block in content coordinates.
     fn block(&self, doc: &ReaderDoc, i: usize) -> (f32, f32) {
-        let top = TOP_PAD + self.tops[i] + space_above(doc, i);
-        (top, TOP_PAD + self.tops[i] + self.slot_h[i] - GAP)
+        let top = self.top() + self.tops[i] + space_above(doc, i);
+        (top, self.top() + self.tops[i] + self.slot_h[i] - GAP)
+    }
+
+    /// Where the end card's top goes.
+    fn card_top(&self) -> f32 {
+        self.top() + self.total + END_TOP
     }
 
     fn content_h(&self, view_h: f32) -> f32 {
-        TOP_PAD + self.total + BOTTOM_PAD * view_h
+        self.top() + self.total + (BOTTOM_PAD * view_h).max(self.tail)
     }
 
     fn galley(&mut self, ctx: &egui::Context, doc: &ReaderDoc, i: usize) -> Arc<Galley> {
@@ -297,6 +365,12 @@ pub struct ReaderState {
     /// that cache whenever its glyph atlas is reset, fonts or text options
     /// change; a different galley back means ours point into an old atlas.
     probe: Option<Arc<Galley>>,
+    /// The item whose end card shows, and when it began to show.
+    ended: Option<(String, f64)>,
+    /// The end card's height when last drawn.
+    card_h: Option<f32>,
+    /// Scrolling the end card into view: from where, and since when.
+    end_scroll: Option<(f32, f64)>,
 }
 
 impl ReaderState {
@@ -314,10 +388,13 @@ impl ReaderState {
     }
 }
 
+/// The reader. `end` is what the end card offers, once the item has been
+/// heard to its end.
 pub fn show(
     ui: &mut egui::Ui,
     st: &mut ReaderState,
     world: &World,
+    end: Option<EndOffer>,
     t: &Tokens,
     prefs: &Prefs,
 ) -> Option<ReaderEvent> {
@@ -327,12 +404,20 @@ pub fn show(
             lay.galleys.clear();
         }
         st.probe = None;
-        ui.centered_and_justified(|ui| {
-            ui.label(
-                egui::RichText::new("Nothing to show yet.")
-                    .color(t.text2),
-            );
-        });
+        let rect = ui.available_rect_before_wrap();
+        if world.phase == Phase::Preparing {
+            let g = ui.painter().layout_no_wrap(PREPARING.into(), FontId::proportional(PREP_PT), t.text2);
+            let w = SPIN + SPIN_GAP + g.size().x;
+            let left = (rect.center().x - w / 2.0).round();
+            let spin = Rect::from_center_size(Pos2::new(left + SPIN / 2.0, rect.center().y), Vec2::splat(SPIN));
+            spinner(ui, spin, t, prefs.motion);
+            let pos = Pos2::new(left + SPIN + SPIN_GAP, (rect.center().y - g.size().y / 2.0).round());
+            ui.painter().galley(pos, g, t.text2);
+        } else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Nothing to show yet.").color(t.text2));
+            });
+        }
         return None;
     };
     let ctx = ui.ctx().clone();
@@ -371,10 +456,10 @@ pub fn show(
             .layout
             .as_ref()
             .filter(|_| !doc_changed)
-            .map(|old| follow::place_before(&old.tops, &old.slot_h, prev_off - TOP_PAD));
+            .map(|old| follow::place_before(&old.tops, &old.slot_h, prev_off - old.top()));
         let fresh = Layout::new(doc, col_w, pt, ppp);
         if let Some((p, frac)) = place {
-            prev_off = TOP_PAD + follow::place_after(&fresh.tops, &fresh.slot_h, p, frac);
+            prev_off = fresh.top() + follow::place_after(&fresh.tops, &fresh.slot_h, p, frac);
             restored = true;
         } else if doc_changed && cur.is_none() {
             // Nothing to follow yet: a new document starts at its top, not at
@@ -384,6 +469,7 @@ pub fn show(
         }
         st.layout = Some(fresh);
         st.glide = None;
+        st.card_h = None;
         if doc_changed {
             st.follow.back();
             st.last_current = cur;
@@ -391,6 +477,31 @@ pub fn show(
         jump = true;
     }
     let lay = st.layout.as_mut().expect("layout was just made");
+
+    // The end of the item: a card after the last paragraph. It comes once
+    // per ending, and scrolls into view.
+    let now_ended = world.phase == Phase::Ended && end.is_some();
+    match (&st.ended, now_ended) {
+        (Some((key, _)), true) if *key == doc.key => {}
+        (_, true) => {
+            st.ended = Some((doc.key.clone(), now));
+            st.end_scroll = Some((prev_off, now));
+            // The card comes into view even if the person had scrolled
+            // away; scrolling again stops it.
+            st.follow.back();
+        }
+        (_, false) => {
+            st.ended = None;
+            st.end_scroll = None;
+        }
+    }
+    let preparing = world.phase == Phase::Preparing;
+    lay.head = if preparing { PREP_H } else { 0.0 };
+    lay.tail = if now_ended {
+        END_TOP + st.card_h.unwrap_or(END_GUESS_H) + END_BOTTOM
+    } else {
+        0.0
+    };
     let probe = ctx.fonts_mut(|f| {
         f.layout_no_wrap(
             "ear".into(),
@@ -507,10 +618,10 @@ pub fn show(
             Drive::Free => {}
         }
         let range =
-            follow::visible_range(&lay.tops, lay.total, off - TOP_PAD, view_h, view_h * 0.5);
+            follow::visible_range(&lay.tops, lay.total, off - lay.top(), view_h, view_h * 0.5);
         let first_seen = lay
             .tops
-            .partition_point(|&y| TOP_PAD + y <= off)
+            .partition_point(|&y| lay.top() + y <= off)
             .saturating_sub(1);
         // The current paragraph too, wherever it is: the anchor and the pill need its place.
         let cur_grew = cur.and_then(|c| lay.measure(&ctx, doc, c..c + 1, first_seen));
@@ -544,6 +655,41 @@ pub fn show(
         }
     }
 
+    // Bring the end card into view, once the paragraphs near it are measured.
+    // The person scrolling stops it.
+    if st.follow.suspended {
+        st.end_scroll = None;
+    }
+    if let Some((from, start)) = st.end_scroll {
+        let card_h = st.card_h.unwrap_or(END_GUESS_H);
+        let mut to = off;
+        for _ in 0..4 {
+            let card_top = lay.card_top();
+            to = (card_top - END_ANCHOR * view_h)
+                .max(card_top + card_h + 16.0 - view_h)
+                .min(card_top - 8.0)
+                .clamp(0.0, max_off(lay));
+            let range = follow::visible_range(&lay.tops, lay.total, to - lay.top(), view_h, view_h * 0.5);
+            if lay.measure(&ctx, doc, range, 0).is_none() {
+                break;
+            }
+        }
+        let secs = prefs.motion.dur(0.32);
+        let p = if prefs.motion.scrolls() && secs > 0.0 {
+            ((now - start) as f32 / secs).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        off = emath::lerp(from..=to, emath::ease_in_ease_out(p));
+        set_off = true;
+        // Keep going until the card has been measured and reached.
+        if p >= 1.0 && st.card_h.is_some() {
+            st.end_scroll = None;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
     // Neighbours: dim while playing and following; brighter while paused
     // (after a short wait), scrolled away, or finished.
     let playing = world.phase == Phase::Playing;
@@ -557,13 +703,15 @@ pub fn show(
     if !playing && waited < BRIGHTEN_AFTER_PAUSE {
         ctx.request_repaint_after_secs((BRIGHTEN_AFTER_PAUSE - waited) as f32);
     }
-    let want_bright = st.follow.suspended || (!playing && waited >= BRIGHTEN_AFTER_PAUSE);
+    let want_bright = st.follow.suspended
+        || world.phase == Phase::Ended
+        || (!playing && waited >= BRIGHTEN_AFTER_PAUSE);
     let bright = ctx.animate_bool_with_time(ids.with("bright"), want_bright, prefs.motion.dur(0.2));
     let body = t.dim.lerp_to_gamma(t.text2, bright);
     let heading = t.text2.lerp_to_gamma(t.text, bright);
 
     // Keep galleys only for what is near the view.
-    let near = follow::visible_range(&lay.tops, lay.total, off - TOP_PAD, view_h, view_h);
+    let near = follow::visible_range(&lay.tops, lay.total, off - lay.top(), view_h, view_h);
     lay.galleys
         .retain(|i, _| near.contains(i) || Some(*i) == cur);
 
@@ -581,12 +729,50 @@ pub fn show(
     let mut event = None;
     let mut clicked_para = false;
     let lit_secs = prefs.motion.dur(0.32);
+    // A paragraph takes a click only while the player holds the item.
+    let clickable = transport_live(world.phase);
+    let mut card_h = None;
     let out = area.show_viewport(ui, |ui, viewport| {
         ui.set_min_height(lay.content_h(view_h));
         let origin = ui.max_rect().min;
         let col_left = (origin.x + ((reader.width() - col_w) / 2.0).max(GUTTER)).round();
+        if preparing {
+            let spin = Rect::from_center_size(
+                Pos2::new(col_left + BAR_W + BAR_GAP + SPIN / 2.0, origin.y + TOP_PAD + PREP_H / 2.0 - 4.0),
+                Vec2::splat(SPIN),
+            );
+            spinner(ui, spin, t, prefs.motion);
+            let g = ui.painter().layout_no_wrap(PREPARING.into(), FontId::proportional(PREP_PT), t.text2);
+            let pos = Pos2::new(spin.right() + SPIN_GAP, (spin.center().y - g.size().y / 2.0).round());
+            ui.painter().galley(pos, g, t.text2);
+        }
+        if let (true, Some(offer)) = (now_ended, &end) {
+            let top = origin.y + lay.card_top();
+            let card = Rect::from_min_size(Pos2::new(col_left, top), Vec2::new(col_w, f32::INFINITY));
+            let since = st.ended.as_ref().map_or(now, |e| e.1);
+            let shown = card_fade(now - since, prefs.motion);
+            if shown < 1.0 {
+                ctx.request_repaint();
+            }
+            let out = ui.scope_builder(UiBuilder::new().max_rect(card).layout(UiLayout::top_down(Align::Min)), |ui| {
+                ui.multiply_opacity(shown);
+                Frame::new()
+                    .fill(t.panel)
+                    .stroke(Stroke::new(1.0, t.line))
+                    .corner_radius(CornerRadius::same(END_RADIUS))
+                    .inner_margin(Margin::symmetric(END_PAD_X, END_PAD_Y))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        end_card(ui, &doc.title, doc.texts.len(), total_secs(doc), offer.can_save, offer.next, t, prefs)
+                    })
+            });
+            card_h = Some(out.inner.response.rect.height());
+            if let Some(ev) = out.inner.inner {
+                event = Some(ReaderEvent::End(ev));
+            }
+        }
         let range =
-            follow::visible_range(&lay.tops, lay.total, viewport.min.y - TOP_PAD, view_h, 0.0);
+            follow::visible_range(&lay.tops, lay.total, viewport.min.y - lay.top(), view_h, 0.0);
         // A kinetic fling can land beyond what was measured above.
         lay.measure(&ctx, doc, range.clone(), 0);
         for i in range {
@@ -595,9 +781,10 @@ pub fn show(
                 Pos2::new(col_left, origin.y + top),
                 Pos2::new(col_left + col_w, origin.y + bottom),
             );
-            let resp = ui.interact(rect, ids.with(("para", i)), Sense::CLICK);
-            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            if resp.clicked() {
+            let sense = if clickable { Sense::CLICK } else { Sense::hover() };
+            let resp = ui.interact(rect, ids.with(("para", i)), sense);
+            let resp = if clickable { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
+            if clickable && resp.clicked() {
                 event = Some(ReaderEvent::Seek(i));
                 clicked_para = true;
             }
@@ -619,10 +806,11 @@ pub fn show(
                 let bar = Rect::from_min_size(rect.min, Vec2::new(BAR_W, rect.height()));
                 painter.rect_filled(bar, CornerRadius::ZERO, t.page.lerp_to_gamma(t.accent, lit));
             }
+            let hot = clickable && resp.hovered();
             let quiet = match kind(doc, i) {
-                ParaKind::Body if resp.hovered() => t.text2,
+                ParaKind::Body if hot => t.text2,
                 ParaKind::Body => body,
-                ParaKind::Heading if resp.hovered() => t.text,
+                ParaKind::Heading if hot => t.text,
                 ParaKind::Heading => heading,
                 ParaKind::Code => t.dim,
             };
@@ -633,6 +821,12 @@ pub fn show(
         }
     });
     st.scroll_id = Some(out.id);
+    if let Some(h) = card_h {
+        if st.card_h.is_none_or(|old| (old - h).abs() > 0.5) {
+            st.card_h = Some(h);
+            ctx.request_repaint();
+        }
+    }
     if clicked_para {
         st.follow.back();
     }
@@ -666,6 +860,192 @@ pub fn show(
         }
     }
     event
+}
+
+/// How far the end card has faded in, `since` seconds after the end: it
+/// waits a moment, then fades in. At once with Motion Off.
+fn card_fade(since: f64, motion: Motion) -> f32 {
+    let (wait, fade) = (motion.dur(0.15), motion.dur(0.25));
+    if fade <= 0.0 {
+        return 1.0;
+    }
+    ((since as f32 - wait) / fade).clamp(0.0, 1.0)
+}
+
+/// The item's whole length, when known: a shelf item's, or the sum of a
+/// session's paragraphs once every one is known.
+fn total_secs(doc: &ReaderDoc) -> Option<f64> {
+    doc.total_secs.or_else(|| doc.durations.iter().copied().sum::<Option<f64>>())
+}
+
+/// "Title. 198 paragraphs, about 47 min." The length only when known; an
+/// item with no paragraph text gives only its length.
+fn end_line(title: &str, paragraphs: usize, total_secs: Option<f64>) -> String {
+    let length = match total_secs {
+        Some(s) if s >= 60.0 => format!("about {}", fmt_dur(s)),
+        Some(_) => "under a minute".to_string(),
+        None => String::new(),
+    };
+    let title = notice_title(title);
+    match (paragraphs, length.is_empty()) {
+        (0, true) => format!("{title}."),
+        (0, false) => format!("{title}, {length}."),
+        (1, true) => format!("{title}. 1 paragraph."),
+        (1, false) => format!("{title}. 1 paragraph, {length}."),
+        (n, true) => format!("{title}. {n} paragraphs."),
+        (n, false) => format!("{title}. {n} paragraphs, {length}."),
+    }
+}
+
+/// The end card's contents: "The end.", what was heard, Listen again, Save
+/// to shelf for a session, and what is up next. Returns what was pressed.
+#[allow(clippy::too_many_arguments)]
+pub fn end_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    paragraphs: usize,
+    total_secs: Option<f64>,
+    can_save: bool,
+    next: Option<&Row>,
+    t: &Tokens,
+    _prefs: &Prefs,
+) -> Option<EndEvent> {
+    let mut event = None;
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let w = ui.available_width();
+    ui.add(egui::Label::new(RichText::new("The end.").font(FontId::new(END_BIG_PT, FontFamily::Name(BOLD.into()))).color(t.text)).wrap());
+    ui.add_space(4.0);
+    let line = end_line(title, paragraphs, total_secs);
+    ui.add(egui::Label::new(RichText::new(line).font(FontId::proportional(END_LINE_PT)).color(t.text2)).wrap());
+    ui.add_space(18.0);
+
+    let again = Btn {
+        kind: Kind::Primary,
+        label: "Listen again",
+        icon: Some(icons::play),
+        key: None,
+        hover: "Listen again from the start (Space)",
+        enabled: true,
+    };
+    let save = Btn {
+        kind: Kind::Outline,
+        label: "Save to shelf",
+        icon: None,
+        key: None,
+        hover: "Keep it on your shelf",
+        enabled: true,
+    };
+    let aw = btn_width(ui, &again);
+    let sw = btn_width(ui, &save);
+    let side_by_side = !can_save || aw + END_BTN_GAP + sw <= w;
+    let rows = if side_by_side || !can_save { 1.0 } else { 2.0 };
+    let (area, _) = ui.allocate_exact_size(
+        Vec2::new(w, END_BTN_H * rows + END_BTN_GAP * (rows - 1.0)),
+        Sense::hover(),
+    );
+    let id = ui.make_persistent_id("end-card");
+    if button(ui, Rect::from_min_size(area.min, Vec2::new(aw, END_BTN_H)), id.with("again"), &again, t) {
+        event = Some(EndEvent::Again);
+    }
+    if can_save {
+        let at = if side_by_side {
+            Pos2::new(area.left() + aw + END_BTN_GAP, area.top())
+        } else {
+            Pos2::new(area.left(), area.top() + END_BTN_H + END_BTN_GAP)
+        };
+        if button(ui, Rect::from_min_size(at, Vec2::new(sw, END_BTN_H)), id.with("save"), &save, t) {
+            event = Some(EndEvent::SaveToShelf);
+        }
+    }
+
+    if let Some(row) = next {
+        ui.add_space(20.0);
+        let (line, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+        ui.painter().rect_filled(line, 0.0, t.line);
+        ui.add_space(16.0);
+        let go = Btn {
+            kind: Kind::Ghost,
+            label: "Continue it",
+            icon: None,
+            key: None,
+            hover: "Play it now",
+            enabled: true,
+        };
+        let gw = btn_width(ui, &go);
+        let font = FontId::proportional(END_NEXT_PT);
+        let mut job = LayoutJob::default();
+        job.append("Up next: ", 0.0, TextFormat::simple(font.clone(), t.text2));
+        job.append(&row.title, 0.0, TextFormat::simple(font.clone(), t.text));
+        if !row.meta.is_empty() {
+            job.append(&format!(", {}", row.meta), 0.0, TextFormat::simple(font, t.text2));
+        }
+        job.wrap.max_width = (w - gw - 14.0).max(80.0);
+        let g = ui.painter().layout_job(job);
+        let h = g.size().y.max(END_GHOST_H);
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        ui.painter().galley(Pos2::new(row_rect.left(), (row_rect.center().y - g.size().y / 2.0).round()), g, t.text2);
+        let b = Rect::from_min_size(
+            Pos2::new(row_rect.right() - gw, (row_rect.center().y - END_GHOST_H / 2.0).round()),
+            Vec2::new(gw, END_GHOST_H),
+        );
+        if button(ui, b, id.with("next"), &go, t) {
+            event = Some(EndEvent::ContinueNext(row.key.clone()));
+        }
+    }
+    event
+}
+
+/// The main area for a shelf item that has sound but no paragraph text: its
+/// title, how far along it is, and why there is nothing to read.
+pub fn show_no_text(ui: &mut egui::Ui, title: &str, frac: f32, t: &Tokens, prefs: &Prefs) {
+    let area = ui.available_rect_before_wrap();
+    let w = NO_TEXT_W.min(prefs.column_width()).min(area.width() - 2.0 * GUTTER).max(120.0);
+    let painter = ui.painter();
+    let wrap = |text: &str, font: FontId, color: Color32| {
+        let mut job = LayoutJob::single_section(text.to_string(), TextFormat::simple(font, color));
+        job.wrap.max_width = w;
+        painter.layout_job(job)
+    };
+    let title_g = wrap(&crate::data::display_title(title), FontId::new(NO_TEXT_TITLE_PT, FontFamily::Name(BOLD.into())), t.text);
+    let say = wrap("This one has sound but no text to show.", FontId::proportional(16.0), t.text2);
+    let why = wrap("It was saved by an older version of ear.", FontId::proportional(15.0), t.dim);
+    let (gap, small) = (18.0, 4.0);
+    let h = title_g.size().y + gap + NO_TEXT_BAR_H + gap + say.size().y + small + why.size().y;
+    let left = (area.center().x - w / 2.0).round();
+    let mut y = (area.center().y - h / 2.0).round();
+    painter.galley(Pos2::new(left, y), title_g.clone(), t.text);
+    y += title_g.size().y + gap;
+    let rail = Rect::from_min_size(Pos2::new(left, y), Vec2::new(w, NO_TEXT_BAR_H));
+    let radius = CornerRadius::same((NO_TEXT_BAR_H / 2.0) as u8);
+    painter.rect_filled(rail, radius, t.line);
+    let fill = Rect::from_min_size(rail.min, Vec2::new(w * frac.clamp(0.0, 1.0), NO_TEXT_BAR_H));
+    painter.rect_filled(fill, radius, t.accent);
+    y += NO_TEXT_BAR_H + gap;
+    painter.galley(Pos2::new(left, y), say.clone(), t.text2);
+    y += say.size().y + small;
+    painter.galley(Pos2::new(left, y), why, t.dim);
+}
+
+/// A ring with a turning accent arc, the size of `rect`. Still with Motion Off.
+fn spinner(ui: &egui::Ui, rect: Rect, t: &Tokens, motion: Motion) {
+    let painter: &Painter = ui.painter();
+    let c = rect.center();
+    let r = rect.width() / 2.0 - SPIN_W / 2.0;
+    painter.circle_stroke(c, r, Stroke::new(SPIN_W, t.line));
+    let turn = if motion == Motion::Off {
+        0.0
+    } else {
+        ui.ctx().request_repaint();
+        (ui.input(|i| i.time) / SPIN_TURN_SECS).fract() as f32
+    };
+    let start = turn * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let points = (0..=12)
+        .map(|i| {
+            let a = start + std::f32::consts::FRAC_PI_2 * i as f32 / 12.0;
+            Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    painter.add(Shape::line(points, Stroke::new(SPIN_W, t.accent)));
 }
 
 /// Draws the pill; true when it was clicked.
@@ -787,6 +1167,10 @@ mod tests {
         }
 
         fn frames_at(&mut self, n: usize, d: &Arc<ReaderDoc>, cur: Option<usize>, phase: Phase) {
+            self.frames_with(n, d, cur, phase, false);
+        }
+
+        fn frames_with(&mut self, n: usize, d: &Arc<ReaderDoc>, cur: Option<usize>, phase: Phase, ended: bool) {
             let world = World {
                 snap: crate::data::Snapshot::player_down(Default::default()),
                 lib: Default::default(),
@@ -806,7 +1190,8 @@ mod tests {
                 let st = &mut self.st;
                 self.ctx
                     .run_ui(input, |ui| {
-                        show(ui, st, &world, &tokens, &prefs);
+                        let end = ended.then_some(EndOffer { can_save: true, next: None });
+                        show(ui, st, &world, end, &tokens, &prefs);
                     })
                     .textures_delta
                     .clear();
@@ -858,6 +1243,44 @@ mod tests {
         assert!(h.offset() > 10_000.0, "deep in the long document first");
         h.frames_at(5, &short, None, Phase::Preparing);
         assert_eq!(h.offset(), 0.0);
+    }
+
+    #[test]
+    fn the_end_card_says_what_was_heard() {
+        assert_eq!(end_line("trng-consciousness-deep-research", 198, Some(47.0 * 60.0)),
+            "trng consciousness deep research. 198 paragraphs, about 47 min.");
+        assert_eq!(end_line("Notes.", 1, None), "Notes. 1 paragraph.");
+        assert_eq!(end_line("Short", 2, Some(12.0)), "Short. 2 paragraphs, under a minute.");
+        assert_eq!(end_line("Old talk", 0, Some(180.0)), "Old talk, about 3 min.", "no paragraph text");
+        let mut d = doc(vec![ParaKind::Body; 2]);
+        assert_eq!(total_secs(&d), None, "not every length known yet");
+        d.durations = vec![Some(30.0), Some(40.0)];
+        assert_eq!(total_secs(&d), Some(70.0));
+    }
+
+    #[test]
+    fn the_end_card_waits_then_fades_in_and_not_at_all_with_motion_off() {
+        assert_eq!(card_fade(0.0, Motion::Full), 0.0);
+        assert_eq!(card_fade(0.15, Motion::Full), 0.0);
+        assert!((card_fade(0.275, Motion::Full) - 0.5).abs() < 1e-4);
+        assert_eq!(card_fade(0.4, Motion::Full), 1.0);
+        assert_eq!(card_fade(0.0, Motion::Off), 1.0);
+    }
+
+    #[test]
+    fn the_end_card_scrolls_into_view_even_after_scrolling_away() {
+        let mut d = doc(vec![ParaKind::Body; 60]);
+        d.key = "book".into();
+        let d = Arc::new(d);
+        let mut h = Harness::new();
+        h.frames(10, &d, 59);
+        h.st.follow.user_scrolled();
+        h.frames_with(60, &d, None, Phase::Ended, true);
+        let lay = h.st.layout.as_ref().unwrap();
+        let card_h = h.st.card_h.expect("the card was drawn and measured");
+        let top = lay.card_top() - h.offset();
+        assert!(top >= 0.0 && top + card_h <= 600.0, "the whole card is in view: top {top}, height {card_h}");
+        assert!(h.st.end_scroll.is_none(), "and the scroll is over");
     }
 
     #[test]

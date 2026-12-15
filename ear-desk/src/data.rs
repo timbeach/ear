@@ -353,10 +353,15 @@ pub fn load_doc(base: &Path, st: &State) -> Option<ReaderDoc> {
         return Some(session_doc(base, &m));
     }
     if let Some(slug) = &st.active_shelf {
-        let text =
-            std::fs::read_to_string(base.join("shelf").join(format!("{slug}.json"))).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let paras = v["paragraphs"].as_array()?;
+        // An item saved by an older version may have no paragraph text, or
+        // no sidecar at all: it still gets a document, with no paragraphs,
+        // so it has a title and a length.
+        let v: serde_json::Value = std::fs::read_to_string(base.join("shelf").join(format!("{slug}.json")))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let none = Vec::new();
+        let paras = v["paragraphs"].as_array().unwrap_or(&none);
         let mut texts = Vec::with_capacity(paras.len());
         let mut times = Vec::with_capacity(paras.len());
         let mut kinds = Vec::with_capacity(paras.len());
@@ -556,5 +561,25 @@ mod tests {
         assert_eq!(doc.chars, vec![11]);
         assert_eq!(doc.durations, vec![Some(2.0)]);
         assert_eq!(doc.total_secs, None);
+    }
+
+    #[test]
+    fn a_shelf_item_without_paragraph_text_still_has_a_document() {
+        crate::testing::no_real_player();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("shelf")).unwrap();
+        std::fs::write(dir.path().join("shelf/old.ogg"), b"x").unwrap();
+        std::fs::write(dir.path().join("shelf/old.json"), r#"{"title":"Old talk","duration":90.0}"#).unwrap();
+        let mut st = ear::session::State::default();
+        st.active_shelf = Some("old".into());
+        let doc = load_doc(dir.path(), &st).unwrap();
+        assert!(doc.texts.is_empty());
+        assert_eq!(doc.title, "Old talk");
+        assert_eq!(doc.total_secs, Some(90.0));
+        // no sidecar at all: the slug stands in for the title
+        st.active_shelf = Some("bare".into());
+        let doc = load_doc(dir.path(), &st).unwrap();
+        assert!(doc.texts.is_empty());
+        assert_eq!(doc.title, "bare");
     }
 }

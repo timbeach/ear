@@ -102,6 +102,8 @@ struct Desk {
     /// Sessions being resumed on a background thread: another Play for
     /// one of them is ignored until it reports back.
     resuming: HashSet<String>,
+    /// The session the end card saved to the shelf, so it is not offered twice.
+    saved_from_end: Option<String>,
     /// Failed renders being started again, by slug: since when the start
     /// reported back, or `None` while it has not. Another Try again for one
     /// of them is ignored until the shelf shows it running again.
@@ -159,6 +161,7 @@ impl Desk {
             removal: pending::Removal::default(),
             removal_notice: None,
             resuming: HashSet::new(),
+            saved_from_end: None,
             respawning: HashMap::new(),
             setup_ok: ear::engine::engine_available(&base),
             setup_running: false,
@@ -367,7 +370,7 @@ impl Desk {
                 .map(|r| r.title.clone())
                 .or_else(|| loaded.map(|d| d.title.clone()))
                 .unwrap_or_default();
-            self.spawn_resume(id.to_string(), title);
+            self.spawn_resume(id.to_string(), title, false);
         }
     }
 
@@ -494,6 +497,22 @@ impl Desk {
     /// only while the player holds the item, and speed and volume only while
     /// the player is up. Nothing here waits on the player.
     fn perform(&mut self, ev: PlayerEvent) {
+        // Play with nothing loaded continues the most recent item, as a
+        // click on its row would; at the end it listens again. Both start
+        // on a background thread.
+        if ev == PlayerEvent::Toggle && !player::transport_live(self.world.phase) {
+            match self.world.phase {
+                Phase::Nothing => {
+                    if let Some(row) = self.continue_row() {
+                        self.play_row(&row.key);
+                    }
+                }
+                Phase::Ended => self.listen_again(),
+                _ => {}
+            }
+            self.poller.nudge();
+            return;
+        }
         let allowed = match ev {
             PlayerEvent::Speed(_) | PlayerEvent::Volume(_) => self.world.snap.mpv_up,
             _ => player::transport_live(self.world.phase),
@@ -568,12 +587,13 @@ impl Desk {
                 !menu_open && n(Key::Escape, false) > 0,
             )
         });
-        // The player's keys act only while it holds the item. They are taken
-        // either way, so a press now does not reach a widget instead.
+        // The player's keys act only while it holds the item; Space also
+        // continues or listens again where play does. They are taken either
+        // way, so a press now does not reach a widget instead.
+        if toggle % 2 == 1 && player::play_enabled(self.world.phase, self.continue_row().is_some()) {
+            self.perform(PlayerEvent::Toggle);
+        }
         if player::transport_live(self.world.phase) {
-            if toggle % 2 == 1 {
-                self.perform(PlayerEvent::Toggle);
-            }
             if prev > 0 {
                 self.perform(PlayerEvent::Prev);
             }
@@ -632,7 +652,8 @@ impl Desk {
     fn run(&mut self, job: Job) {
         match job {
             Job::Submit { payload, to_shelf } => self.submit(payload, to_shelf),
-            Job::Resume { sid, title } => self.spawn_resume(sid, title),
+            Job::Resume { sid, title, from_top } => self.spawn_resume(sid, title, from_top),
+            Job::SaveSession { sid, title } => self.save_session(sid, title),
             Job::PlayShelf { slug } => self.play_shelf(slug),
             Job::Respawn { slug } => self.respawn_render(slug),
             Job::Rename { slug, title } => self.rename(slug, title),
@@ -664,21 +685,79 @@ impl Desk {
         });
     }
 
-    /// Resumes a session on a background thread. While that runs, another
-    /// resume of the same session is ignored, so it cannot start twice.
-    fn spawn_resume(&mut self, sid: String, title: String) {
+    /// Resumes a session on a background thread, from its saved place or,
+    /// with `from_top`, from its first paragraph. While that runs, another
+    /// resume of the same session is ignored, so it cannot start twice, and
+    /// the session reads as getting ready until its audio plays.
+    fn spawn_resume(&mut self, sid: String, title: String, from_top: bool) {
         if !self.resuming.insert(sid.clone()) {
             return;
         }
         let (base, cfg) = (self.base.clone(), self.cfg.clone());
-        let job = Job::Resume { sid: sid.clone(), title };
+        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
+        let job = Job::Resume { sid: sid.clone(), title: title.clone(), from_top };
         self.spawn_job(job, move || {
-            let r = ear::play::resume_session(&base, &cfg, &sid).and_then(|r| match r.missing_from {
-                Some(from) => ear::play::continue_session(&base, &cfg, &sid, from, r.activation),
-                None => Ok(()),
-            });
+            let _ = tx.send(Report::Listening(true));
+            let _listening = ListenGuard { tx, ctx };
+            let top = || {
+                ear::play::restore_resume(
+                    &base,
+                    ear::session::ResumePoint { session: sid.clone(), chunk_idx: 0, secs: 0.0, title, saved_at: now_epoch() },
+                )
+            };
+            let r = (if from_top { top() } else { Ok(()) })
+                .and_then(|()| ear::play::resume_session(&base, &cfg, &sid))
+                .and_then(|r| match r.missing_from {
+                    Some(from) => ear::play::continue_session(&base, &cfg, &sid, from, r.activation),
+                    None => Ok(()),
+                });
             r.err().map(|e| plain_error(&format!("{e:#}"), None))
         });
+    }
+
+    /// Starts the item that just ended again, from the top: a session
+    /// resumes from its first paragraph, a shelf item plays from its start.
+    fn listen_again(&mut self) {
+        let Some(d) = self.world.doc.clone() else { return };
+        if d.session {
+            self.spawn_resume(d.key.clone(), d.title.clone(), true);
+        } else {
+            self.play_shelf(d.key.clone());
+        }
+    }
+
+    /// Saves a session to the shelf, on a background thread: a fresh render
+    /// from its text, which shows under Getting ready.
+    fn save_session(&mut self, sid: String, title: String) {
+        self.saved_from_end = Some(sid.clone());
+        let (base, cfg) = (self.base.clone(), self.cfg.clone());
+        let job = Job::SaveSession { sid: sid.clone(), title: title.clone() };
+        self.spawn_job(job, move || match ear::shelf::add_from_session(&base, &cfg, &sid) {
+            Ok(()) => Some(saving_notice(&data::notice_title(&title))),
+            Err(e) => Some(plain_error(&format!("{e:#}"), None)),
+        });
+    }
+
+    /// Carries out what the end card asked for.
+    fn end_event(&mut self, ev: reader::EndEvent) {
+        match ev {
+            reader::EndEvent::Again => self.listen_again(),
+            reader::EndEvent::SaveToShelf => {
+                if let Some(d) = self.world.doc.clone().filter(|d| d.session) {
+                    self.save_session(d.key.clone(), d.title.clone());
+                }
+            }
+            reader::EndEvent::ContinueNext(key) => self.play_row(&key),
+        }
+        self.poller.nudge();
+        self.ctx.request_repaint();
+    }
+
+    /// The first row of the Continue group that is not the loaded item: what
+    /// play continues with nothing loaded, and what is up next at the end.
+    fn continue_row(&self) -> Option<shelf_panel::Row> {
+        let hidden = self.removal.hidden();
+        shelf_panel::groups(&self.world, hidden.as_deref()).cont.into_iter().find(|r| !r.now)
     }
 
     /// Starts a shelf item on a background thread: the player may first
@@ -860,7 +939,7 @@ impl Desk {
             ComposerEvent::PickFile => self.pick_file(),
             ComposerEvent::Close => self.close_sheet(),
             ComposerEvent::ContinueLast => match last_continue(&self.world, self.removal.hidden().as_deref()) {
-                Some(Last { target: Target::Session(sid), title, .. }) => self.spawn_resume(sid, title),
+                Some(Last { target: Target::Session(sid), title, .. }) => self.spawn_resume(sid, title, false),
                 Some(Last { target: Target::Shelf(slug), .. }) => self.play_shelf(slug),
                 None => {}
             },
@@ -943,10 +1022,34 @@ impl Desk {
 #[derive(Clone)]
 enum Job {
     Submit { payload: Payload, to_shelf: bool },
-    Resume { sid: String, title: String },
+    Resume { sid: String, title: String, from_top: bool },
+    SaveSession { sid: String, title: String },
     PlayShelf { slug: String },
     Respawn { slug: String },
     Rename { slug: String, title: String },
+}
+
+/// How long closing the desk waits for the player to save the place and stop.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// Seconds since 1970, for a saved place made by the desk.
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A shelf item with sound but no paragraph text, while the player holds
+/// it: its title and how far along it is.
+fn no_text(world: &World) -> Option<(String, f32)> {
+    let d = world.doc.as_ref().filter(|d| !d.session && d.texts.is_empty())?;
+    if !player::transport_live(world.phase) {
+        return None;
+    }
+    let snap = &world.snap;
+    let frac = if snap.duration > 0.0 { (snap.time_pos / snap.duration) as f32 } else { 0.0 };
+    Some((d.title.clone(), frac.clamp(0.0, 1.0)))
 }
 
 /// How long a restarted render that still shows as stopped is given to show
@@ -1028,10 +1131,24 @@ impl eframe::App for Desk {
         eframe::set_value(storage, eframe::APP_KEY, &self.prefs);
     }
 
-    /// Quitting inside an Undo's time makes the removal final.
+    /// Quitting inside an Undo's time makes the removal final. Then the
+    /// place is saved and the player stops, whatever started it. Shelf
+    /// renders run in processes of their own and carry on.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Err(e) = self.removal.finish(&self.base) {
             eprintln!("ear: could not finish removing: {e:#}");
+        }
+        // A player that does not answer could keep the window from closing
+        // for many seconds: wait a little, then go.
+        let base = self.base.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ear::play::stop(&base));
+        });
+        match rx.recv_timeout(CLOSE_WAIT) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("ear: could not stop the player: {e:#}"),
+            Err(_) => eprintln!("ear: the player did not answer in time; it may still be playing"),
         }
     }
 
@@ -1102,11 +1219,18 @@ impl Desk {
 
         let tokens = theme::Tokens::of(self.prefs.look);
         let world = self.world.clone();
+        let next = match world.phase {
+            Phase::Nothing | Phase::Ended => self.continue_row(),
+            _ => None,
+        };
+        let continue_title = next.as_ref().filter(|_| world.phase == Phase::Nothing).map(|r| r.title.clone());
         let player_out = egui::Panel::bottom("player")
             .exact_size(player::HEIGHT)
             .resizable(false)
             .frame(egui::Frame::new().fill(tokens.panel))
-            .show(ui, |ui| player::show(ui, &world, narrow(ctx), &tokens, &mut self.prefs));
+            .show(ui, |ui| {
+                player::show(ui, &world, narrow(ctx), &tokens, &mut self.prefs, continue_title.as_deref())
+            });
         let player_rect = player_out.response.rect;
         for ev in player_out.inner {
             self.perform(ev);
@@ -1147,12 +1271,24 @@ impl Desk {
                     composer_ev =
                         composer::show_front_door(ui, &mut self.composer, last, voices_ok, &tokens, &self.prefs);
                     None
+                } else if let Some((title, frac)) = no_text(&world) {
+                    reader::show_no_text(ui, &title, frac, &tokens, &self.prefs);
+                    None
                 } else {
-                    reader::show(ui, &mut self.reader, &self.world, &tokens, &self.prefs)
+                    let ended_key = world.doc.as_ref().map(|d| d.key.as_str());
+                    let end = (world.phase == Phase::Ended).then(|| reader::EndOffer {
+                        can_save: world.doc.as_ref().is_some_and(|d| d.session)
+                            && self.saved_from_end.as_deref() != ended_key,
+                        next: next.as_ref(),
+                    });
+                    reader::show(ui, &mut self.reader, &world, end, &tokens, &self.prefs)
                 }
             });
-        if let Some(reader::ReaderEvent::Seek(i)) = central.inner {
-            self.seek_paragraph(i);
+        match central.inner {
+            // A paragraph seeks only while the player holds the item.
+            Some(reader::ReaderEvent::Seek(i)) if player::transport_live(self.world.phase) => self.seek_paragraph(i),
+            Some(reader::ReaderEvent::End(ev)) => self.end_event(ev),
+            _ => {}
         }
         if !door {
             let area = central.response.rect;
