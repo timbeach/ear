@@ -3,6 +3,7 @@ mod data;
 mod follow;
 mod icons;
 mod notices;
+mod picker;
 mod player;
 mod poll;
 mod prefs;
@@ -62,7 +63,9 @@ struct Desk {
     composer: Composer,
     /// The front door showed last frame, so the box already had its chance at focus.
     door_shown: bool,
-    /// The sheet was open when the file dialog took over; it comes back after.
+    /// The picker is open for the composer; what it chooses goes in the box.
+    picking: bool,
+    /// The sheet was open when the picker took over; it comes back after.
     sheet_before_pick: bool,
     /// Listens under way, between their text being ready and their end.
     listens: usize,
@@ -103,6 +106,7 @@ impl Desk {
             last_setup_check: Instant::now(),
             composer: Composer::default(),
             door_shown: false,
+            picking: false,
             sheet_before_pick: false,
             listens: 0,
             notices: Notices::default(),
@@ -110,7 +114,7 @@ impl Desk {
             rm_armed: None,
             setup_ok: ear::engine::engine_available(&base),
             setup_running: false,
-            file_dialog: egui_file_dialog::FileDialog::new(),
+            file_dialog: picker::new_dialog(),
             cfg: config::load(),
             bg_tx,
             bg_rx,
@@ -315,8 +319,8 @@ impl Desk {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        // The file dialog reads its own keys (Escape cancels it): take none.
-        if matches!(self.file_dialog.state(), egui_file_dialog::DialogState::Open) {
+        // The picker reads its own keys (Escape cancels it): take none.
+        if picker::is_open(&self.file_dialog) {
             return;
         }
         // An open menu closes on Escape by itself; leave the key to it.
@@ -550,14 +554,60 @@ impl Desk {
         self.ctx.memory_mut(|m| m.surrender_focus(composer::box_id()));
     }
 
-    /// Opens the file dialog. The sheet steps aside while it is open, and
-    /// comes back with the chosen file in the box.
+    /// Opens the picker. The sheet steps aside while it is open, and comes
+    /// back with the chosen file in the box. Nothing keeps the keyboard, so
+    /// the arrow keys and Enter work in the picker's list at once.
     fn pick_file(&mut self) {
+        if picker::is_open(&self.file_dialog) {
+            return;
+        }
         if self.composer.sheet_open {
             self.sheet_before_pick = true;
             self.close_sheet();
         }
-        self.file_dialog.pick_file();
+        self.ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        picker::open(&mut self.file_dialog, &self.prefs, home.as_deref());
+        self.picking = true;
+    }
+
+    /// Puts chosen or dropped files in the box, brings up the sheet when the
+    /// front door is not showing, and gives Listen now the keyboard.
+    fn stage_files(&mut self, paths: Vec<PathBuf>) {
+        self.composer.stage(paths);
+        if self.world.phase != Phase::Nothing {
+            self.composer.open_sheet();
+        }
+        self.composer.focus_listen();
+        self.ctx.request_repaint();
+    }
+
+    /// Takes what the picker chose, or notices it was closed without a
+    /// choice and brings back what it covered.
+    fn after_picker(&mut self) {
+        if !self.picking {
+            return;
+        }
+        if let Some(paths) = picker::take_chosen(&mut self.file_dialog) {
+            self.picking = false;
+            self.sheet_before_pick = false;
+            if let Some(dir) = picker::chosen_dir(&paths) {
+                self.prefs.remember_dir(dir);
+            }
+            self.stage_files(paths);
+        } else if !picker::is_open(&self.file_dialog) {
+            self.picking = false;
+            if std::mem::take(&mut self.sheet_before_pick) {
+                self.composer.open_sheet();
+            } else if self.world.phase == Phase::Nothing {
+                self.composer.focus_box();
+            }
+            self.ctx.request_repaint();
+        }
     }
 
     /// Carries out what the composer asked for.
@@ -587,7 +637,7 @@ impl Desk {
     /// Runs before the bare keys, so Escape closing the sheet does not also
     /// move the reader.
     fn composer_keys(&mut self, ctx: &egui::Context) {
-        if matches!(self.file_dialog.state(), egui_file_dialog::DialogState::Open) {
+        if picker::is_open(&self.file_dialog) {
             return;
         }
         use egui::{Key, Modifiers};
@@ -830,33 +880,26 @@ impl Desk {
             self.composer_event(ev);
         }
 
-        // Dropped files go in the box, ready for one Enter.
+        // Dropped files go in the box, ready for one Enter, as chosen ones
+        // do. While the picker is open it takes them itself.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
         });
-        if !dropped.is_empty() {
-            self.composer.stage(dropped);
-            self.show_composer();
+        let picker_open = picker::is_open(&self.file_dialog);
+        if !dropped.is_empty() && picker::drop_to(picker_open, door) != picker::DropTo::Picker {
+            self.stage_files(dropped);
         }
 
-        self.file_dialog.update(ctx);
-        if let Some(path) = self.file_dialog.take_picked() {
-            self.composer.stage(vec![path]);
-            self.sheet_before_pick = false;
-            self.show_composer();
-        } else if self.sheet_before_pick
-            && !matches!(self.file_dialog.state(), egui_file_dialog::DialogState::Open)
-        {
-            self.sheet_before_pick = false;
-            self.show_composer();
-        }
+        let tokens = theme::Tokens::of(self.prefs.look);
+        picker::show(&mut self.file_dialog, ctx, &tokens);
+        self.after_picker();
 
         // Notices sit just above the player.
-        let tokens = theme::Tokens::of(self.prefs.look);
         if let Some(a) = self.notices.show(ctx, player_rect, &tokens, &self.prefs) {
             let job = self.notices.acted_job();
             self.notice_action(a, job);
         }
+        picker::drop_overlay(ctx, &tokens);
     }
 }
 

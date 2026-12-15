@@ -1,6 +1,6 @@
 //! The composer's views: the front door, the sheet and the New button.
 
-use super::{detected_label, enter_does, Composer, ComposerEvent, Detected, EnterDoes};
+use super::{detected_label, enter_does, Composer, ComposerEvent, Detected, EnterDoes, Focus};
 use crate::icons;
 use crate::prefs::Prefs;
 use crate::theme::{Tokens, BOLD};
@@ -76,6 +76,9 @@ const HEAD_H: f32 = 36.0;
 const HEAD_GAP: f32 = 8.0;
 /// How far the sheet rises as it fades in.
 const SHEET_RISE: f32 = 10.0;
+
+/// Space between a focused button and its focus ring.
+const FOCUS_GAP: f32 = 3.0;
 
 /// How strongly a disabled button is drawn.
 const DISABLED: f32 = 0.38;
@@ -253,7 +256,9 @@ fn button(ui: &mut egui::Ui, rect: Rect, id: Id, b: &Btn, t: &Tokens) -> bool {
         keycap(&painter, ui, key, left, cy, key_ink, key_edge);
     }
     if resp.has_focus() {
-        painter.rect_stroke(rect, radius, Stroke::new(2.0, t.accent), StrokeKind::Outside);
+        // Set apart by a gap, so the ring shows around the accent fill too.
+        let ring = CornerRadius::same(k.radius() + FOCUS_GAP as u8);
+        painter.rect_stroke(rect.expand(FOCUS_GAP), ring, Stroke::new(2.0, t.accent), StrokeKind::Outside);
     }
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, b.enabled, b.label));
     let resp = if b.enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
@@ -348,7 +353,8 @@ fn body(
     if edit.changed() {
         c.typed();
     }
-    if std::mem::take(&mut c.focus_wanted) {
+    let focus = c.focus_wanted.take();
+    if focus == Some(Focus::Box) {
         edit.request_focus();
         caret_to_end(ui.ctx(), id, &c.text);
     } else if bg.clicked() {
@@ -465,6 +471,16 @@ fn body(
         Pos2::new(listen_r.left() - GAP - btn_width(ui, &save), btn_top),
         Vec2::new(btn_width(ui, &save), BTN_H),
     );
+    // After a file is chosen or dropped, Listen now takes the focus so one
+    // Enter starts it; while it is disabled the box takes it instead.
+    if focus == Some(Focus::Listen) {
+        if listen.enabled {
+            ui.memory_mut(|m| m.request_focus(id.with("listen")));
+        } else {
+            edit.request_focus();
+            caret_to_end(ui.ctx(), id, &c.text);
+        }
+    }
     let mut send = None;
     if button(ui, save_r, id.with("save"), &save, t) {
         send = Some(EnterDoes::Shelf);

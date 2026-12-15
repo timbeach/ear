@@ -49,7 +49,6 @@ impl Motion {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by remember_dir, which a later task calls"))]
 const RECENT_DIRS: usize = 5;
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -78,7 +77,6 @@ impl Default for Prefs {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "views call these in later tasks"))]
 impl Prefs {
     pub fn column_width(&self) -> f32 {
         self.reader_pt * self.line_width.em()

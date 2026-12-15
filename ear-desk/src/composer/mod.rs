@@ -165,6 +165,15 @@ pub enum ComposerEvent {
     ContinueLast,
 }
 
+/// Where the composer puts keyboard focus when it is next drawn.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Focus {
+    /// The box, with the caret after what it holds.
+    Box,
+    /// Listen now, after a file was chosen or dropped.
+    Listen,
+}
+
 /// The box's contents and whether it is open as a sheet.
 #[derive(Default)]
 pub struct Composer {
@@ -172,8 +181,8 @@ pub struct Composer {
     /// Files chosen or dropped; the box then shows their name, not the path.
     pub staged: Vec<PathBuf>,
     pub sheet_open: bool,
-    /// Give the box keyboard focus the next time it is drawn.
-    pub(super) focus_wanted: bool,
+    /// What takes keyboard focus the next time the composer is drawn.
+    pub(super) focus_wanted: Option<Focus>,
     /// The last detection and what it was made from, so the file system is
     /// asked again only when the box changes.
     seen: Option<(String, Vec<PathBuf>, Detected)>,
@@ -224,7 +233,13 @@ impl Composer {
 
     /// Puts the caret in the box the next time it is drawn.
     pub fn focus_box(&mut self) {
-        self.focus_wanted = true;
+        self.focus_wanted = Some(Focus::Box);
+    }
+
+    /// Gives Listen now the keyboard focus the next time it is drawn, so
+    /// Enter starts it. While Listen now is disabled the box gets it instead.
+    pub fn focus_listen(&mut self) {
+        self.focus_wanted = Some(Focus::Listen);
     }
 
     /// What the box holds, asking the file system only when it changed.
