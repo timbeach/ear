@@ -2,6 +2,8 @@ mod composer;
 mod data;
 mod follow;
 mod icons;
+mod jobs;
+mod keys;
 mod notices;
 mod pending;
 mod picker;
@@ -14,10 +16,11 @@ mod theme;
 #[cfg(test)]
 mod testing;
 
-use composer::{voices_step, Composer, ComposerEvent, Payload, Setup, SetupEnd, VoicesNews, VoicesNotice};
+use composer::{voices_step, Composer, ComposerEvent, Setup, VoicesNews, VoicesNotice};
 use ear::config::{self, Config};
 use ear::mpv::Mpv;
-use notices::{plain_error, plain_error_at, Notice, NoticeAction, NoticeId, Notices};
+use jobs::{Job, Report};
+use notices::{plain_error, Notice, NoticeAction, NoticeId, Notices};
 use player::PlayerEvent;
 use poll::{Phase, Poller, World};
 use prefs::Prefs;
@@ -394,30 +397,6 @@ impl Desk {
         }
     }
 
-    /// Renames a shelf item on a background thread: its sidecar can hold a
-    /// whole book, read and written again in full.
-    fn rename(&mut self, slug: String, title: String) {
-        let base = self.base.clone();
-        let job = Job::Rename { slug: slug.clone(), title: title.clone() };
-        self.spawn_job(job, move || {
-            ear::shelf::rename_item(&base, &slug, &title).err().map(|e| plain_error(&format!("{e:#}"), None))
-        });
-    }
-
-    /// Starts a failed render again, on a background thread: it starts a
-    /// worker process. Once at a time per render.
-    fn respawn_render(&mut self, slug: String) {
-        if self.respawning.contains_key(&slug) {
-            return;
-        }
-        self.respawning.insert(slug.clone(), None);
-        let base = self.base.clone();
-        let job = Job::Respawn { slug: slug.clone() };
-        self.spawn_job(job, move || {
-            ear::shelf::respawn_render(&base, &slug).err().map(|e| plain_error(&format!("{e:#}"), None))
-        });
-    }
-
     fn mpv_do(&mut self, f: impl FnOnce(&Mpv) -> anyhow::Result<()>) {
         match Mpv::connect().and_then(|mpv| f(&mpv)) {
             Ok(()) => {}
@@ -467,65 +446,7 @@ impl Desk {
             }
         });
         while let Ok(report) = self.bg_rx.try_recv() {
-            match report {
-                Report::Setup { end, speaks } => {
-                    // The poller looks again now, its looks during the download thrown away.
-                    self.poller.set_setup_running(false);
-                    self.voices_news(VoicesNews::Ended { end, speaks });
-                }
-                Report::Removed(Ok(p)) => self.removed(p),
-                Report::Removed(Err(raw)) => {
-                    self.removal.failed();
-                    self.notify(plain_error(&raw, None), None);
-                }
-                Report::Done { notice, job } => {
-                    match &job {
-                        Job::Resume { sid, .. } => {
-                            self.resuming.remove(sid);
-                        }
-                        Job::PlayShelf { slug } => {
-                            self.starting.remove(slug);
-                        }
-                        Job::SaveSession { sid, .. } => {
-                            if self.saving_from_end.as_deref() == Some(sid.as_str()) {
-                                self.saving_from_end = None;
-                            }
-                            if !notice.as_ref().is_some_and(|n| n.tone == notices::Tone::Error) {
-                                self.saved_from_end = Some(sid.clone());
-                            }
-                        }
-                        Job::Rename { .. } if notice.is_some() => self.shelf.rename_failed(),
-                        Job::Respawn { slug } if notice.is_some() => {
-                            self.respawning.remove(slug);
-                        }
-                        Job::Respawn { slug } => {
-                            self.respawning.insert(slug.clone(), Some(Instant::now()));
-                        }
-                        _ => {}
-                    }
-                    // A submission that failed comes back to the box, if the
-                    // box is still empty, to be fixed and sent again.
-                    if let (Job::Submit { payload, .. }, Some(n)) = (&job, &notice) {
-                        if n.tone == notices::Tone::Error {
-                            self.composer.restore(payload);
-                        }
-                    }
-                    if let Some(n) = notice {
-                        self.notify(n, Some(job));
-                    }
-                }
-                Report::Opened(id) => self.notices.retire(id),
-                Report::Listening(on) => {
-                    self.listens = if on { self.listens + 1 } else { self.listens.saturating_sub(1) };
-                    self.poller.set_listen_in_flight(self.listens > 0);
-                }
-                Report::Clipboard(Ok(text)) if text.trim().is_empty() => {
-                    self.notices.push(Notice::info("Nothing copied yet. Copy some text first."));
-                    self.composer.focus_box();
-                }
-                Report::Clipboard(Ok(text)) => self.paste_in(text),
-                Report::Clipboard(Err(raw)) => self.notify(plain_error(&raw, None), None),
-            }
+            self.handle_report(report);
             self.poller.nudge();
         }
     }
@@ -599,55 +520,6 @@ impl Desk {
         }
     }
 
-    /// Bare keys, acting only while nothing has keyboard focus. Runs before
-    /// any widget, so the keys it takes never reach one.
-    fn keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-        // The picker reads its own keys (Escape cancels it): take none.
-        if picker::is_open(&self.file_dialog) {
-            return;
-        }
-        // An open menu closes on Escape by itself; leave the key to it.
-        let menu_open = egui::Popup::is_any_open(ctx);
-        use egui::Key;
-        // Holding an arrow skips paragraphs; every other key acts once per press.
-        let (toggle, prev, next, slower, faster, escape) = ctx.input_mut(|i| {
-            let mut n = |k, repeats| presses(&mut i.events, k, repeats);
-            (
-                n(Key::Space, false),
-                n(Key::ArrowLeft, true),
-                n(Key::ArrowRight, true),
-                n(Key::OpenBracket, false),
-                n(Key::CloseBracket, false),
-                !menu_open && n(Key::Escape, false) > 0,
-            )
-        });
-        // The player's keys act only while it holds the item; Space also
-        // continues or listens again where play does. They are taken either
-        // way, so a press now does not reach a widget instead.
-        if toggle % 2 == 1 && player::play_enabled(self.world.phase, self.continue_row().is_some()) {
-            self.perform(PlayerEvent::Toggle);
-        }
-        if player::transport_live(self.world.phase) {
-            if prev > 0 {
-                self.perform(PlayerEvent::Prev);
-            }
-            if next > 0 {
-                self.perform(PlayerEvent::Next);
-            }
-            let steps = faster as i32 - slower as i32;
-            if faster + slower > 0 && steps != 0 {
-                self.perform(PlayerEvent::Speed(player::step_speed(self.speed(), steps)));
-            }
-        }
-        if escape {
-            // A key: back without the glide.
-            self.reader.jump_to_current();
-        }
-    }
-
     /// The window title, sent only on change.
     fn update_title(&mut self, ctx: &egui::Context) {
         let title = window_title(self.world.doc.as_deref(), self.world.phase);
@@ -685,73 +557,6 @@ impl Desk {
         });
     }
 
-    /// Starts a job again, as Try again asks.
-    fn run(&mut self, job: Job) {
-        match job {
-            Job::Submit { payload, to_shelf } => self.submit(payload, to_shelf),
-            Job::Resume { sid, title, from_top } => self.spawn_resume(sid, title, from_top),
-            Job::SaveSession { sid, title } => self.save_session(sid, title),
-            Job::PlayShelf { slug } => self.play_shelf(slug),
-            Job::Respawn { slug } => self.respawn_render(slug),
-            Job::Rename { slug, title } => self.rename(slug, title),
-        }
-    }
-
-    /// Runs `work` on a background thread; its notice, if any, comes back
-    /// with the job so Try again can run it once more.
-    fn spawn_job(&mut self, job: Job, work: impl FnOnce() -> Option<Notice> + Send + 'static) {
-        self.spawn_job_working(job, None, work);
-    }
-
-    /// As `spawn_job`, where `working` names a notice saying the job is
-    /// under way: it is taken away when the job ends, however it ends.
-    fn spawn_job_working(
-        &mut self,
-        job: Job,
-        working: Option<NoticeId>,
-        work: impl FnOnce() -> Option<Notice> + Send + 'static,
-    ) {
-        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let notice = work();
-            if let Some(id) = working {
-                let _ = tx.send(Report::Opened(id));
-            }
-            let _ = tx.send(Report::Done { notice, job });
-            ctx.request_repaint();
-        });
-    }
-
-    /// Resumes a session on a background thread, from its saved place or,
-    /// with `from_top`, from its first paragraph. While that runs, another
-    /// resume of the same session is ignored, so it cannot start twice, and
-    /// the session reads as getting ready until its audio plays.
-    fn spawn_resume(&mut self, sid: String, title: String, from_top: bool) {
-        if !self.resuming.insert(sid.clone()) {
-            return;
-        }
-        let (base, cfg) = (self.base.clone(), self.cfg.clone());
-        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
-        let job = Job::Resume { sid: sid.clone(), title: title.clone(), from_top };
-        self.spawn_job(job, move || {
-            let _ = tx.send(Report::Listening(true));
-            let _listening = ListenGuard { tx, ctx };
-            let top = || {
-                ear::play::restore_resume(
-                    &base,
-                    ear::session::ResumePoint { session: sid.clone(), chunk_idx: 0, secs: 0.0, title, saved_at: now_epoch() },
-                )
-            };
-            let r = (if from_top { top() } else { Ok(()) })
-                .and_then(|()| ear::play::resume_session(&base, &cfg, &sid))
-                .and_then(|r| match r.missing_from {
-                    Some(from) => ear::play::continue_session(&base, &cfg, &sid, from, r.activation),
-                    None => Ok(()),
-                });
-            r.err().map(|e| plain_error(&format!("{e:#}"), None))
-        });
-    }
-
     /// Starts the item that just ended again, from the top: a session
     /// resumes from its first paragraph, a shelf item plays from its start.
     fn listen_again(&mut self) {
@@ -761,21 +566,6 @@ impl Desk {
         } else {
             self.play_shelf(d.key.clone());
         }
-    }
-
-    /// Saves a session to the shelf, on a background thread: a fresh render
-    /// from its text, which shows under Getting ready.
-    fn save_session(&mut self, sid: String, title: String) {
-        if self.saving_from_end.as_deref() == Some(sid.as_str()) {
-            return;
-        }
-        self.saving_from_end = Some(sid.clone());
-        let (base, cfg) = (self.base.clone(), self.cfg.clone());
-        let job = Job::SaveSession { sid: sid.clone(), title: title.clone() };
-        self.spawn_job(job, move || match ear::shelf::add_from_session(&base, &cfg, &sid) {
-            Ok(()) => Some(saving_notice(&data::notice_title(&title))),
-            Err(e) => Some(plain_error(&format!("{e:#}"), None)),
-        });
     }
 
     /// Carries out what the end card asked for.
@@ -798,85 +588,6 @@ impl Desk {
     fn continue_row(&self) -> Option<shelf_panel::Row> {
         let hidden = self.removal.hidden();
         shelf_panel::groups(&self.world, hidden.as_deref()).cont.into_iter().find(|r| !r.now)
-    }
-
-    /// Starts a shelf item on a background thread: the player may first
-    /// have to be started, which can take seconds.
-    fn play_shelf(&mut self, slug: String) {
-        if !self.starting.insert(slug.clone()) {
-            return;
-        }
-        let base = self.base.clone();
-        let job = Job::PlayShelf { slug: slug.clone() };
-        self.spawn_job(job, move || {
-            ear::shelf::play_item(&base, &slug).err().map(|e| plain_error(&format!("{e:#}"), None))
-        });
-    }
-
-    /// Sends what the composer holds: to the player (Listen now) or to the
-    /// shelf. Opening, fetching and speaking run on a background thread; a
-    /// failure comes back as a notice whose Try again sends it once more.
-    fn submit(&mut self, payload: Payload, to_shelf: bool) {
-        let (base, cfg) = (self.base.clone(), self.cfg.clone());
-        // Opening a file or fetching a page shows a notice that stays until
-        // the text is ready or the job ends.
-        let working = match &payload {
-            Payload::Inputs(inputs) => opening_notice(inputs).map(|n| self.notices.push(n)),
-            Payload::Text(_) => None,
-        };
-        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
-        let job = Job::Submit { payload: payload.clone(), to_shelf };
-        self.spawn_job_working(job, working, move || {
-            let (ings, first) = match &payload {
-                Payload::Text(text) => (vec![ear::ingest::ingest_text_plain(text, "desk paste")], None),
-                Payload::Inputs(inputs) => {
-                    let mut ings = Vec::new();
-                    for arg in inputs {
-                        match ear::ingest::ingest(&ear::ingest::classify(arg)) {
-                            Ok(i) => ings.push(i),
-                            Err(e) => {
-                                return Some(plain_error_at(&format!("{e:#}"), Some(&input_name(arg)), Some(arg)))
-                            }
-                        }
-                    }
-                    (ings, inputs.first().cloned())
-                }
-            };
-            if let Some(id) = working {
-                let _ = tx.send(Report::Opened(id));
-                ctx.request_repaint();
-            }
-            let title = ings.first().map(|i| data::notice_title(&i.title)).unwrap_or_default();
-            let r = if to_shelf {
-                ear::shelf::add(&base, ings, &cfg)
-            } else {
-                // The text is ready: from here the new item is getting ready,
-                // until the guard reports the end, even if speak panics.
-                let _ = tx.send(Report::Listening(true));
-                ctx.request_repaint();
-                let _listening = ListenGuard { tx: tx.clone(), ctx: ctx.clone() };
-                ear::play::speak(&base, ings, &Default::default(), &cfg)
-            };
-            match r {
-                Ok(()) if to_shelf => Some(saving_notice(&title)),
-                Ok(()) => None,
-                Err(e) => {
-                    let name = first.as_deref().map(input_name);
-                    Some(plain_error_at(&format!("{e:#}"), name.as_deref(), first.as_deref()))
-                }
-            }
-        });
-    }
-
-    /// Reads the clipboard on a background thread: it can take two seconds
-    /// when the program that owns it is slow to answer.
-    fn read_clipboard(&mut self) {
-        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let r = ear::ingest::clipboard_text().map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Report::Clipboard(r));
-            ctx.request_repaint();
-        });
     }
 
     /// Puts pasted text in the box, after anything already typed there, and
@@ -991,89 +702,10 @@ impl Desk {
         self.ctx.request_repaint();
     }
 
-    /// The composer's keys, which act whatever has focus: Escape closes the
-    /// sheet, Ctrl+N brings up the composer, Ctrl+O opens a file. With
-    /// nothing focused, Ctrl+V brings up the composer with what was copied.
-    /// Runs before the bare keys, so Escape closing the sheet does not also
-    /// move the reader.
-    fn composer_keys(&mut self, ctx: &egui::Context) {
-        if picker::is_open(&self.file_dialog) {
-            return;
-        }
-        use egui::{Key, Modifiers};
-        let door = self.world.phase == Phase::Nothing;
-        let menu_open = egui::Popup::is_any_open(ctx);
-        if self.composer.sheet_open && !door && !menu_open
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.close_sheet();
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
-            self.show_composer();
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
-            self.pick_file();
-        }
-        // The window turns Ctrl+V into the clipboard's text before the desk
-        // sees the key; a focused text field takes it as it is.
-        if !ctx.egui_wants_keyboard_input() {
-            let pasted = ctx.input_mut(|i| {
-                let mut text = None;
-                i.events.retain(|e| match e {
-                    egui::Event::Paste(t) => {
-                        text = Some(t.clone());
-                        false
-                    }
-                    _ => true,
-                });
-                text
-            });
-            if let Some(text) = pasted {
-                self.paste_in(text);
-            }
-        }
-    }
-
     /// Voices are usable: the poller found them, or a download this desk
     /// started ended with them.
     fn voices_ok(&self) -> bool {
         self.world.voices_ok || self.setup == Setup::Ready
-    }
-
-    /// Runs `ear-cli setup` on a background thread, once at a time and only
-    /// while voices are missing: the `ear-cli` next to the desk's own
-    /// program if there is one, else the one on the path. Meanwhile the
-    /// poller's looks for voices count for nothing; when it ends, a fresh
-    /// check decides.
-    fn start_setup(&mut self) {
-        if self.setup == Setup::Running || self.voices_ok() {
-            return;
-        }
-        self.setup = Setup::Running;
-        self.poller.set_setup_running(true);
-        let (tx, ctx, base) = (self.bg_tx.clone(), self.ctx.clone(), self.base.clone());
-        std::thread::spawn(move || {
-            let run = std::panic::AssertUnwindSafe(|| {
-                let exe = std::env::current_exe()
-                    .ok()
-                    .map(|me| me.with_file_name("ear-cli"))
-                    .filter(|p| p.is_file())
-                    .unwrap_or_else(|| "ear-cli".into());
-                match std::process::Command::new(exe).arg("setup").output() {
-                    Ok(o) if o.status.success() => SetupEnd::Succeeded,
-                    Ok(o) => SetupEnd::Exited(String::from_utf8_lossy(&o.stderr).into_owned()),
-                    Err(e) => {
-                        eprintln!("ear: could not start ear-cli setup: {e}");
-                        SetupEnd::NotLaunched
-                    }
-                }
-            });
-            // A panic still reports an ending, so the card cannot stay on Running.
-            let end = std::panic::catch_unwind(run).unwrap_or(SetupEnd::Panicked);
-            let speaks = std::panic::catch_unwind(|| ear::engine::engine_available(&base)).unwrap_or(false);
-            let _ = tx.send(Report::Setup { end, speaks });
-            ctx.request_repaint();
-        });
     }
 
     /// Something changed about the voices: decide once, in `voices_step`,
@@ -1104,27 +736,8 @@ impl Desk {
     }
 }
 
-/// A job the desk ran on a background thread, kept so it can run again.
-#[derive(Clone)]
-enum Job {
-    Submit { payload: Payload, to_shelf: bool },
-    Resume { sid: String, title: String, from_top: bool },
-    SaveSession { sid: String, title: String },
-    PlayShelf { slug: String },
-    Respawn { slug: String },
-    Rename { slug: String, title: String },
-}
-
 /// How long closing the desk waits for the player to save the place and stop.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
-
-/// Seconds since 1970, for a saved place made by the desk.
-fn now_epoch() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 /// A shelf item with sound but no paragraph text, while the player holds
 /// it: its title and how far along it is.
@@ -1141,66 +754,6 @@ fn no_text(world: &World) -> Option<(String, f32)> {
 /// How long a restarted render that still shows as stopped is given to show
 /// as running before Try again works for it again.
 const RESPAWN_GRACE: Duration = Duration::from_secs(3);
-
-/// Reports the end of a listen when dropped, so the poller's flag cannot
-/// stay set if speaking panics.
-struct ListenGuard {
-    tx: mpsc::Sender<Report>,
-    ctx: egui::Context,
-}
-
-impl Drop for ListenGuard {
-    fn drop(&mut self) {
-        let _ = self.tx.send(Report::Listening(false));
-        self.ctx.request_repaint();
-    }
-}
-
-/// What a background thread sends back to the window.
-enum Report {
-    /// A job ended; `notice` says how, when that needs saying.
-    Done { notice: Option<Notice>, job: Job },
-    /// The download of the voices ended: how, and whether an engine can
-    /// speak now (checked after it ended).
-    Setup { end: SetupEnd, speaks: bool },
-    /// A listen's text is ready and it is starting (true), or it ended (false).
-    Listening(bool),
-    /// The text of a submission is ready (or its job ended): the notice
-    /// saying it was being opened goes.
-    Opened(NoticeId),
-    /// The clipboard's text, or the raw error from reading it.
-    Clipboard(Result<String, String>),
-    /// A shelf item moved to the trash, or the raw error.
-    Removed(Result<Pending, String>),
-}
-
-fn saving_notice(title: &str) -> Notice {
-    Notice::info(format!("Saving {title} to your shelf. You can keep listening."))
-}
-
-/// The file name of a path, or "that page" for a link.
-fn input_name(arg: &str) -> String {
-    match ear::ingest::classify(arg) {
-        ear::ingest::Source::Url(_) => "that page".into(),
-        _ => std::path::Path::new(arg)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| arg.to_string()),
-    }
-}
-
-/// What to say while inputs are opened: "Opening name…" or "Fetching the page…".
-fn opening_notice(inputs: &[String]) -> Option<Notice> {
-    let text = match inputs {
-        [] => return None,
-        [one] if matches!(ear::ingest::classify(one), ear::ingest::Source::Url(_)) => {
-            "Fetching the page\u{2026}".to_string()
-        }
-        [one] => format!("Opening {}\u{2026}", input_name(one)),
-        many => format!("Opening {} files\u{2026}", many.len()),
-    };
-    Some(Notice::working(text))
-}
 
 const VOICES_READY: &str = "Voices are ready. Paste something and press Listen now.";
 const VOICES_FAILED: &str = "The voices didn't install. Check your connection and try again.";
@@ -1456,24 +1009,6 @@ fn window_title(doc: Option<&data::ReaderDoc>, phase: poll::Phase) -> String {
     }
 }
 
-/// Takes every press of `key` with no command modifier out of `events`, so
-/// no widget sees it, and counts them; key repeats count only if `repeats`.
-fn presses(events: &mut Vec<egui::Event>, key: egui::Key, repeats: bool) -> usize {
-    let mut count = 0;
-    events.retain(|e| match e {
-        egui::Event::Key { key: k, pressed: true, repeat, modifiers, .. }
-            if *k == key && modifiers.matches_logically(egui::Modifiers::NONE) =>
-        {
-            if repeats || !repeat {
-                count += 1;
-            }
-            false
-        }
-        _ => true,
-    });
-    count
-}
-
 /// True when the window is too narrow for the player's title, volume and time left.
 fn narrow(ctx: &egui::Context) -> bool {
     ctx.content_rect().width() < 720.0
@@ -1482,12 +1017,7 @@ fn narrow(ctx: &egui::Context) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, Key, Modifiers};
     use poll::Phase;
-
-    fn key(k: Key, repeat: bool) -> Event {
-        Event::Key { key: k, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE }
-    }
 
     #[test]
     fn a_test_build_says_so_at_startup() {
@@ -1499,25 +1029,6 @@ mod tests {
                 "This build was made for tests and cannot play. Rebuild it to listen.",
             ))
         );
-    }
-
-    #[test]
-    fn held_keys_act_once_except_the_arrows() {
-        // Space held: one press, then the system's repeats
-        let mut ev = vec![key(Key::Space, false), key(Key::Space, true), key(Key::Space, true)];
-        assert_eq!(presses(&mut ev, Key::Space, false), 1);
-        assert!(ev.is_empty(), "the repeats are taken too, so no widget sees them");
-        let mut ev = vec![key(Key::Space, true)];
-        assert_eq!(presses(&mut ev, Key::Space, false), 0);
-        // an arrow held keeps skipping
-        let mut ev = vec![key(Key::ArrowRight, false), key(Key::ArrowRight, true)];
-        assert_eq!(presses(&mut ev, Key::ArrowRight, true), 2);
-        // a shortcut with Ctrl is not a bare key
-        let mut ev = vec![Event::Key {
-            key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND,
-        }];
-        assert_eq!(presses(&mut ev, Key::Space, false), 0);
-        assert_eq!(ev.len(), 1);
     }
 
     #[test]
