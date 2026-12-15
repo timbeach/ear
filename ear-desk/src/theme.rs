@@ -38,6 +38,9 @@ pub struct Tokens {
     pub text2: Color32,
     pub dim: Color32,
     pub accent: Color32,
+    /// The accent, softened: the loaded row's fill, and the hover fill of
+    /// controls outlined in the accent.
+    pub accent_soft: Color32,
     pub on_accent: Color32,
     pub lit_fill: Color32,
     pub lit_text: Color32,
@@ -67,6 +70,7 @@ impl Tokens {
                 text2: hex(0xbdb8af),
                 dim: hex(0x8f8a82),
                 accent: hex(0x5cc1d6),
+                accent_soft: hex(0x1d3a43),
                 on_accent: hex(0x0b2a31),
                 lit_fill: hex(0x16303a),
                 lit_text: hex(0xf4f1ea),
@@ -83,6 +87,7 @@ impl Tokens {
                 text2: hex(0x4d463c),
                 dim: hex(0x6a6256),
                 accent: hex(0x0d6b7d),
+                accent_soft: hex(0xcfe5e9),
                 on_accent: hex(0xffffff),
                 lit_fill: hex(0xd3e8ec),
                 lit_text: hex(0x0d2227),
@@ -311,6 +316,9 @@ mod tests {
             at_least(t.accent, t.page, 4.5, "accent on page");
             at_least(t.accent, t.panel, 4.5, "accent on panel");
             at_least(t.on_accent, t.accent, 4.5, "on_accent on accent");
+            at_least(t.text, t.accent_soft, 7.0, "text on accent_soft");
+            at_least(t.text2, t.accent_soft, 4.5, "text2 on accent_soft");
+            at_least(t.accent, t.accent_soft, 3.0, "accent marks on accent_soft");
             at_least(t.lit_text, t.lit_fill, 12.0, "lit text on lit fill");
             at_least(t.accent, t.lit_fill, 3.0, "accent bar on lit fill");
             at_least(t.danger, t.page, 4.5, "danger on page");

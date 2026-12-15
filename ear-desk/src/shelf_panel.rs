@@ -46,6 +46,9 @@ pub struct Groups {
     pub getting_ready: Vec<Row>,
     pub cont: Vec<Row>,
     pub shelf: Vec<Row>,
+    /// The loaded item has been heard to the end: its row keeps its place
+    /// and tint but no longer shows it playing.
+    pub now_ended: bool,
 }
 
 /// A length in words: "under a minute", "12 min", "1 h", "6 h 20 min".
@@ -217,7 +220,8 @@ pub fn groups(world: &World, hidden: Option<&str>) -> Groups {
         .filter(shown)
         .collect();
     let shelf = fresh.into_iter().map(|(_, r)| r).filter(shown).collect();
-    Groups { getting_ready, cont, shelf }
+    let now_ended = now.is_some() && world.phase == Phase::Ended;
+    Groups { getting_ready, cont, shelf, now_ended }
 }
 
 /// A removal waiting for its Undo notice to go.
@@ -273,8 +277,8 @@ pub struct ShelfState {
     renamed: Option<(String, String)>,
     /// The row whose menu is open, and the rect the menu opens beside.
     menu: Option<(Row, Rect)>,
-    /// When a row was last clicked to play, in egui's seconds.
-    last_play: Option<f64>,
+    /// The order of the rows when a row was last clicked to play.
+    order_at_click: Option<Vec<String>>,
 }
 
 impl ShelfState {
@@ -315,15 +319,11 @@ const WARN: f32 = 15.0;
 const BTN_H: f32 = 36.0;
 const BTN_PAD: f32 = 12.0;
 const BTN_GAP: f32 = 8.0;
-const RENAME_H: f32 = 30.0;
+const RENAME_H: f32 = 36.0;
 const MENU_W: f32 = 168.0;
 const MENU_ROW: f32 = 36.0;
-/// How much of the accent tints the loaded row.
-const NOW_TINT: f32 = 0.16;
 /// A failed render's reason when its log says nothing.
 const NO_REASON: &str = "It stopped without saying why.";
-/// Clicks closer together than this, in seconds, play once.
-const DOUBLE_CLICK: f64 = 0.6;
 /// How often the level bars move. Each step repaints the whole window, so
 /// they step about ten times a second rather than at the screen's rate.
 const LEVEL_FRAME: Duration = Duration::from_millis(100);
@@ -336,13 +336,6 @@ fn regular(pt: f32) -> FontId {
 
 fn bold(pt: f32) -> FontId {
     FontId::new(pt, FontFamily::Name(BOLD.into()))
-}
-
-/// The loaded row's background: the accent laid thinly over the panel.
-pub fn now_fill(t: &Tokens) -> Color32 {
-    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * NOW_TINT).round() as u8;
-    let (p, a) = (t.panel, t.accent);
-    Color32::from_rgb(mix(p.r(), a.r()), mix(p.g(), a.g()), mix(p.b(), a.b()))
 }
 
 /// The second line's colour on a row's background: dim only on the panel.
@@ -380,6 +373,11 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
     if composer::new_button(ui, t) {
         event = Some(ShelfEvent::New);
     }
+    let order: Vec<String> = g.getting_ready.iter().chain(&g.cont).chain(&g.shelf).map(|r| r.key.clone()).collect();
+    // A row that went away takes its rename with it.
+    if st.renaming.as_ref().is_some_and(|(k, _)| !order.contains(k)) {
+        st.renaming = None;
+    }
     // A title the shelf now has needs no echo.
     if let Some((key, title)) = &st.renamed {
         let rows = g.getting_ready.iter().chain(&g.cont).chain(&g.shelf);
@@ -403,7 +401,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
                 group_name(ui, name, if any { GROUP_TOP } else { GROUP_TOP - SCROLL_TOP }, t);
                 any = true;
                 for row in rows {
-                    if let Some(ev) = row_ui(ui, st, row, moving, t) {
+                    let level = if g.now_ended { None } else { Some(moving) };
+                    if let Some(ev) = row_ui(ui, st, row, level, &order, t) {
                         event = Some(ev);
                     }
                 }
@@ -432,7 +431,17 @@ fn group_name(ui: &mut egui::Ui, name: &str, above: f32, t: &Tokens) {
 }
 
 /// One row: title, second line, progress, and the more button.
-fn row_ui(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, moving: bool, t: &Tokens) -> Option<ShelfEvent> {
+/// `level` is the loaded row's level glyph: moving, still, or none at all
+/// once the item has been heard to the end. `order` is every row's key, top
+/// to bottom.
+fn row_ui(
+    ui: &mut egui::Ui,
+    st: &mut ShelfState,
+    row: &Row,
+    level: Option<bool>,
+    order: &[String],
+    t: &Tokens,
+) -> Option<ShelfEvent> {
     let mut event = None;
     let id = Id::unique(("ear_shelf_row", &row.key));
     let w = ui.available_width();
@@ -470,7 +479,7 @@ fn row_ui(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, moving: bool, t: &T
     let painter = ui.painter().clone();
     let radius = CornerRadius::same(ROW_RADIUS);
     if row.now {
-        painter.rect_filled(rect, radius, now_fill(t));
+        painter.rect_filled(rect, radius, t.accent_soft);
         let mark = Rect::from_min_max(
             Pos2::new(rect.left() + 4.0, rect.top() + MARK_INSET),
             Pos2::new(rect.left() + 4.0 + MARK_W, rect.bottom() - MARK_INSET),
@@ -495,7 +504,7 @@ fn row_ui(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, moving: bool, t: &T
     let mut x = rect.left() + PAD_L;
     let meta_y = title_pos.y + title_h + META_GAP;
     let mid = meta_y + meta_h / 2.0;
-    if row.now {
+    if let (true, Some(moving)) = (row.now, level) {
         let time = ui.input(|i| i.time);
         let r = Rect::from_center_size(Pos2::new(x + BARS / 2.0 - 2.5, mid), Vec2::splat(BARS));
         icons::level(&painter, r, t.accent, level_heights(time, moving));
@@ -582,13 +591,13 @@ fn row_ui(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, moving: bool, t: &T
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         if resp.clicked() {
             // The played row moves to the top of Continue, so the second
-            // click of a double click would land on another row: one play
-            // per quick burst of clicks.
-            let now = ui.input(|i| i.time);
-            if st.last_play.is_none_or(|then| now - then > DOUBLE_CLICK) {
+            // click of a double click can land on another row: that click
+            // is let go. Any other click plays its row.
+            let moved = st.order_at_click.as_deref().is_some_and(|o| o != order);
+            if !(resp.double_clicked() && moved) {
                 event = Some(ShelfEvent::Play(row.key.clone()));
             }
-            st.last_play = Some(now);
+            st.order_at_click = Some(order.to_vec());
         }
         if resp.secondary_clicked() {
             let at = resp.interact_pointer_pos().unwrap_or(rect.center());
@@ -702,6 +711,7 @@ fn rename_field(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, rect: Rect, t
         .font(regular(TITLE_PT))
         .text_color(t.text)
         .margin(Margin::symmetric(6, 4))
+        .min_size(rect.size())
         .desired_width(rect.width());
     // A child that takes no room in `ui`: the row's rect is already taken.
     let resp = ui.new_child(UiBuilder::new().max_rect(rect)).add(edit);
@@ -839,6 +849,12 @@ mod tests {
         // paused, the same: the row does not move
         w.phase = Phase::Paused;
         assert_eq!(groups(&w, None).cont[0].key, "session:s2");
+        assert!(!groups(&w, None).now_ended);
+        // heard to the end: the row keeps its place, marked as ended
+        w.phase = Phase::Ended;
+        let g = groups(&w, None);
+        assert!(g.now_ended && g.cont[0].key == "session:s2" && g.cont[0].now);
+        assert_eq!(g.cont[0].progress, Some(1.0));
         // an old state the player does not hold marks nothing
         w.phase = Phase::Nothing;
         assert!(groups(&w, None).cont.iter().all(|r| !r.now));
@@ -856,7 +872,7 @@ mod tests {
         use crate::theme::{contrast, Look};
         for look in [Look::Night, Look::Paper] {
             let t = Tokens::of(look);
-            let now = now_fill(&t);
+            let now = t.accent_soft;
             let at_least = |a, b, min: f32, what: &str| {
                 let c = contrast(a, b);
                 assert!(c >= min, "{look:?} {what}: {c:.2} < {min}");

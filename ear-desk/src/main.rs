@@ -21,7 +21,7 @@ use poll::{Phase, Poller, World};
 use prefs::Prefs;
 use shelf_panel::{Pending, ShelfEvent};
 use eframe::egui;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -87,6 +87,10 @@ struct Desk {
     /// Sessions being resumed on a background thread: another Play for
     /// one of them is ignored until it reports back.
     resuming: HashSet<String>,
+    /// Failed renders being started again, by slug: since when the start
+    /// reported back, or `None` while it has not. Another Try again for one
+    /// of them is ignored until the shelf shows it running again.
+    respawning: HashMap<String, Option<Instant>>,
     setup_ok: bool,
     setup_running: bool,
     file_dialog: egui_file_dialog::FileDialog,
@@ -131,6 +135,7 @@ impl Desk {
             removal: pending::Removal::default(),
             removal_notice: None,
             resuming: HashSet::new(),
+            respawning: HashMap::new(),
             setup_ok: ear::engine::engine_available(&base),
             setup_running: false,
             file_dialog: picker::new_dialog(),
@@ -189,7 +194,16 @@ impl Desk {
             NoticeAction::Undo => {
                 self.removal_notice = None;
                 if let Err(e) = self.removal.undo(&self.base) {
-                    self.fail(&e);
+                    // Still pending, nothing deleted: say so, and offer Undo
+                    // again for a fresh 8 seconds.
+                    let n = Notice {
+                        detail: Some(format!("{e:#}")),
+                        ..Notice::error("Couldn't bring that back. Nothing was deleted. Try Undo again.")
+                    };
+                    self.notices.push(n);
+                    if let Some(text) = self.removal.notice_text() {
+                        self.removal_notice = Some(self.notices.push(Notice::with_undo(text)));
+                    }
                 }
                 self.poller.nudge();
             }
@@ -287,9 +301,8 @@ impl Desk {
                 if title.trim().is_empty() {
                     self.shelf.rename_failed();
                     self.notices.push(Notice::info("A title can't be empty. It keeps its old one."));
-                } else if let Err(e) = ear::shelf::rename_item(&self.base, &slug, &title) {
-                    self.shelf.rename_failed();
-                    self.fail(&e);
+                } else {
+                    self.rename(slug, title);
                 }
             }
             ShelfEvent::Remove(key) => self.remove(&key),
@@ -333,9 +346,23 @@ impl Desk {
         }
     }
 
+    /// Renames a shelf item on a background thread: its sidecar can hold a
+    /// whole book, read and written again in full.
+    fn rename(&mut self, slug: String, title: String) {
+        let base = self.base.clone();
+        let job = Job::Rename { slug: slug.clone(), title: title.clone() };
+        self.spawn_job(job, move || {
+            ear::shelf::rename_item(&base, &slug, &title).err().map(|e| plain_error(&format!("{e:#}"), None))
+        });
+    }
+
     /// Starts a failed render again, on a background thread: it starts a
-    /// worker process.
+    /// worker process. Once at a time per render.
     fn respawn_render(&mut self, slug: String) {
+        if self.respawning.contains_key(&slug) {
+            return;
+        }
+        self.respawning.insert(slug.clone(), None);
         let base = self.base.clone();
         let job = Job::Respawn { slug: slug.clone() };
         self.spawn_job(job, move || {
@@ -364,6 +391,16 @@ impl Desk {
             }
             self.world = world;
         }
+        // A restarted render is let go once the shelf shows it running (or
+        // gone), or a few seconds after it started if it stopped again at once.
+        let lib = &self.world.lib;
+        self.respawning.retain(|slug, since| {
+            let stalled = lib.rendering.iter().any(|j| &j.slug == slug && j.stalled);
+            match since {
+                None => true,
+                Some(at) => stalled && at.elapsed() < RESPAWN_GRACE,
+            }
+        });
         if !self.setup_ok && !self.setup_running {
             // catches the user running ear-cli setup in a terminal instead;
             // at most once a second, and only while voices are missing
@@ -388,8 +425,18 @@ impl Desk {
                     self.notify(plain_error(&raw, None), None);
                 }
                 Report::Done { notice, job } => {
-                    if let Job::Resume { sid, .. } = &job {
-                        self.resuming.remove(sid);
+                    match &job {
+                        Job::Resume { sid, .. } => {
+                            self.resuming.remove(sid);
+                        }
+                        Job::Rename { .. } if notice.is_some() => self.shelf.rename_failed(),
+                        Job::Respawn { slug } if notice.is_some() => {
+                            self.respawning.remove(slug);
+                        }
+                        Job::Respawn { slug } => {
+                            self.respawning.insert(slug.clone(), Some(Instant::now()));
+                        }
+                        _ => {}
                     }
                     // A submission that failed comes back to the box, if the
                     // box is still empty, to be fixed and sent again.
@@ -563,6 +610,7 @@ impl Desk {
             Job::Resume { sid, title } => self.spawn_resume(sid, title),
             Job::PlayShelf { slug } => self.play_shelf(slug),
             Job::Respawn { slug } => self.respawn_render(slug),
+            Job::Rename { slug, title } => self.rename(slug, title),
         }
     }
 
@@ -873,7 +921,12 @@ enum Job {
     Resume { sid: String, title: String },
     PlayShelf { slug: String },
     Respawn { slug: String },
+    Rename { slug: String, title: String },
 }
+
+/// How long a restarted render that still shows as stopped is given to show
+/// as running before Try again works for it again.
+const RESPAWN_GRACE: Duration = Duration::from_secs(3);
 
 /// Reports the end of a listen when dropped, so the poller's flag cannot
 /// stay set if speaking panics.

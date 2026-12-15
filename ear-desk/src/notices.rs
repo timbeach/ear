@@ -245,6 +245,9 @@ impl<J> Notices<J> {
         let e = Entry { id, notice, job };
         match &self.shown {
             None => self.shown = Some((e, 0.0)),
+            // An Undo is never pushed aside: what comes now waits its turn.
+            // It goes only when it expires, is acted on or is retired.
+            Some((cur, _)) if cur.notice.action == Some(NoticeAction::Undo) => self.queue.push_back(e),
             Some((cur, _)) if cur.notice.tone == Tone::Error => {
                 // Plain information would be stale once the error is closed.
                 if e.notice.tone == Tone::Error || e.notice.action.is_some() {
@@ -563,7 +566,8 @@ mod tests {
         let u = n.push(Notice::with_undo("Removed A."));
         assert!(n.contains(u));
         let e = n.push(Notice::error("bad"));
-        assert!(!n.contains(u), "replaced by the error");
+        assert!(n.contains(u) && n.contains(e), "the error waits behind the Undo");
+        n.retire(u);
         let u = n.push(Notice::with_undo("Removed B."));
         assert!(n.contains(u) && n.contains(e), "waiting behind the error");
         n.dismiss();
@@ -573,14 +577,40 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_undo_counts_as_expired() {
+    fn a_retired_undo_counts_as_expired() {
         let mut n: Notices = Notices::default();
-        n.push(Notice::with_undo("Removed A."));
-        n.push(Notice::error("bad"));
+        let u = n.push(Notice::with_undo("Removed A."));
+        n.retire(u);
         let gone = n.tick(0.0);
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].action, Some(NoticeAction::Undo));
+        assert!(n.current().is_none());
+    }
+
+    #[test]
+    fn an_undo_is_never_pushed_aside() {
+        let mut n: Notices = Notices::default();
+        let u = n.push(Notice::with_undo("Removed A."));
+        n.push(Notice::info("Saving B to your shelf."));
+        n.push(Notice::error("bad"));
+        assert!(n.tick(1.0).is_empty());
+        assert_eq!(n.current().unwrap().text, "Removed A.", "still showing");
+        assert!(n.contains(u));
+        assert_eq!(n.take_action(), Some((NoticeAction::Undo, None)), "and still undoes");
+        assert_eq!(n.current().unwrap().text, "Saving B to your shelf.", "the rest show in turn");
+        n.tick(5.5);
         assert_eq!(n.current().unwrap().text, "bad");
+
+        // an Undo waiting behind an error, then shown: it leaves by its own expiry
+        let u = n.push(Notice::with_undo("Removed C."));
+        n.dismiss();
+        assert_eq!(n.current().unwrap().text, "Removed C.");
+        n.push(Notice::error("worse"));
+        assert_eq!(n.current().unwrap().text, "Removed C.");
+        let gone = n.tick(8.5);
+        assert_eq!(gone.len(), 1, "it went by its own expiry");
+        assert!(!n.contains(u));
+        assert_eq!(n.current().unwrap().text, "worse", "then the error shows");
     }
 
     #[test]

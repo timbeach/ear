@@ -219,7 +219,7 @@ fn button(ui: &mut egui::Ui, rect: Rect, id: Id, b: &Btn, t: &Tokens) -> bool {
             t.on_accent.gamma_multiply(0.7),
         ),
         Kind::New => (
-            hot.then_some(t.lit_fill),
+            hot.then_some(t.accent_soft),
             Stroke::new(1.5, t.accent),
             t.accent,
             t.accent,
