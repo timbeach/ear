@@ -172,26 +172,75 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// released if `f` panics. Waiting for it is bounded (a few seconds), so a
 /// stuck writer gives an error instead of freezing the caller.
 ///
-/// If the lock file cannot be created or locked (for example on a network
-/// file system without lock support), this returns an error and writes
-/// nothing. It never falls back to writing without the lock: one unlocked
-/// writer would undo the changes of every writer that did take it.
+/// If the lock file cannot be created or locked (the data folder is missing
+/// or read-only, or its file system has no lock support), `f` runs on a
+/// freshly loaded state without the lock. If it changed nothing, that is a
+/// success and nothing is created or written, so a call with nothing to do
+/// works on any data folder. If it changed something, the lock error is
+/// returned and nothing is written: one unlocked writer would undo the
+/// changes of every writer that did take the lock. The one exception is a
+/// data folder that does not exist yet: it is created and locked, and the
+/// change is saved if no other process wrote a state meanwhile.
+///
+/// Known gaps, left on purpose (each would need the lock held across a
+/// player call):
+/// - a chunk can still reach the player between a synthesis loop's
+///   "still current" check and its `loadfile`;
+/// - two seeks in one activation can interleave their playlist rebuilds;
+/// - a Remove can stop an item that started in the same instant.
 pub fn update_state<R>(base: &Path, f: impl FnOnce(&mut State) -> R) -> Result<R> {
     let _not_nested = NotNested::enter();
-    std::fs::create_dir_all(base).context("creating data dir")?;
-    let _lock = lock_state(base)?;
+    let lock_error = match lock_state(base) {
+        Ok(_lock) => {
+            let mut st = load_state(base);
+            let before = st.clone();
+            let out = f(&mut st);
+            if st != before {
+                save_state(base, &st)?;
+            }
+            return Ok(out);
+        }
+        Err(LockFailure::Busy(e)) => return Err(e),
+        Err(LockFailure::Unavailable(e)) => e,
+    };
     let mut st = load_state(base);
     let before = st.clone();
     let out = f(&mut st);
-    if st != before {
-        save_state(base, &st)?;
+    if st == before {
+        return Ok(out);
     }
+    if base.exists() {
+        return Err(lock_error);
+    }
+    std::fs::create_dir_all(base).context("creating data dir")?;
+    let _lock = lock_state(base).map_err(LockFailure::into_error)?;
+    if load_state(base) != before {
+        anyhow::bail!("another ear process saved its state at the same moment; nothing was changed, try again");
+    }
+    save_state(base, &st)?;
     Ok(out)
 }
 
-/// Open and exclusively lock `<base>/state.lock`, waiting at most
-/// `LOCK_WAIT`. The lock lasts as long as the returned file is open.
-fn lock_state(base: &Path) -> Result<std::fs::File> {
+/// Why the state lock could not be taken.
+enum LockFailure {
+    /// Another writer held it for longer than `LOCK_WAIT`.
+    Busy(anyhow::Error),
+    /// The lock file could not be created, opened or locked at all.
+    Unavailable(anyhow::Error),
+}
+
+impl LockFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            LockFailure::Busy(e) | LockFailure::Unavailable(e) => e,
+        }
+    }
+}
+
+/// Open (creating it if missing, but never the folder) and exclusively lock
+/// `<base>/state.lock`, waiting at most `LOCK_WAIT`. The lock lasts as long
+/// as the returned file is open.
+fn lock_state(base: &Path) -> std::result::Result<std::fs::File, LockFailure> {
     use std::fs::TryLockError;
     let path = base.join("state.lock");
     let file = std::fs::OpenOptions::new()
@@ -199,7 +248,8 @@ fn lock_state(base: &Path) -> Result<std::fs::File> {
         .truncate(false)
         .write(true)
         .open(&path)
-        .with_context(|| format!("creating the state lock {}", path.display()))?;
+        .with_context(|| format!("could not create the state lock {}; the state is not changed without it", path.display()))
+        .map_err(LockFailure::Unavailable)?;
     let started = Instant::now();
     loop {
         match file.try_lock() {
@@ -207,19 +257,19 @@ fn lock_state(base: &Path) -> Result<std::fs::File> {
             Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(TryLockError::WouldBlock) => anyhow::bail!(
-                "the saved state stayed locked by another ear process for over {} s ({}); nothing was changed",
-                LOCK_WAIT.as_secs(),
-                path.display()
-            ),
+            Err(TryLockError::WouldBlock) => {
+                return Err(LockFailure::Busy(anyhow::anyhow!(
+                    "the saved state stayed locked by another ear process for over {} s ({}); nothing was changed",
+                    LOCK_WAIT.as_secs(),
+                    path.display()
+                )))
+            }
             Err(TryLockError::Error(e)) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "could not lock {} (the file system may not support file locks); \
-                         the state is not changed without the lock",
-                        path.display()
-                    )
-                })
+                return Err(LockFailure::Unavailable(anyhow::Error::new(e).context(format!(
+                    "could not lock {} (the file system may not support file locks); \
+                     the state is not changed without the lock",
+                    path.display()
+                ))))
             }
         }
     }
@@ -581,6 +631,35 @@ mod tests {
         let _ = update_state(&base, |_| {
             let _ = update_state(&base, |st| st.activation += 1);
         });
+    }
+
+    #[test]
+    fn a_read_only_data_folder_allows_updates_that_change_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("data");
+        std::fs::create_dir(&base).unwrap();
+        let mut st = State::default();
+        activate(&mut st, Some("s1".into()), None);
+        save_state(&base, &st).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let unchanged = update_state(&base, |st| st.active_session.clone());
+        let changed = update_state(&base, |st| activate(st, None, None));
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(unchanged.unwrap().as_deref(), Some("s1"));
+        assert!(changed.is_err(), "a change without the lock is refused");
+        assert_eq!(load_state(&base), st, "nothing was written");
+        assert!(!base.join("state.lock").exists());
+    }
+
+    #[test]
+    fn a_missing_data_folder_is_created_only_for_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("not-yet");
+        assert_eq!(update_state(&base, |st| st.activation).unwrap(), 0);
+        assert!(!base.exists(), "nothing was created for an update that changed nothing");
+        update_state(&base, |st| activate(st, Some("s1".into()), None)).unwrap();
+        assert_eq!(load_state(&base).active_session.as_deref(), Some("s1"));
     }
 
     #[test]

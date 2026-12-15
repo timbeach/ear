@@ -30,7 +30,7 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
-fn shelf_dir(base: &Path) -> PathBuf {
+pub(crate) fn shelf_dir(base: &Path) -> PathBuf {
     base.join("shelf")
 }
 

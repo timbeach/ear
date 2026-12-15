@@ -50,8 +50,20 @@ fn start_session(
         session::activate(st, Some(m.id.clone()), None);
         st.active_offset = 0;
         Some(st.activation)
-    })?;
-    Ok(activation.map(|a| (m, a)))
+    });
+    match activation {
+        Ok(Some(a)) => Ok(Some((m, a))),
+        // Not started: the session was never active, so nothing refers to
+        // its folder and it goes, leaving the sessions folder as it was.
+        Ok(None) => {
+            let _ = std::fs::remove_dir_all(m.dir(base));
+            Ok(None)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(m.dir(base));
+            Err(e)
+        }
+    }
 }
 
 /// True while `id` is still the active session of the same activation.
@@ -244,10 +256,18 @@ pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
 /// in one locked update with no player call inside it. If the active item,
 /// its activation or its playlist offset changed while the player was being
 /// read, the place read belongs to something else, and nothing is written.
+/// Nothing is written either unless the player's current file belongs to
+/// the active item (the state switches before the player does, so for a
+/// moment they can disagree), or if that file cannot be read.
 pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
     let seen = session::load_state(base);
     let secs = |mpv: &Mpv| mpv.get_prop("time-pos").ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    // Read before the position, so a switch in between shows as a mismatch.
+    let playing = mpv.get_prop("path").ok().and_then(|v| v.as_str().map(real_path));
     if let Some(slug) = seen.active_shelf.clone() {
+        if playing != Some(real_path(crate::shelf::shelf_dir(base).join(format!("{slug}.ogg")))) {
+            return Ok(());
+        }
         let secs = secs(mpv);
         if secs <= 1.0 {
             return Ok(());
@@ -269,7 +289,7 @@ pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
             }
         });
     };
-    if m.engine != "kokoro" {
+    if m.engine != "kokoro" || playing.as_deref().and_then(Path::parent) != Some(real_path(m.dir(base)).as_path()) {
         return Ok(());
     }
     let pos = mpv
@@ -294,6 +314,19 @@ pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
             saved_at: session::now_epoch(),
         });
     })
+}
+
+/// `p` as the real file it names where it (or its folder) exists, so two
+/// spellings of one file compare equal.
+fn real_path(p: impl AsRef<Path>) -> std::path::PathBuf {
+    let p = p.as_ref();
+    if let Ok(real) = std::fs::canonicalize(p) {
+        return real;
+    }
+    match (p.parent().and_then(|d| std::fs::canonicalize(d).ok()), p.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => p.to_path_buf(),
+    }
 }
 
 /// Whether two states name the same active item in the same activation,
@@ -744,9 +777,15 @@ mod tests {
         assert!(run_session(dir.path(), &mpv, &mut fake, &paras, &[], "T", "t").is_err());
     }
 
+    /// The reply to a `path` request: the file the player is playing.
+    fn path_reply(path: &Path) -> String {
+        format!("{{\"error\":\"success\",\"data\":{}}}\n", serde_json::to_string(path.to_str().unwrap()).unwrap())
+    }
+
     /// Fake mpv that answers get_property with data (playlist-pos=2,
-    /// time-pos=3.5) and success for everything else.
-    fn fake_mpv_with_props(sock: &Path) {
+    /// time-pos=3.5, path=`path`) and success for everything else.
+    fn fake_mpv_with_props(sock: &Path, path: &Path) {
+        let path = path_reply(path);
         let listener = UnixListener::bind(sock).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -758,6 +797,8 @@ mod tests {
                         "{\"error\":\"success\",\"data\":2}\n"
                     } else if line.contains("time-pos") {
                         "{\"error\":\"success\",\"data\":3.5}\n"
+                    } else if line.contains("\"path\"") {
+                        &path
                     } else {
                         "{\"error\":\"success\",\"data\":null}\n"
                     };
@@ -862,7 +903,7 @@ mod tests {
     fn interrupt_saves_shelf_position() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("mpv.sock");
-        fake_mpv_with_props(&sock);
+        fake_mpv_with_props(&sock, &dir.path().join("shelf/crypto.ogg"));
         let mpv = Mpv::at(sock);
         let mut st = session::load_state(dir.path());
         st.active_shelf = Some("crypto".into());
@@ -874,13 +915,51 @@ mod tests {
     }
 
     #[test]
+    fn a_shelf_place_is_saved_only_while_the_player_plays_that_item() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("shelf")).unwrap();
+        for f in ["book.ogg", "other.ogg"] {
+            std::fs::write(dir.path().join("shelf").join(f), b"x").unwrap();
+        }
+        session::update_state(dir.path(), |st| session::activate(st, None, Some("book".into()))).unwrap();
+        // The state already names "book" but the player still plays "other".
+        let sock = dir.path().join("mpv.sock");
+        fake_mpv_with_props(&sock, &dir.path().join("shelf/other.ogg"));
+        save_position(dir.path(), &Mpv::at(sock)).unwrap();
+        assert!(session::load_state(dir.path()).shelf_resume.is_empty(), "nothing saved");
+        // The same file under another spelling counts as the item.
+        let sock = dir.path().join("mpv2.sock");
+        fake_mpv_with_props(&sock, &dir.path().join("shelf/../shelf/book.ogg"));
+        save_position(dir.path(), &Mpv::at(sock)).unwrap();
+        assert_eq!(session::load_state(dir.path()).shelf_resume["book"], 3.5);
+    }
+
+    #[test]
+    fn a_session_place_is_saved_only_while_the_player_plays_that_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunks: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let a = session::new_session(dir.path(), "A", "s", "kokoro", "v", &chunks).unwrap();
+        let b = session::new_session(dir.path(), "B", "s", "kokoro", "v", &chunks).unwrap();
+        session::update_state(dir.path(), |st| session::activate(st, Some(b.id.clone()), None)).unwrap();
+        let sock = dir.path().join("mpv.sock");
+        fake_mpv_with_props(&sock, &a.chunk_path(dir.path(), 2));
+        save_position(dir.path(), &Mpv::at(sock)).unwrap();
+        assert!(session::load_state(dir.path()).resume.is_empty(), "the player still plays A");
+        let sock = dir.path().join("mpv2.sock");
+        fake_mpv_with_props(&sock, &b.chunk_path(dir.path(), 2));
+        save_position(dir.path(), &Mpv::at(sock)).unwrap();
+        let st = session::load_state(dir.path());
+        assert_eq!((st.resume.len(), st.resume[0].session.as_str(), st.resume[0].chunk_idx), (1, b.id.as_str(), 2));
+    }
+
+    #[test]
     fn interrupt_resume_offsets_by_active_offset() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("mpv.sock");
-        fake_mpv_with_props(&sock);
-        let mpv = Mpv::at(sock);
         let chunks: Vec<String> = (0..17).map(|i| format!("p{i}")).collect();
         let m = session::new_session(dir.path(), "T", "s", "kokoro", "v", &chunks).unwrap();
+        fake_mpv_with_props(&sock, &m.chunk_path(dir.path(), 12));
+        let mpv = Mpv::at(sock);
         let mut st = session::load_state(dir.path());
         st.active_session = Some(m.id.clone());
         st.active_offset = 10; // playlist holds chunks 10..17 after a resume
@@ -897,7 +976,8 @@ mod tests {
     /// Fake mpv like `fake_mpv_with_props` that, when asked for `time-pos`,
     /// first runs `meanwhile`: something else changing the state while the
     /// player is being read.
-    fn fake_mpv_meanwhile(sock: &Path, meanwhile: impl Fn() + Send + 'static) {
+    fn fake_mpv_meanwhile(sock: &Path, path: &Path, meanwhile: impl Fn() + Send + 'static) {
+        let path = path_reply(path);
         let listener = UnixListener::bind(sock).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -910,6 +990,8 @@ mod tests {
                     } else if line.contains("time-pos") {
                         meanwhile();
                         "{\"error\":\"success\",\"data\":3.5}\n"
+                    } else if line.contains("\"path\"") {
+                        &path
                     } else {
                         "{\"error\":\"success\",\"data\":null}\n"
                     };
@@ -929,7 +1011,7 @@ mod tests {
         session::save_state(&base, &st).unwrap();
         let sock = dir.path().join("mpv.sock");
         let b2 = base.clone();
-        fake_mpv_meanwhile(&sock, move || {
+        fake_mpv_meanwhile(&sock, &base.join("shelf/old.ogg"), move || {
             let mut st = session::load_state(&b2);
             session::activate(&mut st, None, Some("new".into()));
             session::save_state(&b2, &st).unwrap();
@@ -951,7 +1033,7 @@ mod tests {
         session::save_state(&base, &st).unwrap();
         let sock = dir.path().join("mpv.sock");
         let b2 = base.clone();
-        fake_mpv_meanwhile(&sock, move || {
+        fake_mpv_meanwhile(&sock, &a.chunk_path(&base, 2), move || {
             // the same session started again: a new activation
             let mut st = session::load_state(&b2);
             let id = st.active_session.clone();
@@ -1097,8 +1179,8 @@ mod tests {
     fn resume_keeps_the_place_it_resumes_from_when_nothing_loads() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("mpv.sock");
-        fake_mpv_with_props(&sock); // the session is playing at playlist-pos 2
         let m = session_with_resume(dir.path(), &[], 1);
+        fake_mpv_with_props(&sock, &m.chunk_path(dir.path(), 2)); // playing at playlist-pos 2
         let mut st = session::load_state(dir.path());
         session::activate(&mut st, Some(m.id.clone()), None);
         session::save_state(dir.path(), &st).unwrap();
@@ -1113,10 +1195,10 @@ mod tests {
     fn unpausing_a_session_drops_its_saved_place_and_pausing_saves_it() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("mpv.sock");
-        fake_mpv_with_props(&sock);
-        let mpv = Mpv::at(sock);
         let chunks: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
         let m = session::new_session(dir.path(), "T", "s", "kokoro", "v", &chunks).unwrap();
+        fake_mpv_with_props(&sock, &m.chunk_path(dir.path(), 2));
+        let mpv = Mpv::at(sock);
         let mut st = session::load_state(dir.path());
         session::activate(&mut st, Some(m.id.clone()), None);
         st.resume.push(ResumePoint { session: "other".into(), chunk_idx: 1, secs: 0.0,
@@ -1333,6 +1415,11 @@ mod tests {
     #[test]
     fn a_fallback_start_does_nothing_once_another_item_started() {
         let dir = tempfile::tempdir().unwrap();
+        let sessions = || -> Vec<String> {
+            std::fs::read_dir(dir.path().join("sessions")).map(|rd| {
+                rd.map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+            }).unwrap_or_default()
+        };
         let stale = session::update_state(dir.path(), |st| {
             session::activate(st, None, None);
             st.activation
@@ -1342,6 +1429,7 @@ mod tests {
         let fake = FakeSynth::new();
         let started = start_session(dir.path(), &fake, &["a".into()], &[], "T", "s", Some(stale)).unwrap();
         assert!(started.is_none());
+        assert!(sessions().is_empty(), "no session left behind");
         assert_eq!(session::load_state(dir.path()).active_shelf.as_deref(), Some("book"));
         let current = session::load_state(dir.path()).activation;
         let (m, a) = start_session(dir.path(), &fake, &["a".into()], &[], "T", "s", Some(current)).unwrap().unwrap();
