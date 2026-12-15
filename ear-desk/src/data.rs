@@ -104,6 +104,8 @@ pub fn source_label(source: &str, on_shelf: bool) -> &'static str {
 #[derive(Clone, PartialEq)]
 pub struct RenderJob {
     pub slug: String,
+    /// The title from the render's session, or the slug when it cannot be read.
+    pub title: String,
     pub done: usize,
     pub total: usize,
     /// Marker exists but no worker process is alive: the render died.
@@ -135,11 +137,24 @@ pub struct ShelfItem {
     pub resume_at: u64,
 }
 
+/// A session with a saved place, as the shelf panel lists it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ResumeRow {
+    pub session: String,
+    pub title: String,
+    pub chunk_idx: usize,
+    /// Paragraphs in the session; 0 when its manifest cannot be read.
+    pub total: usize,
+    pub saved_at: u64,
+    /// The saved place itself, kept so removing it can be undone.
+    pub point: ResumePoint,
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Library {
     pub rendering: Vec<RenderJob>,
     pub shelf: Vec<ShelfItem>,
-    pub resume: Vec<ResumePoint>,
+    pub resume: Vec<ResumeRow>,
 }
 
 fn stem(p: &Path) -> String {
@@ -181,19 +196,39 @@ fn sidecar_facts(path: &Path) -> SidecarFacts {
 /// Sidecars already read, keyed by path and checked against size and
 /// modification time, so a library scan parses only files that changed.
 /// Some sidecars hold whole books, and the poller scans every second.
+/// Also keeps the paragraph count of each session with a saved place: a
+/// session's paragraphs never change once it is made.
 #[derive(Default)]
-pub struct SidecarCache(HashMap<PathBuf, (Option<(SystemTime, u64)>, SidecarFacts)>);
+pub struct SidecarCache {
+    sidecars: HashMap<PathBuf, (Option<(SystemTime, u64)>, SidecarFacts)>,
+    totals: HashMap<String, usize>,
+}
 
 impl SidecarCache {
     fn facts(&mut self, path: &Path) -> SidecarFacts {
         let stamp = std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
-        match self.0.get(path) {
+        match self.sidecars.get(path) {
             Some((seen, facts)) if stamp.is_some() && *seen == stamp => facts.clone(),
             _ => {
                 let facts = sidecar_facts(path);
-                self.0.insert(path.to_path_buf(), (stamp, facts.clone()));
+                self.sidecars.insert(path.to_path_buf(), (stamp, facts.clone()));
                 facts
             }
+        }
+    }
+
+    /// Paragraphs in session `id`, read from its manifest the first time;
+    /// 0 when the manifest cannot be read (asked again on the next scan).
+    fn total(&mut self, base: &Path, id: &str) -> usize {
+        if let Some(n) = self.totals.get(id) {
+            return *n;
+        }
+        match session::load_manifest(base, id) {
+            Ok(m) => {
+                self.totals.insert(id.to_string(), m.chunks.len());
+                m.chunks.len()
+            }
+            Err(_) => 0,
         }
     }
 }
@@ -215,15 +250,16 @@ pub fn scan_library_with(base: &Path, cache: &mut SidecarCache) -> Library {
                 Some("rendering") => {
                     let sid = std::fs::read_to_string(&p).unwrap_or_default();
                     let sid = sid.trim().to_string();
-                    let (done, total, log) = session::load_manifest(base, &sid)
+                    let (done, total, log, title) = session::load_manifest(base, &sid)
                         .map(|m| {
                             (
                                 count_wavs(&m.dir(base)),
                                 m.chunks.len(),
                                 m.dir(base).join("render.log"),
+                                Some(m.title),
                             )
                         })
-                        .unwrap_or((0, 0, PathBuf::new()));
+                        .unwrap_or((0, 0, PathBuf::new(), None));
                     let stalled = !worker_alive(&sid);
                     let error = if stalled {
                         std::fs::read_to_string(&log).ok().and_then(|t| {
@@ -232,7 +268,9 @@ pub fn scan_library_with(base: &Path, cache: &mut SidecarCache) -> Library {
                     } else {
                         None
                     };
-                    rendering.push(RenderJob { slug: stem(&p), done, total, stalled, error });
+                    let slug = stem(&p);
+                    let title = title.unwrap_or_else(|| slug.clone());
+                    rendering.push(RenderJob { slug, title, done, total, stalled, error });
                 }
                 Some("ogg") => {
                     let slug = stem(&p);
@@ -254,10 +292,23 @@ pub fn scan_library_with(base: &Path, cache: &mut SidecarCache) -> Library {
         }
     }
     // Forget sidecars of items that are gone.
-    cache.0.retain(|path, _| seen.contains(path));
+    cache.sidecars.retain(|path, _| seen.contains(path));
     rendering.sort_by(|a, b| a.slug.cmp(&b.slug));
     shelf.sort_by(|a, b| a.slug.cmp(&b.slug));
-    Library { rendering, shelf, resume: st.resume }
+    let resume: Vec<ResumeRow> = st
+        .resume
+        .into_iter()
+        .map(|point| ResumeRow {
+            session: point.session.clone(),
+            title: point.title.clone(),
+            chunk_idx: point.chunk_idx,
+            total: cache.total(base, &point.session),
+            saved_at: point.saved_at,
+            point,
+        })
+        .collect();
+    cache.totals.retain(|id, _| resume.iter().any(|r| &r.session == id));
+    Library { rendering, shelf, resume }
 }
 
 #[derive(Clone)]
@@ -394,7 +445,11 @@ mod tests {
         assert_eq!(lib.rendering.len(), 1);
         assert_eq!(lib.rendering[0].done, 1);
         assert_eq!(lib.rendering[0].total, 4);
+        assert_eq!(lib.rendering[0].title, "Cooking");
         assert_eq!(lib.resume.len(), 1);
+        assert_eq!(lib.resume[0].total, 4, "the session's paragraph count");
+        assert_eq!(lib.resume[0].chunk_idx, 1);
+        assert_eq!(lib.resume[0].point.session, m.id);
     }
 
     #[test]
@@ -452,7 +507,7 @@ mod tests {
         assert_eq!(scan_library_with(base, &mut cache).shelf[0].title, "Second");
         std::fs::remove_file(base.join("shelf/a.ogg")).unwrap();
         assert!(scan_library_with(base, &mut cache).shelf.is_empty());
-        assert!(cache.0.is_empty());
+        assert!(cache.sidecars.is_empty());
     }
 
     #[test]

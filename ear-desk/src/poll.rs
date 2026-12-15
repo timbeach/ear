@@ -464,7 +464,7 @@ mod tests {
     #[test]
     fn renders_finished_once_and_not_for_stalled_renders() {
         use crate::data::{RenderJob, ShelfItem};
-        let job = |slug: &str, stalled: bool| RenderJob { slug: slug.into(), done: 1, total: 2, stalled, error: None };
+        let job = |slug: &str, stalled: bool| RenderJob { slug: slug.into(), title: slug.into(), done: 1, total: 2, stalled, error: None };
         let item = |slug: &str, title: &str| ShelfItem {
             slug: slug.into(), title: title.into(), resume_secs: None, has_sidecar: true,
             duration: None, created_at: 0, resume_at: 0,

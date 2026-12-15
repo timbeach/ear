@@ -3,11 +3,13 @@ mod data;
 mod follow;
 mod icons;
 mod notices;
+mod pending;
 mod picker;
 mod player;
 mod poll;
 mod prefs;
 mod reader;
+mod shelf_panel;
 mod theme;
 
 use composer::{Composer, ComposerEvent, Payload};
