@@ -59,21 +59,54 @@ fn real_socket_candidates() -> Vec<PathBuf> {
     v
 }
 
-/// Whether `p` names the same socket as `real`: the same file when the real
-/// one exists (canonical paths, then device and inode), otherwise the same
-/// spelling, or the same file name in the same real folder.
+/// Whether `p` names the same socket as `real`: the same file when both
+/// exist (canonical paths, then device and inode); otherwise the same path
+/// once `.` and `..` are taken out and the part that exists is resolved, so a
+/// spelling through a folder that does not exist yet is caught too.
 fn same_socket(p: &Path, real: &Path) -> bool {
     if let (Ok(a), Ok(b)) = (p.canonicalize(), real.canonicalize()) {
         return a == b;
     }
-    if let Ok(rm) = std::fs::metadata(real) {
-        return std::fs::metadata(p).is_ok_and(|pm| pm.dev() == rm.dev() && pm.ino() == rm.ino());
+    if let (Ok(pm), Ok(rm)) = (std::fs::metadata(p), std::fs::metadata(real)) {
+        return pm.dev() == rm.dev() && pm.ino() == rm.ino();
     }
-    if p == real {
-        return true;
+    p == real || resolved(p) == resolved(real)
+}
+
+/// `p` made absolute with `.` and `..` taken out by spelling, then with its
+/// longest existing ancestor replaced by that ancestor's canonical path.
+/// Touches nothing on disk.
+fn resolved(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    let mut clean = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
     }
-    let folder = |x: &Path| x.parent().and_then(|d| d.canonicalize().ok());
-    p.file_name() == real.file_name() && folder(p).is_some() && folder(p) == folder(real)
+    let mut rest = Vec::new();
+    let mut head = clean.as_path();
+    loop {
+        if let Ok(canon) = head.canonicalize() {
+            return rest.iter().rev().fold(canon, |acc, part| acc.join(part));
+        }
+        match (head.parent(), head.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                head = parent;
+            }
+            _ => return clean,
+        }
+    }
 }
 
 /// Whether `p` is (or would be) the owner's real player socket.
@@ -371,5 +404,31 @@ pub(crate) mod tests {
         let e = Mpv::at(std::env::temp_dir().join("ear/mpv.sock")).stop().err().unwrap();
         assert!(e.to_string().contains("tests never touch the real player"), "{e}");
         assert!(Mpv::spawn_at(Mpv::socket_path()).is_err());
+    }
+
+    #[test]
+    fn a_path_through_a_missing_folder_to_the_real_socket_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("ear/mpv.sock");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        let sneaky = dir.path().join("ear/x/../mpv.sock");
+        assert!(same_socket(&sneaky, &real), "before the real socket exists");
+        let _rx = fake_mpv(&real);
+        assert!(same_socket(&sneaky, &real), "once the real socket exists");
+        assert!(!same_socket(&dir.path().join("ear/x/../other.sock"), &real));
+        assert!(!dir.path().join("ear/x").exists(), "no folder created");
+
+        // The same spelling under the real socket's own folder. Checked first
+        // without side effects, so spawn_at is only reached if it is refused.
+        let folder = Mpv::socket_path().parent().unwrap().to_path_buf();
+        let missing = folder.join("no-such-folder-from-a-test");
+        assert!(!missing.exists());
+        let sneaky = missing.join("../mpv.sock");
+        assert!(is_real_socket(&sneaky));
+        let e = Mpv::spawn_at(sneaky.clone()).err().expect("refused");
+        assert!(e.to_string().contains("tests never touch the real player"), "{e}");
+        assert!(Mpv::connect_or_spawn_at(sneaky.clone()).is_err());
+        assert!(Mpv::at(sneaky).stop().is_err());
+        assert!(!missing.exists(), "no folder created");
     }
 }

@@ -115,7 +115,18 @@ fn ingest_all(srcs: &[Source]) -> Result<Vec<ingest::Ingested>> {
     Ok(ings)
 }
 
+/// The line to print at startup when this binary was built with the engine's
+/// `forbid-real-player` feature (a test build), which cannot reach a player.
+fn test_build_warning() -> Option<&'static str> {
+    ear::mpv::BUILT_TO_FORBID_REAL_PLAYER.then_some(
+        "ear-cli: this build was made for tests and cannot reach a player. Rebuild with: cargo build --release --workspace",
+    )
+}
+
 fn main() -> Result<()> {
+    if let Some(w) = test_build_warning() {
+        eprintln!("{w}");
+    }
     let cli = Cli::parse();
     let cfg = config::load();
     let base = config::data_dir();
@@ -217,6 +228,15 @@ mod tests {
         let e = ear::mpv::Mpv::connect().err().expect("connect must refuse");
         assert!(e.to_string().contains("tests never touch the real player"), "{e}");
         assert!(ear::mpv::Mpv::connect_or_spawn().is_err());
+    }
+
+    #[test]
+    fn a_test_build_says_so_at_startup() {
+        no_real_player();
+        assert_eq!(
+            test_build_warning(),
+            Some("ear-cli: this build was made for tests and cannot reach a player. Rebuild with: cargo build --release --workspace")
+        );
     }
 
     #[test]

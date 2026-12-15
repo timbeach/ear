@@ -243,6 +243,9 @@ focus_desk() {
 }
 
 cmd_cli() {
+  # A cargo test since start may have left a test build here, which cannot
+  # play; a normal build puts the real one back (a no-op when fresh).
+  (cd "$ROOT" && cargo build --quiet --workspace)
   [ -x "$ROOT/target/debug/ear-cli" ] || die "build first (start does it)"
   sbx "$ROOT/target/debug/ear-cli" "$@"
 }

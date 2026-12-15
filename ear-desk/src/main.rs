@@ -29,7 +29,20 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// What a build made with the engine's `forbid-real-player` feature (a test
+/// build, which cannot play) says at startup: a line for stderr and the
+/// words of the notice shown in the window.
+fn test_build_warning() -> Option<(&'static str, &'static str)> {
+    ear::mpv::BUILT_TO_FORBID_REAL_PLAYER.then_some((
+        "ear: this build was made for tests and cannot reach a player. Rebuild with: cargo build --release --workspace",
+        "This build was made for tests and cannot play. Rebuild it to listen.",
+    ))
+}
+
 fn main() -> eframe::Result {
+    if let Some((line, _)) = test_build_warning() {
+        eprintln!("{line}");
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 750.0]),
         // Preferences and egui memory (zoom, panel widths) live beside config.toml.
@@ -125,6 +138,10 @@ impl Desk {
         }
         let framelog = std::env::var_os("EAR_DESK_FRAMELOG").map(|_| Instant::now());
         let poller = Poller::spawn(base.clone(), ctx.clone(), framelog.is_some());
+        let mut notices = Notices::default();
+        if let Some((_, words)) = test_build_warning() {
+            notices.push(Notice::error(words));
+        }
         Desk {
             world: poller.world(),
             poller,
@@ -136,7 +153,7 @@ impl Desk {
             picking: false,
             sheet_before_pick: false,
             listens: 0,
-            notices: Notices::default(),
+            notices,
             notice_clock: None,
             shelf: shelf_panel::ShelfState::default(),
             removal: pending::Removal::default(),
@@ -1272,6 +1289,18 @@ mod tests {
 
     fn key(k: Key, repeat: bool) -> Event {
         Event::Key { key: k, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn a_test_build_says_so_at_startup() {
+        crate::testing::no_real_player();
+        assert_eq!(
+            test_build_warning(),
+            Some((
+                "ear: this build was made for tests and cannot reach a player. Rebuild with: cargo build --release --workspace",
+                "This build was made for tests and cannot play. Rebuild it to listen.",
+            ))
+        );
     }
 
     #[test]
