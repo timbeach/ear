@@ -886,7 +886,7 @@ impl Desk {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
         });
         let picker_open = picker::is_open(&self.file_dialog);
-        if !dropped.is_empty() && picker::drop_to(picker_open, door) != picker::DropTo::Picker {
+        if !dropped.is_empty() && picker::drop_stages(picker_open) {
             self.stage_files(dropped);
         }
 

@@ -19,8 +19,10 @@ const MIN: Vec2 = Vec2::new(420.0, 360.0);
 const MARGIN: f32 = 32.0;
 /// The picker's corners, as round as the composer sheet's.
 const RADIUS: u8 = 14;
-/// The least height of a row in the file list, as for every other control.
-const ROW_H: f32 = 36.0;
+/// The height of the picker's buttons. Choose, the primary action, needs
+/// 44, and the release sizes Choose, Cancel, the rows, Up and the path
+/// segments from the same two style values, so all of them get it.
+const CONTROL_H: f32 = 44.0;
 /// The title bar's close button is this wide and tall, so it is easy to hit.
 const CLOSE_SIZE: f32 = 24.0;
 
@@ -47,23 +49,11 @@ pub fn sheet_size(window: Vec2) -> Vec2 {
     Vec2::new(fit(window.x, MIN.x, MAX.x), fit(window.y, MIN.y, MAX.y))
 }
 
-/// What receives files dropped on the window.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum DropTo {
-    /// The open picker shows the dropped file's folder with the file selected.
-    Picker,
-    /// The front door's box, with nothing loaded.
-    Door,
-    /// The composer sheet over the reader.
-    Sheet,
-}
-
-pub fn drop_to(picker_open: bool, door: bool) -> DropTo {
-    match (picker_open, door) {
-        (true, _) => DropTo::Picker,
-        (false, true) => DropTo::Door,
-        (false, false) => DropTo::Sheet,
-    }
+/// Whether files dropped on the window go in the composer's box. While the
+/// picker is open it takes them itself: it opens the dropped file's folder
+/// with the file selected.
+pub fn drop_stages(picker_open: bool) -> bool {
+    !picker_open
 }
 
 /// The folder to remember after a pick: the first chosen file's.
@@ -126,6 +116,8 @@ pub fn new_dialog() -> FileDialog {
         // Its menu holds Reload (F5 still works), hidden files and system
         // files; the button for it would not fit beside the folder path.
         show_menu_button: false,
+        // The bar keeps room for Reload when this is on, even with no menu.
+        show_reload_button: false,
         show_working_directory_button: false,
         show_pinned_folders: false,
         show_devices: false,
@@ -138,9 +130,9 @@ pub fn new_dialog() -> FileDialog {
 }
 
 /// Opens the picker in `initial_dir`, with the folders used lately under
-/// Recent. One file is chosen at a time: in this release a double click
-/// does not choose while several may be chosen (the list it checks is
-/// moved out while the list is drawn), and a double click must choose.
+/// Recent, to choose one file. Choosing several is left off: in that mode
+/// this release ignores a double click on a file, and a double click must
+/// choose.
 pub fn open(d: &mut FileDialog, prefs: &Prefs, home: Option<&Path>) {
     let cfg = d.config_mut();
     cfg.initial_directory = initial_dir(prefs, home, &|p| p.is_dir());
@@ -189,12 +181,13 @@ pub fn show(d: &mut FileDialog, ctx: &egui::Context, t: &Tokens) {
         .is_some_and(|pos| ctx.layer_id_at(pos) == Some(backdrop));
 
     // The picker draws with the desk's style, changed for this pass only:
-    // rounder corners, a larger close button, and button padding raised
-    // until a row (a line of body text and the padding above and below it)
-    // reaches ROW_H.
+    // rounder corners, a larger close button and taller buttons. Buttons
+    // are at least `interact_size.y` tall; Up and the path segments are
+    // sized from a line of body text and `button_padding.y` above and below
+    // it, so the padding is raised to match and they line up.
     let saved = ctx.global_style();
     let body = ctx.fonts_mut(|f| f.row_height(&TextStyle::Body.resolve(&saved)));
-    let pad_y = ((ROW_H - body) / 2.0).ceil().max(saved.spacing.button_padding.y);
+    let pad_y = ((CONTROL_H - body) / 2.0).ceil().max(saved.spacing.button_padding.y);
     ctx.global_style_mut(|s| {
         // The release draws the chosen file's name in the selection fill
         // colour on the panel, which the desk keeps faint. Here the chosen
@@ -204,6 +197,7 @@ pub fn show(d: &mut FileDialog, ctx: &egui::Context, t: &Tokens) {
         s.visuals.selection.stroke = Stroke::new(s.visuals.selection.stroke.width, t.on_accent);
         s.visuals.window_corner_radius = CornerRadius::same(RADIUS);
         s.spacing.icon_width = CLOSE_SIZE;
+        s.spacing.interact_size.y = CONTROL_H;
         s.spacing.button_padding.y = pad_y;
     });
     d.update(ctx);
@@ -266,11 +260,9 @@ mod tests {
     }
 
     #[test]
-    fn drops_go_to_what_is_showing() {
-        assert_eq!(drop_to(true, true), DropTo::Picker);
-        assert_eq!(drop_to(true, false), DropTo::Picker);
-        assert_eq!(drop_to(false, true), DropTo::Door);
-        assert_eq!(drop_to(false, false), DropTo::Sheet);
+    fn drops_go_in_the_box_unless_the_picker_is_open() {
+        assert!(drop_stages(false), "with the picker closed, a drop goes in the box");
+        assert!(!drop_stages(true), "the open picker takes a drop itself");
     }
 
     #[test]
