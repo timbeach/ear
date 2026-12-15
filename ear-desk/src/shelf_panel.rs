@@ -802,7 +802,7 @@ mod tests {
             times: vec![(0.0, 300.0), (300.0, 600.0)], kinds: Vec::new(), chars: vec![3, 3],
             durations: vec![Some(300.0), Some(300.0)], total_secs: Some(600.0), source: String::new(),
         };
-        World { snap, lib, doc: Some(Arc::new(doc)), current: Some(0), phase: Phase::Playing }
+        World { snap, lib, doc: Some(Arc::new(doc)), current: Some(0), phase: Phase::Playing, voices_ok: true }
     }
 
     #[test]

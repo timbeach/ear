@@ -1039,7 +1039,7 @@ pub fn show_no_text(ui: &mut egui::Ui, title: &str, frac: f32, t: &Tokens, prefs
 }
 
 /// A ring with a turning accent arc, the size of `rect`. Still with Motion Off.
-fn spinner(ui: &egui::Ui, rect: Rect, t: &Tokens, motion: Motion) {
+pub(crate) fn spinner(ui: &egui::Ui, rect: Rect, t: &Tokens, motion: Motion) {
     let painter: &Painter = ui.painter();
     let c = rect.center();
     let r = rect.width() / 2.0 - SPIN_W / 2.0;
@@ -1189,6 +1189,7 @@ mod tests {
                 doc: Some(Arc::clone(d)),
                 current: cur,
                 phase,
+                voices_ok: true,
             };
             let tokens = Tokens::of(crate::theme::Look::Night);
             let prefs = Prefs::default();

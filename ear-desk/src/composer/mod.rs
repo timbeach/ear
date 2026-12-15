@@ -164,6 +164,52 @@ pub enum ComposerEvent {
     PickFile,
     Close,
     ContinueLast,
+    /// The voices card's button: download the voices.
+    DownloadVoices,
+}
+
+/// Where downloading the voices stands, as the front door's card shows it.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum Setup {
+    #[default]
+    Needed,
+    Running,
+    /// It ended without voices; the words behind it, for Details.
+    Failed(String),
+}
+
+/// What happened to the download of the voices.
+#[derive(Clone, PartialEq, Debug)]
+pub enum SetupEvent {
+    /// Download voices or Try again was pressed.
+    Pressed,
+    /// `ear-cli setup` exited cleanly; `speaks` when an engine can speak now.
+    Succeeded { speaks: bool },
+    /// It exited with an error, having printed this on stderr.
+    Exited(String),
+    /// It could not be started at all.
+    NotLaunched,
+}
+
+/// What follows `s` after `ev`. A success with a voice that speaks stays
+/// Running: the card goes as soon as the poller sees the voices.
+pub fn setup_after(s: &Setup, ev: SetupEvent) -> Setup {
+    match ev {
+        SetupEvent::Pressed => Setup::Running,
+        SetupEvent::Succeeded { speaks: true } => s.clone(),
+        SetupEvent::Succeeded { speaks: false } => {
+            Setup::Failed("Setup finished, but no voice can speak yet.".into())
+        }
+        SetupEvent::Exited(stderr) => Setup::Failed(
+            stderr
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .unwrap_or("Setup stopped without saying why.")
+                .to_string(),
+        ),
+        SetupEvent::NotLaunched => Setup::Failed("ear-cli may be missing".into()),
+    }
 }
 
 /// Where the composer puts keyboard focus when it is next drawn.
@@ -369,6 +415,34 @@ mod tests {
         c.stage(vec![PathBuf::from("/x/b.md")]);
         assert!(!c.restore(&Payload::Text("older".into())));
         assert_eq!(c.staged, vec![PathBuf::from("/x/b.md")]);
+    }
+
+    #[test]
+    fn setup_goes_from_needed_to_running_to_failed_and_back() {
+        use Setup::*;
+        // pressing the button starts it, from the start and after a failure
+        assert_eq!(setup_after(&Needed, SetupEvent::Pressed), Running);
+        assert_eq!(setup_after(&Failed("x".into()), SetupEvent::Pressed), Running);
+        // a second press while it runs changes nothing
+        assert_eq!(setup_after(&Running, SetupEvent::Pressed), Running);
+        // a success with a voice that speaks stays Running until the card goes
+        assert_eq!(setup_after(&Running, SetupEvent::Succeeded { speaks: true }), Running);
+        // a success that left no voice able to speak is a failure
+        assert_eq!(
+            setup_after(&Running, SetupEvent::Succeeded { speaks: false }),
+            Failed("Setup finished, but no voice can speak yet.".into())
+        );
+        // a non-zero exit keeps the last line it printed
+        assert_eq!(
+            setup_after(&Running, SetupEvent::Exited("downloading\nerror: connection refused\n\n".into())),
+            Failed("error: connection refused".into())
+        );
+        assert_eq!(
+            setup_after(&Running, SetupEvent::Exited("  \n".into())),
+            Failed("Setup stopped without saying why.".into())
+        );
+        // it could not be started at all
+        assert_eq!(setup_after(&Running, SetupEvent::NotLaunched), Failed("ear-cli may be missing".into()));
     }
 
     #[test]

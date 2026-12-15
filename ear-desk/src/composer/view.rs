@@ -1,8 +1,8 @@
 //! The composer's views: the front door, the sheet and the New button.
 
-use super::{detected_label, enter_does, Composer, ComposerEvent, Detected, EnterDoes, Focus};
+use super::{detected_label, enter_does, Composer, ComposerEvent, Detected, EnterDoes, Focus, Setup};
 use crate::icons;
-use crate::prefs::Prefs;
+use crate::prefs::{Motion, Prefs};
 use crate::theme::{Tokens, BOLD};
 use eframe::egui::{
     self, text::LayoutJob, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame,
@@ -63,6 +63,12 @@ const CARD_RADIUS: u8 = 12;
 const ROUND: f32 = 44.0;
 const CARD_TITLE_PT: f32 = 17.0;
 const CARD_META_PT: f32 = 14.0;
+/// The voices card: its words, the gap after its icon, the gap above its
+/// button, and the space between it and the heading.
+const VOICES_PT: f32 = 16.0;
+const VOICES_ICON_GAP: f32 = 12.0;
+const VOICES_BTN_TOP: f32 = 14.0;
+const VOICES_BELOW: f32 = 28.0;
 
 const SHEET_W: f32 = 640.0;
 const SHEET_TOP: f32 = 70.0;
@@ -86,6 +92,9 @@ const DISABLED: f32 = 0.38;
 const HINT: &str = "Paste or type here. Text, a link, or a file.";
 const NEEDS_SOMETHING: &str = "Paste or type something first.";
 const NEEDS_VOICES: &str = "Download the voices first.";
+const VOICES_NEEDED: &str = "ear needs its voices before it can talk.";
+const VOICES_RUNNING: &str = "Downloading voices. About 400 MB, so give it a few minutes.";
+const VOICES_FAILED: &str = "The voices didn't install. Check your connection and try again.";
 
 /// The box's id, the same in the front door and the sheet.
 pub fn box_id() -> Id {
@@ -530,16 +539,17 @@ fn chip(ui: &mut egui::Ui, rect: Rect, label: &str, c: &Composer, t: &Tokens) {
     }
 }
 
-/// The front door: the heading, the box, the actions and, when there is
-/// one, the most recent item to pick up again. `last` is its title and the
-/// line saying where it stopped.
+/// The front door: the voices card while voices are missing, the heading,
+/// the box, the actions and, when there is one, the most recent item to
+/// pick up again. `last` is its title and the line saying where it stopped.
 pub fn show_front_door(
     ui: &mut egui::Ui,
     c: &mut Composer,
     last: Option<(&str, &str)>,
     voices_ok: bool,
+    setup: &Setup,
     t: &Tokens,
-    _prefs: &Prefs,
+    prefs: &Prefs,
 ) -> Option<ComposerEvent> {
     ScrollArea::vertical()
         .id_salt("front_door")
@@ -552,6 +562,10 @@ pub fn show_front_door(
             ui.scope_builder(UiBuilder::new().max_rect(col).layout(Layout::top_down(Align::Min)), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.add_space(DOOR_TOP);
+                let download = !voices_ok && voices_card(ui, setup, t, prefs);
+                if !voices_ok {
+                    ui.add_space(VOICES_BELOW);
+                }
                 ui.add(
                     egui::Label::new(
                         RichText::new("What would you like to hear?").font(bold(HEADING_PT)).color(t.text),
@@ -572,11 +586,84 @@ pub fn show_front_door(
                     }
                 }
                 ui.add_space(DOOR_BOTTOM);
+                if download {
+                    event = Some(ComposerEvent::DownloadVoices);
+                }
                 event
             })
             .inner
         })
         .inner
+}
+
+/// The card saying the voices are missing, with the button that downloads
+/// them, as wide as `ui`. True when its button was pressed.
+pub fn voices_card(ui: &mut egui::Ui, s: &Setup, t: &Tokens, prefs: &Prefs) -> bool {
+    let w = ui.available_width();
+    let (say, ink) = match s {
+        Setup::Needed => (VOICES_NEEDED, t.text),
+        Setup::Running => (VOICES_RUNNING, t.text),
+        Setup::Failed(_) => (VOICES_FAILED, t.danger),
+    };
+    let btn = match s {
+        Setup::Needed => Some(Btn {
+            kind: Kind::Primary,
+            label: "Download voices (about 400 MB)",
+            icon: None,
+            key: None,
+            hover: "Downloads the voices ear speaks with.",
+            enabled: true,
+        }),
+        Setup::Failed(_) => Some(Btn {
+            kind: Kind::Primary,
+            label: "Try again",
+            icon: None,
+            key: None,
+            hover: "Download the voices again, about 400 MB.",
+            enabled: true,
+        }),
+        Setup::Running => None,
+    };
+    // The words keep their place whether or not an icon sits beside them.
+    let text_left = CARD_PAD_X + ICON + VOICES_ICON_GAP;
+    let text_w = (w - text_left - CARD_PAD_X).max(0.0);
+    let words = ui.painter().layout(say.to_string(), regular(VOICES_PT), ink, text_w);
+    let first_row = words.rows.first().map_or(ICON, |r| r.rect().height());
+    let btn_part = if btn.is_some() { VOICES_BTN_TOP + BTN_H } else { 0.0 };
+    let h = (2.0 * CARD_PAD_Y + words.size().y.max(ICON) + btn_part).ceil();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, say));
+    let radius = CornerRadius::same(CARD_RADIUS);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, t.raised);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, t.edge), StrokeKind::Inside);
+
+    let top = rect.top() + CARD_PAD_Y;
+    let mark = Rect::from_center_size(
+        Pos2::new(rect.left() + CARD_PAD_X + ICON / 2.0, (top + first_row / 2.0).round()),
+        Vec2::splat(ICON),
+    );
+    match s {
+        Setup::Needed => icons::warning(painter, mark, t.text2),
+        Setup::Failed(_) => icons::warning(painter, mark, t.danger),
+        // With Motion Off the words say it on their own.
+        Setup::Running if prefs.motion != Motion::Off => crate::reader::spinner(ui, mark, t, prefs.motion),
+        Setup::Running => {}
+    }
+    let text_rect = Rect::from_min_size(Pos2::new(rect.left() + text_left, top), words.size());
+    ui.painter().galley(text_rect.min, words, ink);
+    if let Setup::Failed(detail) = s {
+        ui.interact(text_rect, ui.scope_id().with("voices_details"), Sense::hover()).on_hover_ui(|ui| {
+            ui.set_max_width(480.0);
+            ui.label(RichText::new("Details").font(bold(14.0)).color(t.text));
+            ui.label(RichText::new(detail).font(regular(14.0)).color(t.text2));
+            ui.label(RichText::new("Or run: ear-cli setup").font(regular(14.0)).color(t.text2));
+        });
+    }
+    let Some(b) = btn else { return false };
+    let bw = btn_width(ui, &b).min(text_w);
+    let at = Pos2::new(rect.left() + text_left, rect.bottom() - CARD_PAD_Y - BTN_H);
+    button(ui, Rect::from_min_size(at, Vec2::new(bw, BTN_H)), ui.scope_id().with("voices_button"), &b, t)
 }
 
 /// The card for the most recent Continue item. True when pressed.

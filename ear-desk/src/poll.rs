@@ -165,6 +165,8 @@ pub struct World {
     pub doc: Option<Arc<ReaderDoc>>,
     pub current: Option<usize>,
     pub phase: Phase,
+    /// An engine can really speak: a program and a voice model are both there.
+    pub voices_ok: bool,
 }
 
 /// True when anything a view draws differs between two worlds.
@@ -180,6 +182,7 @@ pub fn worth_a_repaint(a: &World, b: &World) -> bool {
         _ => false,
     };
     a.phase != b.phase
+        || a.voices_ok != b.voices_ok
         || a.current != b.current
         || doc_key(a) != doc_key(b)
         || sa.mpv_up != sb.mpv_up
@@ -225,6 +228,17 @@ fn without_place(lib: &Library, d: &ReaderDoc) -> Library {
 /// The library is read at most this often.
 const LIBRARY_EVERY: Duration = Duration::from_secs(1);
 
+/// Voices are looked for at most this often, while they are missing.
+const VOICES_EVERY: Duration = Duration::from_secs(1);
+
+/// Whether to look for the voices now: only while they are missing, never
+/// while the download runs (half a download can look like voices), and at
+/// most once a second, since looking reads the config and starts a shell.
+/// `since_last` is `None` before the first look.
+pub fn voices_check_due(voices_ok: bool, setup_running: bool, since_last: Option<Duration>) -> bool {
+    !voices_ok && !setup_running && since_last.is_none_or(|d| d >= VOICES_EVERY)
+}
+
 struct Wake {
     nudged: bool,
     stop: bool,
@@ -234,6 +248,8 @@ struct Shared {
     world: Mutex<Arc<World>>,
     /// A listen the desk started is under way.
     listen_in_flight: AtomicBool,
+    /// The desk is downloading the voices: do not look for them meanwhile.
+    setup_running: AtomicBool,
     /// The desk is closing: write nothing more to the state.
     writes_off: AtomicBool,
     wake: Mutex<Wake>,
@@ -273,6 +289,7 @@ impl Poller {
         let shared = Arc::new(Shared {
             world: Mutex::new(Arc::new(first)),
             listen_in_flight: AtomicBool::new(false),
+            setup_running: AtomicBool::new(false),
             writes_off: AtomicBool::new(false),
             wake: Mutex::new(Wake { nudged: false, stop: false }),
             cv: Condvar::new(),
@@ -297,6 +314,12 @@ impl Poller {
     /// so an active session with nothing loaded yet reads as getting ready.
     pub fn set_listen_in_flight(&self, on: bool) {
         self.shared.listen_in_flight.store(on, Ordering::Relaxed);
+    }
+
+    /// Tells the poller the voices are being downloaded (or no longer are).
+    /// Call `nudge` after it ends, so the voices are looked for at once.
+    pub fn set_setup_running(&self, on: bool) {
+        self.shared.setup_running.store(on, Ordering::Relaxed);
     }
 
     /// From now on the poller saves no place and marks nothing finished.
@@ -373,6 +396,7 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
             }
         }
         let started = Instant::now();
+        looker.setup_running = shared.setup_running.load(Ordering::Relaxed);
         let next = looker.look(&prev, shared.listen_in_flight.load(Ordering::Relaxed));
         // Once the desk is closing, the poller writes nothing more: closing
         // stops the player and clears the active item itself.
@@ -429,6 +453,7 @@ impl World {
             doc: None,
             current: None,
             phase: Phase::Nothing,
+            voices_ok: false,
         }
     }
 }
@@ -457,6 +482,13 @@ struct Looker {
     key: Option<String>,
     /// When the active session's recorded durations last grew.
     grew_at: Option<Instant>,
+    /// An engine could speak at the last look for voices; once it can, the
+    /// poller stops looking.
+    voices_ok: bool,
+    /// When voices were last looked for.
+    voices_checked: Option<Instant>,
+    /// The desk is downloading the voices.
+    setup_running: bool,
 }
 
 impl Looker {
@@ -469,6 +501,9 @@ impl Looker {
             manifest: None,
             key: None,
             grew_at: None,
+            voices_ok: false,
+            voices_checked: None,
+            setup_running: false,
         }
     }
 
@@ -573,7 +608,12 @@ impl Looker {
             },
         ));
 
-        World { snap, lib, doc, current, phase }
+        if voices_check_due(self.voices_ok, self.setup_running, self.voices_checked.map(|t| t.elapsed())) {
+            self.voices_checked = Some(Instant::now());
+            self.voices_ok = ear::engine::engine_available(&base);
+        }
+
+        World { snap, lib, doc, current, phase, voices_ok: self.voices_ok }
     }
 
     /// Loads the active item's document; for a session, keeps its manifest.
@@ -885,7 +925,28 @@ mod tests {
     }
 
     fn world(doc: Option<Arc<ReaderDoc>>, phase: Phase, state: ear::session::State) -> World {
-        World { snap: Snapshot::player_down(state), lib: Library::default(), doc, current: None, phase }
+        World { snap: Snapshot::player_down(state), lib: Library::default(), doc, current: None, phase, voices_ok: false }
+    }
+
+    #[test]
+    fn voices_are_looked_for_once_a_second_until_found() {
+        let s = |n: u64| Some(Duration::from_millis(n));
+        // never looked: look now
+        assert!(voices_check_due(false, false, None));
+        assert!(!voices_check_due(false, false, s(999)));
+        assert!(voices_check_due(false, false, s(1000)));
+        // found: never again
+        assert!(!voices_check_due(true, false, None));
+        assert!(!voices_check_due(true, false, s(60_000)));
+        // not while the download runs: half a download can look like voices
+        assert!(!voices_check_due(false, true, s(60_000)));
+    }
+
+    #[test]
+    fn voices_found_is_worth_a_repaint() {
+        let a = world(None, Phase::Nothing, ear::session::State::default());
+        let b = World { voices_ok: true, ..world(None, Phase::Nothing, ear::session::State::default()) };
+        assert!(worth_a_repaint(&a, &b));
     }
 
     #[test]

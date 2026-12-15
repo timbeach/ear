@@ -14,7 +14,7 @@ mod theme;
 #[cfg(test)]
 mod testing;
 
-use composer::{Composer, ComposerEvent, Payload};
+use composer::{setup_after, Composer, ComposerEvent, Payload, Setup, SetupEvent};
 use ear::config::{self, Config};
 use ear::mpv::Mpv;
 use notices::{plain_error, plain_error_at, Notice, NoticeAction, NoticeId, Notices};
@@ -77,7 +77,6 @@ struct Desk {
     reader: reader::ReaderState,
     /// Wakes the window when a background job reports back.
     ctx: egui::Context,
-    last_setup_check: Instant,
     /// The one box for text, a link or a file: the front door, or a sheet.
     composer: Composer,
     /// The front door showed last frame, so the box already had its chance at focus.
@@ -115,8 +114,11 @@ struct Desk {
     /// reported back, or `None` while it has not. Another Try again for one
     /// of them is ignored until the shelf shows it running again.
     respawning: HashMap<String, Option<Instant>>,
-    setup_ok: bool,
-    setup_running: bool,
+    /// Where downloading the voices stands, for the front door's card.
+    setup: Setup,
+    /// The voices are missing and something was loaded, so there was no
+    /// front door for the card: the notice saying so was shown, once.
+    voices_notice_shown: bool,
     file_dialog: egui_file_dialog::FileDialog,
     bg_tx: mpsc::Sender<Report>,
     bg_rx: mpsc::Receiver<Report>,
@@ -156,7 +158,6 @@ impl Desk {
             poller,
             reader: reader::ReaderState::default(),
             ctx,
-            last_setup_check: Instant::now(),
             composer: Composer::default(),
             door_shown: false,
             picking: false,
@@ -172,8 +173,8 @@ impl Desk {
             saved_from_end: None,
             saving_from_end: None,
             respawning: HashMap::new(),
-            setup_ok: ear::engine::engine_available(&base),
-            setup_running: false,
+            setup: Setup::Needed,
+            voices_notice_shown: false,
             file_dialog: picker::new_dialog(),
             cfg: config::load(),
             bg_tx,
@@ -426,7 +427,24 @@ impl Desk {
             for text in poll::renders_finished(&self.world.lib, &world.lib) {
                 self.notices.push(Notice::info(text));
             }
+            if world.voices_ok && !self.world.voices_ok {
+                self.setup = Setup::Needed;
+                self.notices.push(Notice::info(VOICES_READY));
+            }
             self.world = world;
+        }
+        // With something loaded there is no front door for the voices card:
+        // say it once in a notice instead.
+        if !self.world.voices_ok
+            && self.world.phase != Phase::Nothing
+            && self.setup != Setup::Running
+            && !self.voices_notice_shown
+        {
+            self.voices_notice_shown = true;
+            self.notices.push(Notice {
+                action: Some(NoticeAction::DownloadVoices),
+                ..Notice::error("ear needs its voices before it can talk.")
+            });
         }
         // A restarted render is let go once the shelf shows it running (or
         // gone), or a few seconds after it started if it stopped again at once.
@@ -438,24 +456,9 @@ impl Desk {
                 Some(at) => stalled && at.elapsed() < RESPAWN_GRACE,
             }
         });
-        if !self.setup_ok && !self.setup_running {
-            // catches the user running ear-cli setup in a terminal instead;
-            // at most once a second, and only while voices are missing
-            if self.last_setup_check.elapsed() >= Duration::from_secs(1) {
-                self.setup_ok = ear::engine::engine_available(&self.base);
-                self.last_setup_check = Instant::now();
-            }
-            if !self.setup_ok {
-                self.ctx.request_repaint_after(Duration::from_secs(1));
-            }
-        }
         while let Ok(report) = self.bg_rx.try_recv() {
             match report {
-                Report::Setup(result) => {
-                    self.setup_running = false;
-                    self.setup_ok = ear::engine::engine_available(&self.base);
-                    self.notify(setup_notice(result), None);
-                }
+                Report::Setup(ev) => self.setup_ended(ev),
                 Report::Removed(Ok(p)) => self.removed(p),
                 Report::Removed(Err(raw)) => {
                     self.removal.failed();
@@ -964,6 +967,7 @@ impl Desk {
             ComposerEvent::Paste => self.read_clipboard(),
             ComposerEvent::PickFile => self.pick_file(),
             ComposerEvent::Close => self.close_sheet(),
+            ComposerEvent::DownloadVoices => self.start_setup(),
             ComposerEvent::ContinueLast => match last_continue(&self.world, self.removal.hidden().as_deref()) {
                 Some(Last { target: Target::Session(sid), title, .. }) => self.spawn_resume(sid, title, false),
                 Some(Last { target: Target::Shelf(slug), .. }) => self.play_shelf(slug),
@@ -1016,13 +1020,16 @@ impl Desk {
         }
     }
 
-    /// Runs `ear-cli setup` on a background thread, once at a time.
+    /// Runs `ear-cli setup` on a background thread, once at a time: the
+    /// `ear-cli` next to the desk's own program if there is one, else the
+    /// one on the path. The poller does not look for voices meanwhile.
     fn start_setup(&mut self) {
-        if self.setup_running {
+        if self.setup == Setup::Running {
             return;
         }
-        self.setup_running = true;
-        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
+        self.setup = setup_after(&self.setup, SetupEvent::Pressed);
+        self.poller.set_setup_running(true);
+        let (tx, ctx, base) = (self.bg_tx.clone(), self.ctx.clone(), self.base.clone());
         std::thread::spawn(move || {
             let exe = std::env::current_exe()
                 .ok()
@@ -1030,17 +1037,40 @@ impl Desk {
                 .filter(|p| p.is_file())
                 .unwrap_or_else(|| "ear-cli".into());
             let out = std::process::Command::new(exe).arg("setup").output();
-            let _ = tx.send(Report::Setup(match out {
-                Ok(o) if o.status.success() => Ok(()),
-                Ok(o) => Err(String::from_utf8_lossy(&o.stderr)
-                    .lines()
-                    .last()
-                    .unwrap_or("unknown error")
-                    .to_string()),
-                Err(e) => Err(format!("ear-cli may be missing: {e}")),
-            }));
+            let ev = match out {
+                Ok(o) if o.status.success() => SetupEvent::Succeeded { speaks: ear::engine::engine_available(&base) },
+                Ok(o) => SetupEvent::Exited(String::from_utf8_lossy(&o.stderr).into_owned()),
+                Err(e) => {
+                    eprintln!("ear: could not start ear-cli setup: {e}");
+                    SetupEvent::NotLaunched
+                }
+            };
+            let _ = tx.send(Report::Setup(ev));
             ctx.request_repaint();
         });
+    }
+
+    /// The download of the voices ended. The card shows how; with no card
+    /// on screen a notice says it instead.
+    fn setup_ended(&mut self, ev: SetupEvent) {
+        self.poller.set_setup_running(false);
+        let speaks = ev == SetupEvent::Succeeded { speaks: true };
+        self.setup = setup_after(&self.setup, ev);
+        let card_shown = !self.world.voices_ok && self.world.phase == Phase::Nothing;
+        if speaks && self.world.voices_ok {
+            // The poller already knew of voices, so no card is waiting to go.
+            self.setup = Setup::Needed;
+            self.notices.push(Notice::info(VOICES_READY));
+        } else if let Setup::Failed(detail) = &self.setup {
+            if !card_shown {
+                let n = Notice {
+                    detail: Some(format!("{detail}\nOr run: ear-cli setup")),
+                    action: Some(NoticeAction::DownloadVoices),
+                    ..Notice::error(VOICES_FAILED)
+                };
+                self.notices.push(n);
+            }
+        }
     }
 }
 
@@ -1100,8 +1130,8 @@ impl Drop for ListenGuard {
 enum Report {
     /// A job ended; `notice` says how, when that needs saying.
     Done { notice: Option<Notice>, job: Job },
-    /// Voice setup ended, with the last line it printed on failure.
-    Setup(Result<(), String>),
+    /// Downloading the voices ended, as told.
+    Setup(SetupEvent),
     /// A listen's text is ready and it is starting (true), or it ended (false).
     Listening(bool),
     /// The text of a submission is ready (or its job ended): the notice
@@ -1141,16 +1171,8 @@ fn opening_notice(inputs: &[String]) -> Option<Notice> {
     Some(Notice::working(text))
 }
 
-fn setup_notice(result: Result<(), String>) -> Notice {
-    match result {
-        Ok(()) => Notice::info("Voices are ready. Paste something and press Listen now."),
-        Err(detail) => Notice {
-            detail: Some(detail),
-            action: Some(NoticeAction::DownloadVoices),
-            ..Notice::error("The voices didn't install. Check your connection and try again.")
-        },
-    }
-}
+const VOICES_READY: &str = "Voices are ready. Paste something and press Listen now.";
+const VOICES_FAILED: &str = "The voices didn't install. Check your connection and try again.";
 
 impl eframe::App for Desk {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1264,9 +1286,6 @@ impl Desk {
         for ev in player_out.inner {
             self.perform(ev);
         }
-        if !self.setup_ok {
-            egui::Panel::top("setup_banner").show(ui, |ui| ui_setup_banner(ui, self));
-        }
         if !narrow(ctx) {
             let hidden = self.removal.hidden();
             let groups = shelf_panel::groups(&world, hidden.as_deref());
@@ -1289,7 +1308,7 @@ impl Desk {
         }
         // The menu may have changed the look this frame.
         let tokens = theme::Tokens::of(self.prefs.look);
-        let voices_ok = self.setup_ok;
+        let voices_ok = self.world.voices_ok;
         let mut composer_ev = None;
         let central = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(tokens.page))
@@ -1298,7 +1317,7 @@ impl Desk {
                     let last = last_continue(&self.world, self.removal.hidden().as_deref());
                     let last = last.as_ref().map(|l| (l.title.as_str(), l.meta.as_str()));
                     composer_ev =
-                        composer::show_front_door(ui, &mut self.composer, last, voices_ok, &tokens, &self.prefs);
+                        composer::show_front_door(ui, &mut self.composer, last, voices_ok, &self.setup, &tokens, &self.prefs);
                     None
                 } else if let Some((title, frac)) = no_text(&world) {
                     reader::show_no_text(ui, &title, frac, &tokens, &self.prefs);
@@ -1427,24 +1446,6 @@ fn presses(events: &mut Vec<egui::Event>, key: egui::Key, repeats: bool) -> usiz
 /// True when the window is too narrow for the player's title, volume and time left.
 fn narrow(ctx: &egui::Context) -> bool {
     ctx.content_rect().width() < 720.0
-}
-
-/// First-run banner: shown until a TTS engine exists. GUI-first users may
-/// never read a terminal — give them the setup button right here.
-fn ui_setup_banner(ui: &mut egui::Ui, app: &mut Desk) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            egui::RichText::new("⚠ voice engines aren't set up yet — ear can't speak")
-                .strong()
-                .color(ui.visuals().warn_fg_color),
-        );
-        if app.setup_running {
-            ui.spinner();
-            ui.label(egui::RichText::new("running ear-cli setup… (downloads ~400 MB of voice models)").weak());
-        } else if ui.button("Run setup now").clicked() {
-            app.start_setup();
-        }
-    });
 }
 
 #[cfg(test)]
