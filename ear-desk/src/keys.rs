@@ -1,36 +1,94 @@
-//! The desk's keys: the bare keys that act while nothing has keyboard focus,
-//! and the composer's keys that act whatever has it.
+//! The desk's keys, all read at the top of the frame before any widget:
+//! Escape, which one function decides; the keys with Ctrl, which act
+//! whatever has focus; and the bare keys, which act only while nothing has
+//! keyboard focus.
 
 use crate::player::{self, PlayerEvent};
 use crate::poll::Phase;
-use crate::{picker, Desk};
-use eframe::egui;
+use crate::reader::Page;
+use crate::{no_text, picker, Desk};
+use eframe::egui::{self, Key, Modifiers};
+
+/// What one press of Escape does: the first of these that applies.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum EscapeDoes {
+    ClosePicker,
+    CloseSheet,
+    CloseMenu,
+    CancelRename,
+    /// Close the shelf panel slid in over a narrow window.
+    CloseShelf,
+    BackToCurrent,
+    LeaveField,
+    Nothing,
+}
+
+/// What is open when Escape is pressed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct EscapeIn {
+    pub picker_open: bool,
+    pub sheet_open: bool,
+    /// A row menu or the reading settings.
+    pub menu_open: bool,
+    pub renaming: bool,
+    /// The shelf panel slid in over a narrow window.
+    pub shelf_open: bool,
+    /// The reader shows and has stopped following the current paragraph.
+    pub follow_suspended: bool,
+    /// A text field had the keyboard when Escape was pressed.
+    pub field_focused: bool,
+}
+
+/// The one place that decides what Escape does, so that one press never
+/// does two things: the nearest open thing closes first.
+pub fn escape_does(i: &EscapeIn) -> EscapeDoes {
+    use EscapeDoes::*;
+    let order = [
+        (i.picker_open, ClosePicker),
+        (i.sheet_open, CloseSheet),
+        (i.menu_open, CloseMenu),
+        (i.renaming, CancelRename),
+        (i.shelf_open, CloseShelf),
+        (i.follow_suspended, BackToCurrent),
+        (i.field_focused, LeaveField),
+    ];
+    order.into_iter().find(|(open, _)| *open).map_or(Nothing, |(_, does)| does)
+}
 
 impl Desk {
-    /// Bare keys, acting only while nothing has keyboard focus. Runs before
-    /// any widget, so the keys it takes never reach one.
+    /// Every key the desk itself reads. Runs before any widget, so the keys
+    /// it takes never reach one.
     pub(crate) fn keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-        // The picker reads its own keys (Escape cancels it): take none.
+        self.escape(ctx);
+        // The picker reads its own keys: take none.
         if picker::is_open(&self.file_dialog) {
             return;
         }
-        // An open menu closes on Escape by itself; leave the key to it.
-        let menu_open = egui::Popup::is_any_open(ctx);
-        use egui::Key;
-        // Holding an arrow skips paragraphs; every other key acts once per press.
-        let (toggle, prev, next, slower, faster, escape) = ctx.input_mut(|i| {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.toggle_shelf(ctx);
+        }
+        self.composer_keys(ctx);
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        // Holding an arrow skips paragraphs, and holding a page key keeps
+        // paging; every other key acts once per press.
+        let reader = self.reader_shows();
+        let (toggle, prev, next, slower, faster, page) = ctx.input_mut(|i| {
             let mut n = |k, repeats| presses(&mut i.events, k, repeats);
-            (
-                n(Key::Space, false),
-                n(Key::ArrowLeft, true),
-                n(Key::ArrowRight, true),
-                n(Key::OpenBracket, false),
-                n(Key::CloseBracket, false),
-                !menu_open && n(Key::Escape, false) > 0,
-            )
+            let toggle = n(Key::Space, false);
+            let (prev, next) = (n(Key::ArrowLeft, true), n(Key::ArrowRight, true));
+            let (slower, faster) = (n(Key::OpenBracket, false), n(Key::CloseBracket, false));
+            // The page keys are left alone where no reader shows.
+            let mut page = None;
+            if reader {
+                for (k, p) in [(Key::PageUp, Page::Up), (Key::PageDown, Page::Down), (Key::Home, Page::Top), (Key::End, Page::Bottom)] {
+                    if n(k, true) > 0 {
+                        page = Some(p);
+                    }
+                }
+            }
+            (toggle, prev, next, slower, faster, page)
         });
         // The player's keys act only while it holds the item; Space also
         // continues or listens again where play does. They are taken either
@@ -50,29 +108,68 @@ impl Desk {
                 self.perform(PlayerEvent::Speed(player::step_speed(self.speed(), steps)));
             }
         }
-        if escape {
-            // A key: back without the glide.
-            self.reader.jump_to_current();
+        if let Some(p) = page {
+            self.reader.page(p);
         }
     }
 
-    /// The composer's keys, which act whatever has focus: Escape closes the
-    /// sheet, Ctrl+N brings up the composer, Ctrl+O opens a file. With
-    /// nothing focused, Ctrl+V brings up the composer with what was copied.
-    /// Runs before the bare keys, so Escape closing the sheet does not also
-    /// move the reader.
-    pub(crate) fn composer_keys(&mut self, ctx: &egui::Context) {
-        if picker::is_open(&self.file_dialog) {
+    /// The reader is what the main area shows: something is loaded and it
+    /// has text.
+    fn reader_shows(&self) -> bool {
+        self.world.phase != Phase::Nothing && no_text(&self.world).is_none()
+    }
+
+    /// Escape, as `escape_does` decides. The open picker reads the key
+    /// itself, so it is left for it; every other case takes the key, so
+    /// nothing else sees it this frame.
+    fn escape(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, modifiers, .. }
+                    if modifiers.matches_logically(Modifiers::NONE))
+            })
+        });
+        if !pressed {
             return;
         }
-        use egui::{Key, Modifiers};
         let door = self.world.phase == Phase::Nothing;
-        let menu_open = egui::Popup::is_any_open(ctx);
-        if self.composer.sheet_open && !door && !menu_open
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.close_sheet();
+        let does = escape_does(&EscapeIn {
+            picker_open: picker::is_open(&self.file_dialog),
+            sheet_open: self.composer.sheet_open && !door,
+            menu_open: egui::Popup::is_any_open(ctx),
+            renaming: self.shelf.renaming(),
+            shelf_open: self.shelf_slid_in,
+            follow_suspended: self.reader_shows() && self.reader.follow_suspended(),
+            // egui lets go of a focused field as the frame begins, before
+            // this runs: what counts is whether one had the keyboard last frame.
+            field_focused: self.field_focused || ctx.text_edit_focused(),
+        });
+        if does == EscapeDoes::ClosePicker {
+            return;
         }
+        ctx.input_mut(|i| presses(&mut i.events, Key::Escape, true));
+        match does {
+            EscapeDoes::CloseSheet => self.close_sheet(),
+            // The menus would close on the key by themselves when drawn;
+            // closing them here means nothing else can also act on it.
+            EscapeDoes::CloseMenu => egui::Popup::close_all(ctx),
+            EscapeDoes::CancelRename => self.shelf.cancel_rename(),
+            EscapeDoes::CloseShelf => self.shelf_slid_in = false,
+            // A key: back without the glide.
+            EscapeDoes::BackToCurrent => self.reader.jump_to_current(),
+            EscapeDoes::LeaveField => ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            }),
+            EscapeDoes::ClosePicker | EscapeDoes::Nothing => {}
+        }
+    }
+
+    /// The composer's keys, which act whatever has focus: Ctrl+N brings up
+    /// the composer, Ctrl+O opens a file. With nothing focused, Ctrl+V brings
+    /// up the composer with what was copied.
+    pub(crate) fn composer_keys(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             self.show_composer();
         }
@@ -144,5 +241,20 @@ mod tests {
         }];
         assert_eq!(presses(&mut ev, Key::Space, false), 0);
         assert_eq!(ev.len(), 1);
+    }
+
+    #[test]
+    fn escape_closes_the_nearest_thing_first() {
+        use EscapeDoes::*;
+        let base = EscapeIn { picker_open: false, sheet_open: false, menu_open: false,
+            renaming: false, shelf_open: false, follow_suspended: false, field_focused: false };
+        assert_eq!(escape_does(&base), Nothing);
+        assert_eq!(escape_does(&EscapeIn { field_focused: true, ..base }), LeaveField);
+        assert_eq!(escape_does(&EscapeIn { follow_suspended: true, field_focused: true, ..base }), BackToCurrent);
+        assert_eq!(escape_does(&EscapeIn { shelf_open: true, follow_suspended: true, field_focused: true, ..base }), CloseShelf);
+        assert_eq!(escape_does(&EscapeIn { renaming: true, shelf_open: true, follow_suspended: true, ..base }), CancelRename);
+        assert_eq!(escape_does(&EscapeIn { menu_open: true, renaming: true, shelf_open: true, ..base }), CloseMenu);
+        assert_eq!(escape_does(&EscapeIn { sheet_open: true, menu_open: true, follow_suspended: true, ..base }), CloseSheet);
+        assert_eq!(escape_does(&EscapeIn { picker_open: true, sheet_open: true, ..base }), ClosePicker);
     }
 }

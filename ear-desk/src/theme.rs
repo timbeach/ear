@@ -9,7 +9,7 @@ use eframe::egui::{
 use crate::prefs::Motion;
 use serde::{Deserialize, Serialize};
 
-#[expect(dead_code, reason = "used from the reader view")]
+/// The reader's text size, in points, until the person changes it.
 pub const READER_PT: f32 = 20.0;
 pub const LINE_HEIGHT: f32 = 1.55;
 pub const PLAY_SIZE: f32 = 46.0;
@@ -112,7 +112,7 @@ fn luminance(c: Color32) -> f32 {
 }
 
 /// WCAG contrast ratio of two colours (alpha ignored), always at least 1.0.
-#[cfg_attr(not(test), expect(dead_code, reason="used by the tests only so far; a later view may drop this"))]
+#[cfg(test)]
 pub fn contrast(a: Color32, b: Color32) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };

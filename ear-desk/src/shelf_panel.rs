@@ -288,10 +288,36 @@ impl ShelfState {
     pub fn rename_failed(&mut self) {
         self.renamed = None;
     }
+
+    /// A title is being edited.
+    pub fn renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    /// Leaves the edit, keeping the old title.
+    pub fn cancel_rename(&mut self) {
+        self.renaming = None;
+    }
+
+    /// The panel is not drawn: an edit or a row menu it had open goes, so
+    /// nothing waits on a panel that cannot be seen.
+    pub fn put_away(&mut self, ctx: &egui::Context) {
+        self.renaming = None;
+        if self.menu.take().is_some() {
+            Popup::close_id(ctx, menu_id());
+        }
+    }
 }
 
 /// The panel's width when the desk first opens.
 pub const WIDTH: f32 = 276.0;
+/// The strip that stands in for the panel when it is not docked.
+pub const STRIP_H: f32 = 52.0;
+const STRIP_PAD_X: f32 = 10.0;
+const STRIP_BTN_H: f32 = 36.0;
+const STRIP_GAP: f32 = 8.0;
+/// The slid-in panel leaves at least this much of the window showing.
+const SLIDE_MARGIN: f32 = 56.0;
 const PAD_L: f32 = 14.0;
 const PAD_R: f32 = 10.0;
 const PAD_T: f32 = 9.0;
@@ -438,6 +464,109 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
         event = Some(ev);
     }
     event
+}
+
+/// What the strip asks for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum StripEvent {
+    Shelf,
+    New,
+}
+
+/// The strip at the top of the main area while the panel is not docked:
+/// Shelf, which brings the panel, and New.
+pub fn strip(ui: &mut egui::Ui, t: &Tokens) -> Option<StripEvent> {
+    let full = ui.max_rect();
+    ui.allocate_rect(full, Sense::hover());
+    let line = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - 1.0), full.max);
+    ui.painter().rect_filled(line, 0.0, t.line);
+    let shelf = composer::Btn {
+        kind: composer::Kind::Outline,
+        label: "Shelf",
+        icon: Some(icons::list),
+        key: None,
+        hover: "Show the shelf (Ctrl B)",
+        enabled: true,
+    };
+    let new = composer::Btn {
+        kind: composer::Kind::New,
+        label: "New",
+        icon: Some(icons::plus),
+        key: None,
+        hover: "New (Ctrl N)",
+        enabled: true,
+    };
+    let top = (full.top() + (STRIP_H - 1.0 - STRIP_BTN_H) / 2.0).round();
+    let mut x = full.left() + STRIP_PAD_X;
+    let mut event = None;
+    for (b, ev) in [(&shelf, StripEvent::Shelf), (&new, StripEvent::New)] {
+        let r = Rect::from_min_size(Pos2::new(x, top), Vec2::new(composer::btn_width(ui, b), STRIP_BTN_H));
+        if composer::button(ui, r, ui.scope_id().with(b.label), b, t) {
+            event = Some(ev);
+        }
+        x = r.right() + STRIP_GAP;
+    }
+    event
+}
+
+/// What happened to the slid-in panel this frame.
+pub struct Slid {
+    pub event: Option<ShelfEvent>,
+    /// The backdrop beside the panel was clicked.
+    pub dismissed: bool,
+}
+
+/// The panel slid in from the left over `area`, the main area, with the
+/// backdrop over the rest. Call every frame: it slides out by itself once
+/// closed, and is not drawn at all once out.
+#[allow(clippy::too_many_arguments)]
+pub fn slide_in(
+    ctx: &egui::Context,
+    area: Rect,
+    open: bool,
+    st: &mut ShelfState,
+    g: &Groups,
+    playing: bool,
+    t: &Tokens,
+    prefs: &Prefs,
+) -> Slid {
+    let id = Id::unique("ear_shelf_slide");
+    let shown = ctx.animate_bool_with_time(id.with("slide"), open, prefs.motion.dur(0.18));
+    if shown <= 0.0 {
+        return Slid { event: None, dismissed: false };
+    }
+    let w = WIDTH.min(area.width() - SLIDE_MARGIN).max(0.0).floor();
+    let left = (area.left() - (1.0 - shown) * w).round();
+    egui::Area::new(id)
+        .order(egui::Order::Middle)
+        .fixed_pos(area.min)
+        .constrain(false)
+        .fade_in(false)
+        .interactable(open)
+        .show(ctx, |ui| {
+            // A click target only: Tab never stops on the backdrop.
+            let (_, scrim) = ui.allocate_exact_size(area.size(), Sense::CLICK);
+            ui.painter().rect_filled(area, 0.0, t.scrim.gamma_multiply(shown));
+            let panel = Rect::from_min_size(Pos2::new(left, area.top()), Vec2::new(w, area.height()));
+            ui.painter().rect_filled(panel, 0.0, t.panel);
+            let edge = Rect::from_min_max(Pos2::new(panel.right() - 1.0, panel.top()), panel.max);
+            ui.painter().rect_filled(edge, 0.0, t.edge);
+            let inner = Rect::from_min_max(
+                Pos2::new(panel.left() + 12.0, panel.top() + 14.0),
+                Pos2::new(panel.right() - 12.0, panel.bottom() - 14.0),
+            );
+            let event = ui
+                .scope_builder(UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                    show(ui, st, g, playing, t, prefs)
+                })
+                .inner;
+            let outside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !panel.contains(p));
+            Slid {
+                event: event.filter(|_| open),
+                dismissed: open && scrim.clicked() && outside,
+            }
+        })
+        .inner
 }
 
 /// A group's name, in the dim colour, sentence case.

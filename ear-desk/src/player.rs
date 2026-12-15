@@ -56,7 +56,13 @@ const RING_TURN_SECS: f64 = 0.9;
 /// Shrink of a held button.
 const PRESSED: f32 = 0.94;
 const MENU_W: f32 = 330.0;
-const MENU_LABEL_W: f32 = 96.0;
+/// The menu's frame: its inner margin, and the least space it leaves to
+/// the window's left edge.
+const MENU_MARGIN: i8 = 14;
+const MENU_EDGE: f32 = 8.0;
+/// The anchor's distance from the window's right edge.
+const MENU_RIGHT: f32 = 16.0;
+const MENU_LABEL_W: f32 = 84.0;
 const MENU_OPT_H: f32 = 36.0;
 /// How long a control shows a value it asked for before trusting the player again.
 const PENDING_SECS: f64 = 1.5;
@@ -134,6 +140,18 @@ pub fn seek_target(doc: &ReaderDoc, frac: f32) -> SeekTarget {
             let i = (frac * n as f32).floor() as usize;
             SeekTarget::Para(i.min(n.saturating_sub(1)))
         }
+    }
+}
+
+/// Whether a session has a paragraph before (`dir < 0`) or after the
+/// current one, of `len`: the player is asked to step only then, since a
+/// step past either end is an error to it. With no current paragraph the
+/// player decides.
+pub fn session_step(current: Option<usize>, len: usize, dir: i32) -> bool {
+    match current {
+        Some(c) if dir < 0 => c > 0,
+        Some(c) => c + 1 < len,
+        None => true,
     }
 }
 
@@ -728,24 +746,26 @@ fn reading_settings(ui: &mut egui::Ui, rect: Rect, player: Rect, t: &Tokens, pre
         Popup::toggle_id(ui.ctx(), menu_id);
     }
 
-    let anchor = Rect::from_min_size(Pos2::new(player.right() - 16.0, player.top()), Vec2::ZERO);
+    let anchor = Rect::from_min_size(Pos2::new(player.right() - MENU_RIGHT, player.top()), Vec2::ZERO);
+    // Narrower in a narrow window, so it never meets the window's left edge.
+    let w = MENU_W.min(player.width() - MENU_RIGHT - MENU_EDGE - 2.0 * MENU_MARGIN as f32).floor();
     let frame = Frame::new()
         .fill(t.panel)
         .stroke(Stroke::new(1.0, t.edge))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(14));
+        .inner_margin(Margin::same(MENU_MARGIN));
     Popup::new(menu_id, ui.ctx().clone(), anchor, ui.layer_id())
         .open_memory(None)
         .align(RectAlign::TOP_END)
         .gap(8.0)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .frame(frame)
-        .width(MENU_W)
-        .show(|ui| menu_rows(ui, t, prefs));
+        .width(w)
+        .show(|ui| menu_rows(ui, w, t, prefs));
 }
 
-fn menu_rows(ui: &mut egui::Ui, t: &Tokens, prefs: &mut Prefs) {
-    ui.set_width(MENU_W);
+fn menu_rows(ui: &mut egui::Ui, w: f32, t: &Tokens, prefs: &mut Prefs) {
+    ui.set_width(w);
     ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
     let row = |ui: &mut egui::Ui, label: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
         ui.horizontal(|ui| {
@@ -887,6 +907,15 @@ mod tests {
         assert_eq!(neighbour_start(&d.times, Some(0), -1), None);
         assert_eq!(neighbour_start(&d.times, Some(2), 1), None);
         assert_eq!(neighbour_start(&d.times, None, 1), None);
+    }
+
+    #[test]
+    fn a_session_steps_only_to_a_paragraph_that_exists() {
+        assert!(session_step(Some(1), 3, 1));
+        assert!(session_step(Some(1), 3, -1));
+        assert!(!session_step(Some(2), 3, 1), "the last paragraph has no next");
+        assert!(!session_step(Some(0), 3, -1), "the first has no previous");
+        assert!(session_step(None, 3, 1), "with no current paragraph the player decides");
     }
 
     #[test]

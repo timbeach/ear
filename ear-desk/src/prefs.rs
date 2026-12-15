@@ -2,7 +2,7 @@
 //! the folders last used. Stored by eframe in `<config dir>/ear/desk.ron`,
 //! next to egui's own memory (zoom, panel widths).
 
-use crate::theme::Look;
+use crate::theme::{Look, READER_PT};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -67,7 +67,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             look: Look::default(),
-            reader_pt: 20.0,
+            reader_pt: READER_PT,
             line_width: LineWidth::default(),
             motion: Motion::default(),
             shelf_open: true,

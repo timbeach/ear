@@ -277,7 +277,7 @@ impl<J> Notices<J> {
         self.shown.as_ref().is_some_and(|(e, _)| e.id == id) || self.queue.iter().any(|e| e.id == id)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "the window reads the notice through show"))]
+    #[cfg(test)]
     pub fn current(&self) -> Option<&Notice> {
         self.shown.as_ref().map(|(e, _)| &e.notice)
     }

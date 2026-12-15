@@ -103,6 +103,7 @@ const VOICES_NEEDED: &str = "ear needs its voices before it can talk.";
 const VOICES_RUNNING: &str = "Downloading voices. About 400 MB, so give it a few minutes.";
 const VOICES_FAILED: &str = "The voices didn't install. Check your connection and try again.";
 const VOICES_BY_HAND: &str = "Or run: ear-cli setup";
+const VOICES_SIZE: &str = "The download is about 400 MB.";
 
 /// The box's id, the same in the front door and the sheet.
 pub fn box_id() -> Id {
@@ -609,13 +610,17 @@ pub fn show_front_door(
 /// it says how to run setup by hand, and a Details button shows what went
 /// wrong beneath, for keyboard and screen reader users too.
 pub fn voices_card(ui: &mut egui::Ui, s: &Setup, t: &Tokens, prefs: &Prefs) -> bool {
-    let (say, ink) = match s {
-        Setup::Needed => (VOICES_NEEDED, t.text),
-        Setup::Running => (VOICES_RUNNING, t.text),
-        Setup::Failed(_) => (VOICES_FAILED, t.danger),
+    let (mut say, ink) = match s {
+        Setup::Needed => (VOICES_NEEDED.to_string(), t.text),
+        Setup::Running => (VOICES_RUNNING.to_string(), t.text),
+        Setup::Failed(_) => (VOICES_FAILED.to_string(), t.danger),
         Setup::Ready => return false,
     };
-    let btn = match s {
+    // The words keep their place whether or not an icon sits beside them.
+    let w = ui.available_width();
+    let text_left = CARD_PAD_X + ICON + VOICES_ICON_GAP;
+    let text_w = (w - text_left - CARD_PAD_X).max(0.0);
+    let mut btn = match s {
         Setup::Needed => Some(Btn {
             kind: Kind::Primary,
             label: "Download voices (about 400 MB)",
@@ -634,6 +639,13 @@ pub fn voices_card(ui: &mut egui::Ui, s: &Setup, t: &Tokens, prefs: &Prefs) -> b
         }),
         _ => None,
     };
+    // In a narrow window the size moves from the button to the words, so
+    // the button is not cut off.
+    if let Some(b) = btn.as_mut().filter(|b| *s == Setup::Needed && btn_width(ui, b) > text_w) {
+        b.label = "Download voices";
+        say = format!("{say} {VOICES_SIZE}");
+    }
+    let say = say.as_str();
     let failed = match s {
         Setup::Failed(d) => Some(d.as_str()),
         _ => None,
@@ -642,10 +654,6 @@ pub fn voices_card(ui: &mut egui::Ui, s: &Setup, t: &Tokens, prefs: &Prefs) -> b
     let open = failed.is_some() && ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
 
     // Everything is laid out first, so the card's height is known.
-    let w = ui.available_width();
-    // The words keep their place whether or not an icon sits beside them.
-    let text_left = CARD_PAD_X + ICON + VOICES_ICON_GAP;
-    let text_w = (w - text_left - CARD_PAD_X).max(0.0);
     let words = ui.painter().layout(say.to_string(), regular(VOICES_PT), ink, text_w);
     let first_row = words.rows.first().map_or(ICON, |r| r.rect().height());
     let by_hand = failed.map(|_| ui.painter().layout(VOICES_BY_HAND.to_string(), regular(VOICES_SMALL_PT), t.text2, text_w));
@@ -758,7 +766,7 @@ fn continue_card(ui: &mut egui::Ui, title: &str, meta: &str, t: &Tokens) -> bool
         painter.rect_stroke(rect, radius, Stroke::new(2.0, t.accent), StrokeKind::Outside);
     }
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Continue {title}")));
-    let hover = if title_g.elided { format!("Continue {title}") } else { "Continue".to_string() };
+    let hover = if title_g.elided { format!("Continue {title} (Space)") } else { "Continue (Space)".to_string() };
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hover).clicked()
 }
 

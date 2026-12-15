@@ -25,6 +25,9 @@ const RADIUS: u8 = 14;
 const CONTROL_H: f32 = 44.0;
 /// The title bar's close button is this wide and tall, so it is easy to hit.
 const CLOSE_SIZE: f32 = 24.0;
+/// Narrower than this, the picker leaves out Recent and Places: beside them
+/// its bottom row (Chosen, the filter, Cancel and Choose) would be cut off.
+const PLACES_MIN_W: f32 = 400.0;
 
 const DROP_PT: f32 = 27.0;
 
@@ -47,6 +50,11 @@ pub fn initial_dir(prefs: &Prefs, home: Option<&Path>, exists: &dyn Fn(&Path) ->
 pub fn sheet_size(window: Vec2) -> Vec2 {
     let fit = |w: f32, lo: f32, hi: f32| (w * SHARE).clamp(lo, hi).min(w - MARGIN).max(0.0).floor();
     Vec2::new(fit(window.x, MIN.x, MAX.x), fit(window.y, MIN.y, MAX.y))
+}
+
+/// Whether a picker of `size` has room for Recent and Places beside its list.
+pub fn shows_places(size: Vec2) -> bool {
+    size.x >= PLACES_MIN_W
 }
 
 /// Whether files dropped on the window go in the composer's box. While the
@@ -170,6 +178,7 @@ pub fn show(d: &mut FileDialog, ctx: &egui::Context, t: &Tokens) {
     cfg.default_size = size;
     cfg.min_size = size;
     cfg.max_size = Some(size);
+    cfg.show_left_panel = shows_places(size);
     cfg.anchor = Some((Align2::CENTER_CENTER, Vec2::ZERO));
     cfg.modal_overlay_color = t.scrim;
 
@@ -257,6 +266,12 @@ mod tests {
         assert_eq!(at(520.0, 750.0), Vec2::new(420.0, 600.0), "never narrower than 420");
         assert_eq!(at(600.0, 400.0), Vec2::new(480.0, 360.0), "never shorter than 360");
         assert_eq!(at(400.0, 380.0), Vec2::new(368.0, 348.0), "the window's edges win over the minimum");
+    }
+
+    #[test]
+    fn a_narrow_picker_leaves_out_places() {
+        assert!(shows_places(sheet_size(Vec2::new(520.0, 750.0))), "a 520 point window has room");
+        assert!(!shows_places(sheet_size(Vec2::new(360.0, 700.0))), "a 360 point window does not");
     }
 
     #[test]

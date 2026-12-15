@@ -233,7 +233,9 @@ impl SidecarCache {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the poller scans with a cache; tests use this"))]
+/// The library in one look, with a cache of its own. The poller keeps one
+/// cache between looks and calls `scan_library_with`.
+#[cfg(test)]
 pub fn scan_library(base: &Path) -> Library {
     scan_library_with(base, &mut SidecarCache::default())
 }

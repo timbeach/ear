@@ -373,6 +373,17 @@ pub struct ReaderState {
     card_h: Option<f32>,
     /// Scrolling the end card into view: from where, and since when.
     end_scroll: Option<(f32, f64)>,
+    /// A page key pressed, for the next frame the reader draws.
+    paged: Option<Page>,
+}
+
+/// A page key, as the reader takes it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Page {
+    Up,
+    Down,
+    Top,
+    Bottom,
 }
 
 impl ReaderState {
@@ -387,6 +398,16 @@ impl ReaderState {
     pub fn jump_to_current(&mut self) {
         self.back_to_current();
         self.back_jumps = true;
+    }
+
+    /// The person has scrolled away from the current paragraph.
+    pub fn follow_suspended(&self) -> bool {
+        self.follow.suspended
+    }
+
+    /// Scrolls by a page, or to the top or the end, and stops following.
+    pub fn page(&mut self, p: Page) {
+        self.paged = Some(p);
     }
 }
 
@@ -406,6 +427,7 @@ pub fn show(
             lay.galleys.clear();
         }
         st.probe = None;
+        st.paged = None;
         let rect = ui.available_rect_before_wrap();
         if world.phase == Phase::Preparing {
             let g = ui.painter().layout_no_wrap(PREPARING.into(), FontId::proportional(PREP_PT), t.text2);
@@ -542,29 +564,22 @@ pub fn show(
     );
     let was_suspended = st.follow.suspended;
 
-    // The person scrolling the reader suspends follow. Only input over the
-    // reader counts.
+    // The person scrolling the reader suspends follow: the wheel over the
+    // reader, or a page key (the desk passes those on while nothing else
+    // has the keyboard, wherever the pointer is).
     let over = ui.rect_contains_pointer(reader);
-    let keys_free = !ctx.egui_wants_keyboard_input();
-    let (wheel, page) = ui.input(|i| {
-        let wheel = i.events.iter().any(|e| {
+    let wheel = ui.input(|i| {
+        i.events.iter().any(|e| {
             matches!(e, egui::Event::MouseWheel { delta, modifiers, .. }
                 if *delta != Vec2::ZERO && !modifiers.command)
-        }) || i.smooth_scroll_delta.y != 0.0;
-        let page = if i.key_pressed(egui::Key::PageUp) {
-            Some(-0.9 * view_h)
-        } else if i.key_pressed(egui::Key::PageDown) {
-            Some(0.9 * view_h)
-        } else if i.key_pressed(egui::Key::Home) {
-            Some(f32::NEG_INFINITY)
-        } else if i.key_pressed(egui::Key::End) {
-            Some(f32::INFINITY)
-        } else {
-            None
-        };
-        (wheel, page)
+        }) || i.smooth_scroll_delta.y != 0.0
     });
-    let page = page.filter(|_| over && keys_free);
+    let page = st.paged.take().map(|p| match p {
+        Page::Up => -0.9 * view_h,
+        Page::Down => 0.9 * view_h,
+        Page::Top => f32::NEG_INFINITY,
+        Page::Bottom => f32::INFINITY,
+    });
     let mut paged_to = None;
     if over && wheel {
         st.follow.user_scrolled();
@@ -1109,6 +1124,7 @@ fn pill_ui(
     }
     ui.interact(rect, ui.make_persistent_id("reader-pill"), Sense::CLICK)
         .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Back to the current paragraph (Esc)")
         .clicked()
 }
 

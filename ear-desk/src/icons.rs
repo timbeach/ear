@@ -164,6 +164,14 @@ pub fn folder(painter: &Painter, rect: Rect, color: Color32) {
     painter.add(Shape::closed_line(edge, g.stroke(color)));
 }
 
+/// Three lines, one above another: the shelf.
+pub fn list(painter: &Painter, rect: Rect, color: Color32) {
+    let g = Grid::new(painter, rect);
+    for y in [5.0, 9.0, 13.0] {
+        g.line(painter, &[(3.0, y), (15.0, y)], color);
+    }
+}
+
 /// Three dots in a row: more.
 pub fn more(painter: &Painter, rect: Rect, color: Color32) {
     let g = Grid::new(painter, rect);

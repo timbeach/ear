@@ -97,6 +97,10 @@ struct Desk {
     notice_clock: Option<f64>,
     /// The shelf panel's own state: a rename under way, an open row menu.
     shelf: shelf_panel::ShelfState,
+    /// In a narrow window, the shelf panel is slid in over the main area.
+    shelf_slid_in: bool,
+    /// A text field had the keyboard at the end of the last frame.
+    field_focused: bool,
     /// The removal waiting for its Undo, if any.
     removal: pending::Removal,
     /// The notice offering that Undo.
@@ -171,6 +175,8 @@ impl Desk {
             notices,
             notice_clock: None,
             shelf: shelf_panel::ShelfState::default(),
+            shelf_slid_in: false,
+            field_focused: false,
             removal: pending::Removal::default(),
             removal_notice: None,
             resuming: HashSet::new(),
@@ -489,7 +495,9 @@ impl Desk {
                 let dir = if ev == PlayerEvent::Prev { -1 } else { 1 };
                 match doc {
                     Some(d) if d.session => {
-                        self.mpv_do(move |m| if dir < 0 { m.prev() } else { m.next() })
+                        if player::session_step(self.world.current, d.texts.len(), dir) {
+                            self.mpv_do(move |m| if dir < 0 { m.prev() } else { m.next() })
+                        }
                     }
                     Some(d) => {
                         if let Some(t) = player::neighbour_start(&d.times, self.world.current, dir) {
@@ -607,9 +615,31 @@ impl Desk {
         self.show_composer();
     }
 
+    /// Shows or hides the shelf panel: docked in a wide window, where the
+    /// choice is remembered, or slid in over a narrow one.
+    fn toggle_shelf(&mut self, ctx: &egui::Context) {
+        if !narrow(ctx) {
+            self.prefs.shelf_open = !self.prefs.shelf_open;
+        } else if self.shelf_slid_in {
+            self.shelf_slid_in = false;
+        } else {
+            self.slide_shelf_in();
+        }
+    }
+
+    /// Slides the shelf in over a narrow window. An open sheet steps aside,
+    /// keeping what it holds, so only one thing covers the text.
+    fn slide_shelf_in(&mut self) {
+        if self.composer.sheet_open {
+            self.close_sheet();
+        }
+        self.shelf_slid_in = true;
+    }
+
     /// Brings up the composer: the sheet over the reader, or the caret in
-    /// the front door's box.
+    /// the front door's box. The slid-in shelf makes way.
     fn show_composer(&mut self) {
+        self.shelf_slid_in = false;
         if self.world.phase == Phase::Nothing {
             self.composer.focus_box();
         } else {
@@ -631,6 +661,7 @@ impl Desk {
         if picker::is_open(&self.file_dialog) {
             return;
         }
+        self.shelf_slid_in = false;
         if self.composer.sheet_open {
             self.sheet_before_pick = true;
             self.close_sheet();
@@ -848,7 +879,6 @@ impl Desk {
         }
         self.door_shown = door;
 
-        self.composer_keys(ctx);
         self.keys(ctx);
         self.update_title(ctx);
 
@@ -859,21 +889,30 @@ impl Desk {
             _ => None,
         };
         let continue_title = next.as_ref().filter(|_| world.phase == Phase::Nothing).map(|r| r.title.clone());
+        // Below 720 points the shelf panel is not docked: a strip at the top
+        // of the main area brings it, slid in over the text. A wide window
+        // shows the strip too while the panel is hidden.
+        let narrow = narrow(ctx);
+        if !narrow {
+            self.shelf_slid_in = false;
+        }
+        let docked = !narrow && self.prefs.shelf_open;
         let player_out = egui::Panel::bottom("player")
             .exact_size(player::HEIGHT)
             .resizable(false)
             .frame(egui::Frame::new().fill(tokens.panel))
             .show(ui, |ui| {
-                player::show(ui, &world, narrow(ctx), &tokens, &mut self.prefs, continue_title.as_deref())
+                player::show(ui, &world, narrow, &tokens, &mut self.prefs, continue_title.as_deref())
             });
         let player_rect = player_out.response.rect;
         for ev in player_out.inner {
             self.perform(ev);
         }
-        if !narrow(ctx) {
-            let hidden = self.removal.hidden();
-            let groups = shelf_panel::groups(&world, hidden.as_deref());
-            let playing = world.phase == Phase::Playing;
+        let hidden = self.removal.hidden();
+        let groups = shelf_panel::groups(&world, hidden.as_deref());
+        let playing = world.phase == Phase::Playing;
+        let mut strip_top = None;
+        if docked {
             let frame = egui::Frame::new().fill(tokens.panel).inner_margin(egui::Margin {
                 left: 12,
                 right: 12,
@@ -888,6 +927,19 @@ impl Desk {
                 .inner;
             if let Some(ev) = ev {
                 self.shelf_event(ev);
+            }
+        } else {
+            let strip = egui::Panel::top("strip")
+                .exact_size(shelf_panel::STRIP_H)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(tokens.page))
+                .show(ui, |ui| shelf_panel::strip(ui, &tokens));
+            strip_top = Some(strip.response.rect.top());
+            match strip.inner {
+                Some(shelf_panel::StripEvent::Shelf) if narrow => self.slide_shelf_in(),
+                Some(shelf_panel::StripEvent::Shelf) => self.prefs.shelf_open = true,
+                Some(shelf_panel::StripEvent::New) => self.show_composer(),
+                None => {}
             }
         }
         // The menu may have changed the look this frame.
@@ -933,6 +985,26 @@ impl Desk {
             self.composer_event(ev);
         }
 
+        // The shelf slid in over a narrow window, strip and all. Choosing a
+        // row, New, or a click beside it closes it.
+        if narrow {
+            let main = central.response.rect;
+            let area = egui::Rect::from_min_max(egui::pos2(main.left(), strip_top.unwrap_or(main.top())), main.max);
+            let slid = shelf_panel::slide_in(
+                ctx, area, self.shelf_slid_in, &mut self.shelf, &groups, playing, &tokens, &self.prefs,
+            );
+            if slid.dismissed || matches!(slid.event, Some(ShelfEvent::Play(_) | ShelfEvent::New)) {
+                self.shelf_slid_in = false;
+            }
+            if let Some(ev) = slid.event {
+                self.shelf_event(ev);
+            }
+        }
+        // A panel that is not drawn keeps no menu or edit open.
+        if !docked && !self.shelf_slid_in {
+            self.shelf.put_away(ctx);
+        }
+
         // Dropped files go in the box, ready for one Enter, as chosen ones
         // do. While the picker is open it takes them itself.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -953,6 +1025,7 @@ impl Desk {
             self.notice_action(a, job);
         }
         picker::drop_overlay(ctx, &tokens);
+        self.field_focused = ctx.text_edit_focused();
     }
 }
 
@@ -1009,7 +1082,8 @@ fn window_title(doc: Option<&data::ReaderDoc>, phase: poll::Phase) -> String {
     }
 }
 
-/// True when the window is too narrow for the player's title, volume and time left.
+/// True when the window is too narrow to dock the shelf panel and for the
+/// player's title, volume and time left.
 fn narrow(ctx: &egui::Context) -> bool {
     ctx.content_rect().width() < 720.0
 }
