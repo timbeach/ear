@@ -377,8 +377,17 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
         // Once the desk is closing, the poller writes nothing more: closing
         // stops the player and clears the active item itself.
         let may_write = !shared.writes_off.load(Ordering::SeqCst);
-        if may_write && next.phase == Phase::Ended && prev.phase != Phase::Ended && still_current(&looker.base, &next.snap.state) {
-            if let Err(e) = ear::play::mark_finished(&looker.base) {
+        if may_write && next.phase == Phase::Ended && prev.phase != Phase::Ended {
+            // Only for the item this look saw end; the engine checks that
+            // under the state lock, so an item started meanwhile is untouched.
+            let seen = &next.snap.state;
+            let ended = ear::play::mark_finished_if(
+                &looker.base,
+                seen.activation,
+                seen.active_session.as_deref(),
+                seen.active_shelf.as_deref(),
+            );
+            if let Err(e) = ended {
                 eprintln!("ear: could not mark the item finished: {e:#}");
             }
         }
