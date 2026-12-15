@@ -102,8 +102,15 @@ struct Desk {
     /// Sessions being resumed on a background thread: another Play for
     /// one of them is ignored until it reports back.
     resuming: HashSet<String>,
-    /// The session the end card saved to the shelf, so it is not offered twice.
+    /// Shelf items being started on a background thread: another Play for
+    /// one of them is ignored until it reports back, so a second press while
+    /// the player starts up cannot start it twice.
+    starting: HashSet<String>,
+    /// The session the end card saved to the shelf, once the save worked:
+    /// Save to shelf is not offered for it again.
     saved_from_end: Option<String>,
+    /// The session the end card is saving now; the button waits meanwhile.
+    saving_from_end: Option<String>,
     /// Failed renders being started again, by slug: since when the start
     /// reported back, or `None` while it has not. Another Try again for one
     /// of them is ignored until the shelf shows it running again.
@@ -161,7 +168,9 @@ impl Desk {
             removal: pending::Removal::default(),
             removal_notice: None,
             resuming: HashSet::new(),
+            starting: HashSet::new(),
             saved_from_end: None,
+            saving_from_end: None,
             respawning: HashMap::new(),
             setup_ok: ear::engine::engine_available(&base),
             setup_running: false,
@@ -457,6 +466,17 @@ impl Desk {
                         Job::Resume { sid, .. } => {
                             self.resuming.remove(sid);
                         }
+                        Job::PlayShelf { slug } => {
+                            self.starting.remove(slug);
+                        }
+                        Job::SaveSession { sid, .. } => {
+                            if self.saving_from_end.as_deref() == Some(sid.as_str()) {
+                                self.saving_from_end = None;
+                            }
+                            if !notice.as_ref().is_some_and(|n| n.tone == notices::Tone::Error) {
+                                self.saved_from_end = Some(sid.clone());
+                            }
+                        }
                         Job::Rename { .. } if notice.is_some() => self.shelf.rename_failed(),
                         Job::Respawn { slug } if notice.is_some() => {
                             self.respawning.remove(slug);
@@ -729,7 +749,10 @@ impl Desk {
     /// Saves a session to the shelf, on a background thread: a fresh render
     /// from its text, which shows under Getting ready.
     fn save_session(&mut self, sid: String, title: String) {
-        self.saved_from_end = Some(sid.clone());
+        if self.saving_from_end.as_deref() == Some(sid.as_str()) {
+            return;
+        }
+        self.saving_from_end = Some(sid.clone());
         let (base, cfg) = (self.base.clone(), self.cfg.clone());
         let job = Job::SaveSession { sid: sid.clone(), title: title.clone() };
         self.spawn_job(job, move || match ear::shelf::add_from_session(&base, &cfg, &sid) {
@@ -763,6 +786,9 @@ impl Desk {
     /// Starts a shelf item on a background thread: the player may first
     /// have to be started, which can take seconds.
     fn play_shelf(&mut self, slug: String) {
+        if !self.starting.insert(slug.clone()) {
+            return;
+        }
         let base = self.base.clone();
         let job = Job::PlayShelf { slug: slug.clone() };
         self.spawn_job(job, move || {
@@ -1138,6 +1164,9 @@ impl eframe::App for Desk {
         if let Err(e) = self.removal.finish(&self.base) {
             eprintln!("ear: could not finish removing: {e:#}");
         }
+        // The poller writes nothing more, so no autosave can put back the
+        // item that stopping clears.
+        self.poller.stop_writing();
         // A player that does not answer could keep the window from closing
         // for many seconds: wait a little, then go.
         let base = self.base.clone();
@@ -1278,7 +1307,8 @@ impl Desk {
                     let ended_key = world.doc.as_ref().map(|d| d.key.as_str());
                     let end = (world.phase == Phase::Ended).then(|| reader::EndOffer {
                         can_save: world.doc.as_ref().is_some_and(|d| d.session)
-                            && self.saved_from_end.as_deref() != ended_key,
+                            && self.saved_from_end.as_deref() != ended_key
+                            && self.saving_from_end.as_deref() != ended_key,
                         next: next.as_ref(),
                     });
                     reader::show(ui, &mut self.reader, &world, end, &tokens, &self.prefs)

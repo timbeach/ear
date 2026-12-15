@@ -234,6 +234,8 @@ struct Shared {
     world: Mutex<Arc<World>>,
     /// A listen the desk started is under way.
     listen_in_flight: AtomicBool,
+    /// The desk is closing: write nothing more to the state.
+    writes_off: AtomicBool,
     wake: Mutex<Wake>,
     cv: Condvar,
     /// Set when the frame log is on: frames and looks counted for it.
@@ -271,6 +273,7 @@ impl Poller {
         let shared = Arc::new(Shared {
             world: Mutex::new(Arc::new(first)),
             listen_in_flight: AtomicBool::new(false),
+            writes_off: AtomicBool::new(false),
             wake: Mutex::new(Wake { nudged: false, stop: false }),
             cv: Condvar::new(),
             counts: framelog.then(Counts::default),
@@ -294,6 +297,12 @@ impl Poller {
     /// so an active session with nothing loaded yet reads as getting ready.
     pub fn set_listen_in_flight(&self, on: bool) {
         self.shared.listen_in_flight.store(on, Ordering::Relaxed);
+    }
+
+    /// From now on the poller saves no place and marks nothing finished.
+    /// Called as the desk closes, before it stops the player.
+    pub fn stop_writing(&self) {
+        self.shared.writes_off.store(true, Ordering::SeqCst);
     }
 
     /// Counts one frame for the frame log; does nothing when it is off.
@@ -365,8 +374,13 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
         }
         let started = Instant::now();
         let next = looker.look(&prev, shared.listen_in_flight.load(Ordering::Relaxed));
-        if next.phase == Phase::Ended && prev.phase != Phase::Ended {
-            write_down_the_end(&looker.base, &next.snap.state);
+        // Once the desk is closing, the poller writes nothing more: closing
+        // stops the player and clears the active item itself.
+        let may_write = !shared.writes_off.load(Ordering::SeqCst);
+        if may_write && next.phase == Phase::Ended && prev.phase != Phase::Ended && still_current(&looker.base, &next.snap.state) {
+            if let Err(e) = ear::play::mark_finished(&looker.base) {
+                eprintln!("ear: could not mark the item finished: {e:#}");
+            }
         }
         // The place is saved here, on this thread, with no lock held: the
         // window never waits on it, and the next look sees it like any
@@ -376,8 +390,12 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
                 let since = *save_clock.get_or_insert_with(Instant::now);
                 if autosave_due(next.phase, since.elapsed().as_secs_f32()) {
                     save_clock = Some(Instant::now());
-                    if let Err(e) = Mpv::connect().and_then(|m| ear::play::save_position(&looker.base, &m)) {
-                        eprintln!("ear: could not save the place: {e:#}");
+                    // Only for the item this look saw; the engine checks
+                    // again after reading the player.
+                    if may_write && still_current(&looker.base, &next.snap.state) {
+                        if let Err(e) = Mpv::connect().and_then(|m| ear::play::save_position(&looker.base, &m)) {
+                            eprintln!("ear: could not save the place: {e:#}");
+                        }
                     }
                 }
             }
@@ -406,17 +424,12 @@ impl World {
     }
 }
 
-/// The item in `seen` was heard to its end: forget its place and let the
-/// state go of it, once. Only if the state still names that same item in
-/// the same activation, so an item started a moment ago is never ended.
-fn write_down_the_end(base: &Path, seen: &State) {
+/// Whether the state on disk still names the item of `seen`, in the same
+/// activation: the poller writes about an item only then, so an item started
+/// a moment ago is never ended or given another item's place.
+fn still_current(base: &Path, seen: &State) -> bool {
     let now = session::load_state(base);
-    if now.activation != seen.activation || item_key(&now) != item_key(seen) {
-        return;
-    }
-    if let Err(e) = ear::play::mark_finished(base) {
-        eprintln!("ear: could not mark the item finished: {e:#}");
-    }
+    now.activation == seen.activation && item_key(&now) == item_key(seen)
 }
 
 /// The poller thread's own memory between looks.
@@ -474,10 +487,15 @@ impl Looker {
 
         let st = &snap.state;
         let key = item_key(st);
-        let same_item = key.is_some() && key == self.key;
-        // An item heard to the end stays on screen, with its end card,
-        // after the state lets go of it.
-        let keep_ended = key.is_none() && prev.phase == Phase::Ended;
+        let prev_key = self.key.clone();
+        let before = Before {
+            key: prev_key.as_deref(),
+            phase: prev.phase,
+            current: prev.current,
+            paragraphs: prev.doc.as_ref().map_or(0, |d| d.texts.len()),
+            near_end: near_end(&prev.snap),
+        };
+        let (same_item, keep_ended) = follow_item(&before, key.as_deref());
         let mut doc = if same_item || keep_ended {
             prev.doc.clone()
         } else if key.is_some() {
@@ -494,31 +512,19 @@ impl Looker {
         if st.active_session.is_none() {
             self.manifest = None;
         }
-
         let current = doc.as_ref().and_then(|d| current_paragraph(&snap, d));
-        // What was seen last time speaks only about the same item: when
-        // another item takes over, the old one's ending says nothing.
-        let known = same_item || key.is_none();
-        let was = if known { prev.phase } else { Phase::Nothing };
-        let was_last_para = known && was_on_last_para(prev);
-        let was_near_end = known && st.active_shelf.is_some() && was_near_end(&prev.snap);
 
         // A session's paragraph lengths fill in as its audio is made; they
         // also say whether its audio is still being made.
-        let mut all_loaded = false;
-        let mut synth = false;
+        let live = snap.mpv_up && snap.pos >= 0;
+        let mut session_now = None;
         if let (Some(id), Some(m)) = (&st.active_session, &self.manifest) {
-            let live = snap.mpv_up && snap.pos >= 0;
             let durations = match &doc {
-                Some(d) if same_item && live && !matches!(prev.phase, Phase::Preparing | Phase::Playing) => {
-                    d.durations.clone()
-                }
-                Some(d) if !same_item => d.durations.clone(),
+                Some(d) if !reread_durations(same_item, live, prev.phase) => d.durations.clone(),
                 _ => session::load_durations(&base, m),
             };
             if let Some(d) = &doc {
-                let had = d.durations.iter().flatten().count();
-                if same_item && durations.iter().flatten().count() > had {
+                if grew(same_item, &d.durations, &durations) {
                     self.grew_at = Some(Instant::now());
                 }
                 if durations != d.durations {
@@ -527,35 +533,36 @@ impl Looker {
                     doc = Some(Arc::new(fresher));
                 }
             }
-            if !live {
-                let has_audio = |i: usize| durations.get(i).is_some_and(Option::is_some) || m.chunk_path(&base, i).exists();
-                let left = m.chunks.len().saturating_sub(st.active_offset);
-                all_loaded = snap.idle
-                    && left > 0
-                    && snap.count == left as i64
-                    && (0..m.chunks.len()).all(has_audio);
-                synth = &m.id == id
-                    && synthesizing(&Synthesis {
+            if !live && &m.id == id {
+                let has_audio =
+                    |i: usize| durations.get(i).is_some_and(Option::is_some) || m.chunk_path(&base, i).exists();
+                session_now = Some(SessionNow {
+                    paragraphs: m.chunks.len(),
+                    offset: st.active_offset,
+                    all_audio: (0..m.chunks.len()).all(has_audio),
+                    synthesizing: synthesizing(&Synthesis {
                         listen_in_flight,
                         secs_since_growth: self.grew_at.map(|t| t.elapsed().as_secs_f32()),
                         age_secs: now_secs().saturating_sub(m.created_at),
                         has_audio: durations.iter().any(Option::is_some) || has_audio(st.active_offset),
-                    });
+                    }),
+                });
             }
         }
 
-        let phase = phase(&PhaseIn {
-            has_active: key.is_some(),
-            mpv_up: snap.mpv_up,
-            idle: snap.idle,
-            pos: snap.pos,
-            paused: snap.paused,
-            was,
-            was_last_para,
-            all_loaded,
-            was_near_end,
-            synthesizing: synth,
-        });
+        let phase = phase(&phase_inputs(
+            &before,
+            &Now {
+                key: key.as_deref(),
+                shelf: st.active_shelf.is_some(),
+                mpv_up: snap.mpv_up,
+                idle: snap.idle,
+                pos: snap.pos,
+                paused: snap.paused,
+                count: snap.count,
+                session: session_now,
+            },
+        ));
 
         World { snap, lib, doc, current, phase }
     }
@@ -581,18 +588,96 @@ fn item_key(st: &State) -> Option<String> {
         .or_else(|| st.active_shelf.as_ref().map(|s| format!("shelf:{s}")))
 }
 
-/// Was the previous look on the item's last paragraph?
-fn was_on_last_para(prev: &World) -> bool {
-    match &prev.doc {
-        Some(d) if !d.texts.is_empty() => prev.current == Some(d.texts.len() - 1),
-        _ => false,
+/// What the previous look knew, in plain values.
+pub struct Before<'a> {
+    /// The item it was about (`session:<id>` or `shelf:<slug>`); an ended
+    /// item keeps this after the state lets go of it.
+    pub key: Option<&'a str>,
+    pub phase: Phase,
+    pub current: Option<usize>,
+    /// Paragraphs in its document; 0 with none.
+    pub paragraphs: usize,
+    /// The player held a file and was within 2 seconds of its end.
+    pub near_end: bool,
+}
+
+/// What this look sees, in plain values.
+pub struct Now<'a> {
+    pub key: Option<&'a str>,
+    /// The active item is a shelf item.
+    pub shelf: bool,
+    pub mpv_up: bool,
+    pub idle: bool,
+    pub pos: i64,
+    pub paused: bool,
+    pub count: i64,
+    /// The active session, while the player holds none of it.
+    pub session: Option<SessionNow>,
+}
+
+/// What is known of an active session the player holds none of.
+#[derive(Clone, Copy)]
+pub struct SessionNow {
+    pub paragraphs: usize,
+    pub offset: usize,
+    /// Every paragraph has audio.
+    pub all_audio: bool,
+    /// See `synthesizing`.
+    pub synthesizing: bool,
+}
+
+/// Whether this look is about the same item as the previous one, and
+/// whether an ended item stays on screen after the state let go of it.
+pub fn follow_item(before: &Before, key: Option<&str>) -> (bool, bool) {
+    let same_item = key.is_some() && key == before.key;
+    let keep_ended = key.is_none() && before.phase == Phase::Ended;
+    (same_item, keep_ended)
+}
+
+/// The inputs to `phase` from the previous look and this one. What was
+/// seen last time speaks only about the same item: when another item takes
+/// over, the old one's ending says nothing.
+pub fn phase_inputs(before: &Before, now: &Now) -> PhaseIn {
+    let (same_item, _) = follow_item(before, now.key);
+    let known = same_item || now.key.is_none();
+    let was_last_para = known
+        && before.paragraphs > 0
+        && before.current == Some(before.paragraphs - 1);
+    let all_loaded = now.session.is_some_and(|s| {
+        let left = s.paragraphs.saturating_sub(s.offset);
+        now.idle && left > 0 && now.count == left as i64 && s.all_audio
+    });
+    PhaseIn {
+        has_active: now.key.is_some(),
+        mpv_up: now.mpv_up,
+        idle: now.idle,
+        pos: now.pos,
+        paused: now.paused,
+        was: if known { before.phase } else { Phase::Nothing },
+        was_last_para,
+        all_loaded,
+        was_near_end: known && now.shelf && before.near_end,
+        synthesizing: now.session.is_some_and(|s| s.synthesizing),
     }
 }
 
-/// Was the player, at the previous look, within 2 seconds of the end of
-/// the file it held? Only a shelf item is one file from start to end.
-fn was_near_end(prev: &Snapshot) -> bool {
-    prev.mpv_up && prev.pos >= 0 && prev.duration > 0.0 && prev.time_pos >= prev.duration - 2.0
+/// Whether to read a session's durations again this look: for a new item
+/// they were just read with it; while it plays on after a pause they cannot
+/// have changed; otherwise (playing, getting ready, nothing loaded) they may
+/// be growing.
+pub fn reread_durations(same_item: bool, live: bool, was: Phase) -> bool {
+    same_item && !(live && !matches!(was, Phase::Preparing | Phase::Playing))
+}
+
+/// Whether more paragraph lengths are known than before, for the same item.
+pub fn grew(same_item: bool, had: &[Option<f64>], has: &[Option<f64>]) -> bool {
+    same_item && has.iter().flatten().count() > had.iter().flatten().count()
+}
+
+/// Was the player within 2 seconds of the end of the file it held? Only a
+/// shelf item is one file from start to end.
+fn near_end(snap: &Snapshot) -> bool {
+    snap.mpv_up && snap.pos >= 0 && snap.duration > 0.0 && snap.time_pos >= snap.duration - 2.0
 }
 
 fn now_secs() -> u64 {
@@ -655,6 +740,122 @@ mod tests {
         assert_eq!(p(&|i| { i.mpv_up = false; i.was = Playing; i.was_last_para = true; }), Nothing);
         // Loaded but not started yet is not idle: still playing.
         assert_eq!(p(&|i| { i.pos = 0; i.idle = true; i.was = Ended; }), Playing);
+    }
+
+    /// One look, in plain values, for walking a sequence of looks.
+    #[derive(Clone, Copy)]
+    struct L {
+        key: Option<&'static str>,
+        shelf: bool,
+        mpv_up: bool,
+        idle: bool,
+        pos: i64,
+        count: i64,
+        session: Option<SessionNow>,
+        /// What this look shows as the current paragraph, of how many.
+        current: Option<usize>,
+        paragraphs: usize,
+        near_end: bool,
+    }
+
+    const S: &str = "session:s";
+    const B: &str = "shelf:b";
+
+    fn session(paragraphs: usize, all_audio: bool, synthesizing: bool) -> Option<SessionNow> {
+        Some(SessionNow { paragraphs, offset: 0, all_audio, synthesizing })
+    }
+    /// A session of `n` paragraphs playing paragraph `i`.
+    fn s_playing(n: usize, i: usize, count: i64) -> L {
+        L { key: Some(S), shelf: false, mpv_up: true, idle: false, pos: i as i64, count, session: None,
+            current: Some(i), paragraphs: n, near_end: false }
+    }
+    /// The session, with the player idle and holding `count` files.
+    fn s_idle(n: usize, count: i64, all_audio: bool, synth: bool) -> L {
+        L { key: Some(S), shelf: false, mpv_up: true, idle: true, pos: -1, count,
+            session: session(n, all_audio, synth), current: None, paragraphs: n, near_end: false }
+    }
+    /// A shelf item of `n` paragraphs playing paragraph `i`.
+    fn b_playing(n: usize, i: Option<usize>, near_end: bool) -> L {
+        L { key: Some(B), shelf: true, mpv_up: true, idle: false, pos: 0, count: 1, session: None,
+            current: i, paragraphs: n, near_end }
+    }
+    fn b_idle(n: usize) -> L {
+        L { key: Some(B), shelf: true, mpv_up: true, idle: true, pos: -1, count: 1, session: None,
+            current: None, paragraphs: n, near_end: false }
+    }
+    /// The state names nothing (after the end was written down).
+    fn let_go(n: usize) -> L {
+        L { key: None, shelf: false, mpv_up: true, idle: true, pos: -1, count: 0, session: None,
+            current: None, paragraphs: n, near_end: false }
+    }
+
+    /// The phase of each look in turn, carrying what the Looker carries.
+    fn walk(looks: &[L]) -> Vec<Phase> {
+        let (mut key, mut phase_was, mut current, mut paragraphs, mut near) = (None, Phase::Nothing, None, 0, false);
+        let mut out = Vec::new();
+        for l in looks {
+            let before = Before { key, phase: phase_was, current, paragraphs, near_end: near };
+            let (_, keep_ended) = follow_item(&before, l.key);
+            let p = phase(&phase_inputs(&before, &Now {
+                key: l.key, shelf: l.shelf, mpv_up: l.mpv_up, idle: l.idle, pos: l.pos, paused: false,
+                count: l.count, session: l.session,
+            }));
+            out.push(p);
+            if !keep_ended {
+                key = l.key;
+                paragraphs = l.paragraphs;
+            }
+            (phase_was, current, near) = (p, l.current, l.near_end);
+        }
+        out
+    }
+
+    #[test]
+    fn walking_through_looks() {
+        use Phase::*;
+        // natural end: seen on the last paragraph, then the end is written down
+        assert_eq!(walk(&[s_playing(3, 1, 3), s_playing(3, 2, 3), s_idle(3, 3, true, false), let_go(3)]),
+            [Playing, Playing, Ended, Ended]);
+        // a last paragraph shorter than one look: never seen, but the whole
+        // playlist was there and ran out
+        assert_eq!(walk(&[s_playing(3, 0, 3), s_playing(3, 1, 3), s_idle(3, 3, true, false)]),
+            [Playing, Playing, Ended]);
+        // the same for a shelf item: last seen within 2 seconds of its end
+        assert_eq!(walk(&[b_playing(4, Some(2), false), b_playing(4, Some(2), true), b_idle(4)]),
+            [Playing, Playing, Ended]);
+        // caught up with synthesis still running, then the next paragraph comes
+        assert_eq!(walk(&[s_playing(5, 1, 2), s_idle(5, 2, false, true), s_playing(5, 2, 3)]),
+            [Playing, Preparing, Playing]);
+        // caught up with synthesis dead for more than 30 seconds
+        assert_eq!(walk(&[s_playing(5, 1, 2), s_idle(5, 2, false, false)]), [Playing, Nothing]);
+        // the player quit mid-item
+        let gone = L { mpv_up: false, idle: true, count: 0, ..s_idle(5, 0, true, false) };
+        assert_eq!(walk(&[s_playing(5, 2, 5), gone]), [Playing, Nothing]);
+        // a stale active item at launch, with an empty playlist or a full one
+        assert_eq!(walk(&[s_idle(3, 0, true, false)]), [Nothing]);
+        assert_eq!(walk(&[s_idle(3, 3, true, false)]), [Nothing], "a full playlist never heard");
+        // a no-text shelf item at its end
+        assert_eq!(walk(&[b_playing(0, None, false), b_playing(0, None, true), b_idle(0), let_go(0)]),
+            [Playing, Playing, Ended, Ended]);
+        // Listen again: through the gap between choosing it and its audio, ended
+        assert_eq!(walk(&[s_playing(3, 2, 3), s_idle(3, 3, true, false), let_go(3), let_go(3),
+            s_idle(3, 0, true, false), s_playing(3, 0, 3)]),
+            [Playing, Ended, Ended, Ended, Ended, Playing]);
+        // another item after the end starts afresh
+        assert_eq!(walk(&[s_playing(3, 2, 3), s_idle(3, 3, true, false), let_go(3), b_idle(4)]),
+            [Playing, Ended, Ended, Nothing]);
+    }
+
+    #[test]
+    fn durations_are_read_again_only_while_they_may_grow() {
+        assert!(!reread_durations(false, false, Phase::Nothing), "a new item was just read");
+        assert!(reread_durations(true, true, Phase::Playing));
+        assert!(reread_durations(true, false, Phase::Preparing));
+        assert!(reread_durations(true, false, Phase::Nothing), "nothing loaded: may be on the way");
+        assert!(!reread_durations(true, true, Phase::Paused), "playing on after a pause");
+        assert!(grew(true, &[None, None], &[Some(1.0), None]));
+        assert!(!grew(true, &[Some(1.0)], &[Some(1.0)]));
+        assert!(!grew(false, &[None], &[Some(1.0)]), "another item's lengths say nothing");
     }
 
     #[test]

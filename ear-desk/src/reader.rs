@@ -367,6 +367,8 @@ pub struct ReaderState {
     probe: Option<Arc<Galley>>,
     /// The item whose end card shows, and when it began to show.
     ended: Option<(String, f64)>,
+    /// The item and paragraph last current, kept while the player holds none.
+    place: Option<(String, usize)>,
     /// The end card's height when last drawn.
     card_h: Option<f32>,
     /// Scrolling the end card into view: from where, and since when.
@@ -433,7 +435,18 @@ pub fn show(
     let pt = prefs.reader_pt;
     let ppp = ctx.pixels_per_point();
     let n = doc.texts.len();
-    let cur = world.current.filter(|&c| c < n);
+    let preparing = world.phase == Phase::Preparing;
+    // The last paragraph that was current in this item. When playback
+    // catches up with synthesis mid-document it stays lit as the place,
+    // and nothing in the layout moves.
+    if let Some(c) = world.current.filter(|&c| c < n) {
+        st.place = Some((doc.key.clone(), c));
+    }
+    let place = st.place.as_ref().filter(|(k, _)| *k == doc.key).map(|p| p.1);
+    let cur = world.current.filter(|&c| c < n).or(place.filter(|_| preparing));
+    // The getting-ready line goes above the first paragraph only before any
+    // paragraph of the item has been current, so it moves nothing being read.
+    let prep_line = preparing && place.is_none();
 
     let mut prev_off = st
         .scroll_id
@@ -495,8 +508,7 @@ pub fn show(
             st.end_scroll = None;
         }
     }
-    let preparing = world.phase == Phase::Preparing;
-    lay.head = if preparing { PREP_H } else { 0.0 };
+    lay.head = if prep_line { PREP_H } else { 0.0 };
     lay.tail = if now_ended {
         END_TOP + st.card_h.unwrap_or(END_GUESS_H) + END_BOTTOM
     } else {
@@ -736,7 +748,7 @@ pub fn show(
         ui.set_min_height(lay.content_h(view_h));
         let origin = ui.max_rect().min;
         let col_left = (origin.x + ((reader.width() - col_w) / 2.0).max(GUTTER)).round();
-        if preparing {
+        if prep_line {
             let spin = Rect::from_center_size(
                 Pos2::new(col_left + BAR_W + BAR_GAP + SPIN / 2.0, origin.y + TOP_PAD + PREP_H / 2.0 - 4.0),
                 Vec2::splat(SPIN),
@@ -1281,6 +1293,23 @@ mod tests {
         let top = lay.card_top() - h.offset();
         assert!(top >= 0.0 && top + card_h <= 600.0, "the whole card is in view: top {top}, height {card_h}");
         assert!(h.st.end_scroll.is_none(), "and the scroll is over");
+    }
+
+    #[test]
+    fn catching_up_with_synthesis_moves_nothing_and_keeps_the_place_lit() {
+        let mut d = doc(vec![ParaKind::Body; 60]);
+        d.key = "talk".into();
+        let d = Arc::new(d);
+        let mut h = Harness::new();
+        // at the start of the item the getting-ready line takes its place
+        h.frames_at(3, &d, None, Phase::Preparing);
+        assert_eq!(h.st.layout.as_ref().unwrap().head, PREP_H);
+        h.frames(30, &d, 20);
+        let held = h.offset();
+        h.frames_at(30, &d, None, Phase::Preparing);
+        assert_eq!(h.st.layout.as_ref().unwrap().head, 0.0, "no line above the text mid-document");
+        assert_eq!(h.offset(), held, "the view stays where it was");
+        assert_eq!(h.st.last_current, Some(20), "paragraph 20 stays the place");
     }
 
     #[test]
