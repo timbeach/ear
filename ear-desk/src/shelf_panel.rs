@@ -324,9 +324,13 @@ const MENU_W: f32 = 168.0;
 const MENU_ROW: f32 = 36.0;
 /// A failed render's reason when its log says nothing.
 const NO_REASON: &str = "It stopped without saying why.";
-/// How often the level bars move. Each step repaints the whole window, so
-/// they step about ten times a second rather than at the screen's rate.
-const LEVEL_FRAME: Duration = Duration::from_millis(100);
+/// How often the level bars step while playing with Motion Full. Each step
+/// redraws the whole window, so this sets most of what a playing desk costs.
+/// Measured in the release build playing a large book (the desk's own
+/// threads, percent of one core): about 6 at ten steps a second, about 3.5
+/// at four, about 1.4 with the bars still. Four is the chosen rule: half the
+/// cost of ten, and a calmer pulse.
+const LEVEL_FRAME: Duration = Duration::from_millis(250);
 /// One rise and fall of the level bars, in seconds.
 const LEVEL_PERIOD: f64 = 1.1;
 
@@ -351,6 +355,19 @@ fn wrapped(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, 
     let mut job = LayoutJob::single_section(text.to_string(), format);
     job.wrap = TextWrapping { max_width: width.max(1.0), max_rows: rows, break_anywhere: false, overflow_character: Some('\u{2026}') };
     ui.painter().layout_job(job)
+}
+
+/// When the level bars want their next step: only while playing, with
+/// Motion Full, and while their row can be seen (the panel itself is drawn
+/// only when the window is wide enough). Otherwise they stand still and ask
+/// for nothing.
+fn level_step(moving: bool, visible: bool) -> Option<Duration> {
+    (moving && visible).then_some(LEVEL_FRAME)
+}
+
+/// Whether the level bars move at all: while playing, with Motion Full.
+fn bars_move(playing: bool, motion: Motion) -> bool {
+    playing && motion == Motion::Full
 }
 
 /// The level bars' heights: rising and falling in turn while `moving`,
@@ -385,7 +402,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
             st.renamed = None;
         }
     }
-    let moving = playing && prefs.motion == Motion::Full;
+    let moving = bars_move(playing, prefs.motion);
     // Rows scrolled up stop short of New.
     ui.add_space(SCROLL_TOP);
     ScrollArea::vertical()
@@ -509,8 +526,8 @@ fn row_ui(
         let r = Rect::from_center_size(Pos2::new(x + BARS / 2.0 - 2.5, mid), Vec2::splat(BARS));
         icons::level(&painter, r, t.accent, level_heights(time, moving));
         x += BARS - 2.5 + BARS_GAP;
-        if moving {
-            ui.ctx().request_repaint_after(LEVEL_FRAME);
+        if let Some(after) = level_step(moving, ui.is_rect_visible(r)) {
+            ui.ctx().request_repaint_after(after);
         }
     }
     if failed.is_some() {
@@ -858,6 +875,18 @@ mod tests {
         // an old state the player does not hold marks nothing
         w.phase = Phase::Nothing;
         assert!(groups(&w, None).cont.iter().all(|r| !r.now));
+    }
+
+    #[test]
+    fn the_level_bars_ask_for_a_step_only_while_playing_in_full_motion_and_in_view() {
+        assert_eq!(LEVEL_FRAME, Duration::from_millis(250), "four steps a second");
+        assert!(bars_move(true, Motion::Full));
+        assert!(!bars_move(false, Motion::Full), "paused or stopped");
+        assert!(!bars_move(true, Motion::Reduced));
+        assert!(!bars_move(true, Motion::Off));
+        assert_eq!(level_step(true, true), Some(LEVEL_FRAME));
+        assert_eq!(level_step(false, true), None);
+        assert_eq!(level_step(true, false), None, "the row is scrolled out of view");
     }
 
     #[test]
