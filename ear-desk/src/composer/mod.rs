@@ -171,45 +171,102 @@ pub enum ComposerEvent {
 /// Where downloading the voices stands, as the front door's card shows it.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub enum Setup {
+    /// No voices: the card offers the download.
     #[default]
     Needed,
+    /// A download this desk started is under way.
     Running,
     /// It ended without voices; the words behind it, for Details.
     Failed(String),
+    /// Voices are usable and that was announced: no card.
+    Ready,
 }
 
-/// What happened to the download of the voices.
+/// How the `ear-cli setup` this desk started ended.
 #[derive(Clone, PartialEq, Debug)]
-pub enum SetupEvent {
-    /// Download voices or Try again was pressed.
-    Pressed,
-    /// `ear-cli setup` exited cleanly; `speaks` when an engine can speak now.
-    Succeeded { speaks: bool },
+pub enum SetupEnd {
+    /// It exited cleanly.
+    Succeeded,
     /// It exited with an error, having printed this on stderr.
     Exited(String),
     /// It could not be started at all.
     NotLaunched,
+    /// The thread running it stopped before it could say.
+    Panicked,
 }
 
-/// What follows `s` after `ev`. A success with a voice that speaks stays
-/// Running: the card goes as soon as the poller sees the voices.
-pub fn setup_after(s: &Setup, ev: SetupEvent) -> Setup {
-    match ev {
-        SetupEvent::Pressed => Setup::Running,
-        SetupEvent::Succeeded { speaks: true } => s.clone(),
-        SetupEvent::Succeeded { speaks: false } => {
-            Setup::Failed("Setup finished, but no voice can speak yet.".into())
-        }
-        SetupEvent::Exited(stderr) => Setup::Failed(
-            stderr
+impl SetupEnd {
+    /// The words behind a failure, for Details, when no voice can speak after it.
+    pub fn detail(&self) -> String {
+        match self {
+            SetupEnd::Succeeded => "Setup finished, but no voice can speak yet.".into(),
+            SetupEnd::Exited(stderr) => stderr
                 .lines()
                 .map(str::trim)
                 .rfind(|l| !l.is_empty())
-                .unwrap_or("Setup stopped without saying why.")
+                .unwrap_or(SETUP_SILENT)
                 .to_string(),
-        ),
-        SetupEvent::NotLaunched => Setup::Failed("ear-cli may be missing".into()),
+            SetupEnd::NotLaunched => "ear-cli may be missing".into(),
+            SetupEnd::Panicked => SETUP_SILENT.into(),
+        }
     }
+}
+
+const SETUP_SILENT: &str = "Setup stopped without saying why.";
+
+/// What changed about the voices.
+#[derive(Clone, PartialEq, Debug)]
+pub enum VoicesNews {
+    /// The download this desk started ended; `speaks` is a fresh engine
+    /// check made after it ended.
+    Ended { end: SetupEnd, speaks: bool },
+    /// The poller found voices (someone ran setup in a terminal, say).
+    Found,
+}
+
+/// What to tell the user about the voices.
+#[derive(Clone, PartialEq, Debug)]
+pub enum VoicesNotice {
+    Ready,
+    /// The download failed, with its detail; only when no card shows it.
+    Failed(String),
+}
+
+/// The one place the voices state is decided. While a download this desk
+/// started runs, nothing the poller sees changes it. When it ends, the fresh
+/// engine check decides: usable voices are Ready (announced once, unless
+/// `announced` says that was done), otherwise Failed. `card` is true when
+/// the front door's card is on screen to show a failure itself.
+pub fn voices_step(s: &Setup, news: VoicesNews, announced: bool, card: bool) -> (Setup, Option<VoicesNotice>) {
+    let ready = || (Setup::Ready, (!announced).then_some(VoicesNotice::Ready));
+    match news {
+        VoicesNews::Found if *s == Setup::Running => (Setup::Running, None),
+        VoicesNews::Found => ready(),
+        VoicesNews::Ended { speaks: true, .. } => ready(),
+        VoicesNews::Ended { end, speaks: false } => {
+            let detail = end.detail();
+            let notice = (!card).then(|| VoicesNotice::Failed(detail.clone()));
+            (Setup::Failed(detail), notice)
+        }
+    }
+}
+
+/// Most characters of a failure's detail the card shows; the card also cuts
+/// it at six lines.
+const DETAIL_MAX_CHARS: usize = 480;
+
+/// The failure detail as the card shows it under Details: trimmed, a
+/// placeholder when empty, and cut with an ellipsis when very long.
+pub fn details_text(detail: &str) -> String {
+    let d = detail.trim();
+    if d.is_empty() {
+        return "No details were given.".into();
+    }
+    if d.chars().count() <= DETAIL_MAX_CHARS {
+        return d.to_string();
+    }
+    let cut: String = d.chars().take(DETAIL_MAX_CHARS - 1).collect();
+    format!("{}\u{2026}", cut.trim_end())
 }
 
 /// Where the composer puts keyboard focus when it is next drawn.
@@ -418,31 +475,55 @@ mod tests {
     }
 
     #[test]
-    fn setup_goes_from_needed_to_running_to_failed_and_back() {
+    fn setup_end_details() {
+        assert_eq!(SetupEnd::Exited("downloading\nerror: connection refused\n\n".into()).detail(), "error: connection refused");
+        assert_eq!(SetupEnd::Exited("  \n".into()).detail(), "Setup stopped without saying why.");
+        assert_eq!(SetupEnd::NotLaunched.detail(), "ear-cli may be missing");
+        assert_eq!(SetupEnd::Panicked.detail(), "Setup stopped without saying why.");
+        assert_eq!(SetupEnd::Succeeded.detail(), "Setup finished, but no voice can speak yet.");
+    }
+
+    #[test]
+    fn voices_state_has_one_owner() {
         use Setup::*;
-        // pressing the button starts it, from the start and after a failure
-        assert_eq!(setup_after(&Needed, SetupEvent::Pressed), Running);
-        assert_eq!(setup_after(&Failed("x".into()), SetupEvent::Pressed), Running);
-        // a second press while it runs changes nothing
-        assert_eq!(setup_after(&Running, SetupEvent::Pressed), Running);
-        // a success with a voice that speaks stays Running until the card goes
-        assert_eq!(setup_after(&Running, SetupEvent::Succeeded { speaks: true }), Running);
-        // a success that left no voice able to speak is a failure
-        assert_eq!(
-            setup_after(&Running, SetupEvent::Succeeded { speaks: false }),
-            Failed("Setup finished, but no voice can speak yet.".into())
-        );
-        // a non-zero exit keeps the last line it printed
-        assert_eq!(
-            setup_after(&Running, SetupEvent::Exited("downloading\nerror: connection refused\n\n".into())),
-            Failed("error: connection refused".into())
-        );
-        assert_eq!(
-            setup_after(&Running, SetupEvent::Exited("  \n".into())),
-            Failed("Setup stopped without saying why.".into())
-        );
-        // it could not be started at all
-        assert_eq!(setup_after(&Running, SetupEvent::NotLaunched), Failed("ear-cli may be missing".into()));
+        let ended = |end: SetupEnd, speaks| VoicesNews::Ended { end, speaks };
+        let fail = |d: &str| Some(VoicesNotice::Failed(d.into()));
+        let cases: Vec<(&str, Setup, VoicesNews, bool, bool, Setup, Option<VoicesNotice>)> = vec![
+            // the poller sees voices mid-download: nothing changes, nothing is said
+            ("found while running", Running, VoicesNews::Found, false, true, Running, None),
+            // ... then the download succeeds: Ready, said once
+            ("success after that", Running, ended(SetupEnd::Succeeded, true), false, true, Ready, Some(VoicesNotice::Ready)),
+            // ... or it fails but the voices work: Ready, no failure said
+            ("failure, voices work", Running, ended(SetupEnd::Exited("boom".into()), true), false, false, Ready, Some(VoicesNotice::Ready)),
+            // already announced: never twice
+            ("success, announced", Running, ended(SetupEnd::Succeeded, true), true, true, Ready, None),
+            ("found, announced", Ready, VoicesNews::Found, true, true, Ready, None),
+            // voices from outside, no download running: announced once
+            ("found from outside", Needed, VoicesNews::Found, false, true, Ready, Some(VoicesNotice::Ready)),
+            ("found after a failure", Failed("x".into()), VoicesNews::Found, false, true, Ready, Some(VoicesNotice::Ready)),
+            // no voice can speak: Failed; a notice only when no card shows it
+            ("failure on the door", Running, ended(SetupEnd::Exited("e\nlast".into()), false), false, true, Failed("last".into()), None),
+            ("failure in the reader", Running, ended(SetupEnd::Exited("e\nlast".into()), false), false, false, Failed("last".into()), fail("last")),
+            ("clean exit, no voice", Running, ended(SetupEnd::Succeeded, false), false, false,
+                Failed("Setup finished, but no voice can speak yet.".into()), fail("Setup finished, but no voice can speak yet.")),
+            ("not launched", Running, ended(SetupEnd::NotLaunched, false), false, true, Failed("ear-cli may be missing".into()), None),
+            ("panicked", Running, ended(SetupEnd::Panicked, false), false, true, Failed("Setup stopped without saying why.".into()), None),
+        ];
+        for (name, s, news, announced, card, want_s, want_n) in cases {
+            assert_eq!(voices_step(&s, news, announced, card), (want_s, want_n), "{name}");
+        }
+    }
+
+    #[test]
+    fn failure_details_are_trimmed_filled_and_cut() {
+        assert_eq!(details_text("  connection refused \n"), "connection refused");
+        assert_eq!(details_text(" \n "), "No details were given.");
+        let long = "x".repeat(2000);
+        let shown = details_text(&long);
+        assert_eq!(shown.chars().count(), DETAIL_MAX_CHARS);
+        assert!(shown.ends_with('\u{2026}'));
+        let exact = "y".repeat(DETAIL_MAX_CHARS);
+        assert_eq!(details_text(&exact), exact);
     }
 
     #[test]

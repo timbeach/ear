@@ -239,6 +239,23 @@ pub fn voices_check_due(voices_ok: bool, setup_running: bool, since_last: Option
     !voices_ok && !setup_running && since_last.is_none_or(|d| d >= VOICES_EVERY)
 }
 
+/// Whether a look for voices may be believed: no download this desk started
+/// was running when it began, and none started or ended while it ran.
+/// `before` and `after` are the download era read around the look; it is
+/// odd while a download runs and steps by one at each start and end.
+pub fn voices_look_counts(before: u64, after: u64) -> bool {
+    before == after && before % 2 == 0
+}
+
+/// What the desk tells the poller about the voices.
+#[derive(Default)]
+struct VoicesFlags {
+    /// Odd while a download this desk started runs; steps at each start and end.
+    era: AtomicU64,
+    /// The engine said it has no voices: look again even if they were found.
+    lost: AtomicBool,
+}
+
 struct Wake {
     nudged: bool,
     stop: bool,
@@ -248,8 +265,8 @@ struct Shared {
     world: Mutex<Arc<World>>,
     /// A listen the desk started is under way.
     listen_in_flight: AtomicBool,
-    /// The desk is downloading the voices: do not look for them meanwhile.
-    setup_running: AtomicBool,
+    /// What the desk says about the voices; the looker holds it too.
+    voices: Arc<VoicesFlags>,
     /// The desk is closing: write nothing more to the state.
     writes_off: AtomicBool,
     wake: Mutex<Wake>,
@@ -284,12 +301,13 @@ impl Poller {
     /// With `framelog`, the thread also prints once a second how many
     /// frames were built and how many looks it took in that second.
     pub fn spawn(base: PathBuf, ctx: egui::Context, framelog: bool) -> Poller {
-        let mut looker = Looker::new(base);
+        let voices = Arc::new(VoicesFlags::default());
+        let mut looker = Looker::new(base, Arc::clone(&voices));
         let first = looker.look(&World::empty(), false);
         let shared = Arc::new(Shared {
             world: Mutex::new(Arc::new(first)),
             listen_in_flight: AtomicBool::new(false),
-            setup_running: AtomicBool::new(false),
+            voices,
             writes_off: AtomicBool::new(false),
             wake: Mutex::new(Wake { nudged: false, stop: false }),
             cv: Condvar::new(),
@@ -318,8 +336,18 @@ impl Poller {
 
     /// Tells the poller the voices are being downloaded (or no longer are).
     /// Call `nudge` after it ends, so the voices are looked for at once.
+    /// A look that overlapped a start or an end is not believed.
     pub fn set_setup_running(&self, on: bool) {
-        self.shared.setup_running.store(on, Ordering::Relaxed);
+        let _ = self.shared.voices.era.try_update(Ordering::SeqCst, Ordering::SeqCst, |e| {
+            (on == (e % 2 == 0)).then_some(e + 1)
+        });
+    }
+
+    /// The engine said it has no voices: look for them again at the next
+    /// look, even if they were found before.
+    pub fn voices_lost(&self) {
+        self.shared.voices.lost.store(true, Ordering::SeqCst);
+        self.nudge();
     }
 
     /// From now on the poller saves no place and marks nothing finished.
@@ -396,7 +424,6 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
             }
         }
         let started = Instant::now();
-        looker.setup_running = shared.setup_running.load(Ordering::Relaxed);
         let next = looker.look(&prev, shared.listen_in_flight.load(Ordering::Relaxed));
         // Once the desk is closing, the poller writes nothing more: closing
         // stops the player and clears the active item itself.
@@ -487,12 +514,12 @@ struct Looker {
     voices_ok: bool,
     /// When voices were last looked for.
     voices_checked: Option<Instant>,
-    /// The desk is downloading the voices.
-    setup_running: bool,
+    /// What the desk says about the voices.
+    flags: Arc<VoicesFlags>,
 }
 
 impl Looker {
-    fn new(base: PathBuf) -> Looker {
+    fn new(base: PathBuf, flags: Arc<VoicesFlags>) -> Looker {
         Looker {
             base,
             last_library: None,
@@ -503,7 +530,7 @@ impl Looker {
             grew_at: None,
             voices_ok: false,
             voices_checked: None,
-            setup_running: false,
+            flags,
         }
     }
 
@@ -608,12 +635,33 @@ impl Looker {
             },
         ));
 
-        if voices_check_due(self.voices_ok, self.setup_running, self.voices_checked.map(|t| t.elapsed())) {
-            self.voices_checked = Some(Instant::now());
-            self.voices_ok = ear::engine::engine_available(&base);
-        }
+        self.look_for_voices(&base);
 
         World { snap, lib, doc, current, phase, voices_ok: self.voices_ok }
+    }
+
+    /// Looks for voices while they are missing, at most once a second and
+    /// never during a download this desk started. A look that overlapped a
+    /// download's start or end is thrown away, so half a download cannot
+    /// latch `voices_ok`; the desk nudges after a download ends, so the
+    /// next look comes at once.
+    fn look_for_voices(&mut self, base: &Path) {
+        if self.flags.lost.swap(false, Ordering::SeqCst) {
+            self.voices_ok = false;
+            self.voices_checked = None;
+        }
+        let before = self.flags.era.load(Ordering::SeqCst);
+        let running = before % 2 == 1;
+        if !voices_check_due(self.voices_ok, running, self.voices_checked.map(|t| t.elapsed())) {
+            return;
+        }
+        self.voices_checked = Some(Instant::now());
+        let found = ear::engine::engine_available(base);
+        if voices_look_counts(before, self.flags.era.load(Ordering::SeqCst)) {
+            self.voices_ok = found;
+        } else {
+            self.voices_checked = None;
+        }
     }
 
     /// Loads the active item's document; for a session, keeps its manifest.
@@ -940,6 +988,18 @@ mod tests {
         assert!(!voices_check_due(true, false, s(60_000)));
         // not while the download runs: half a download can look like voices
         assert!(!voices_check_due(false, true, s(60_000)));
+    }
+
+    #[test]
+    fn a_look_overlapping_a_download_is_not_believed() {
+        assert!(voices_look_counts(0, 0));
+        assert!(voices_look_counts(4, 4));
+        // a download was running when it began
+        assert!(!voices_look_counts(1, 1));
+        // one started while it ran, or one ended while it ran
+        assert!(!voices_look_counts(0, 1));
+        assert!(!voices_look_counts(1, 2));
+        assert!(!voices_look_counts(0, 2));
     }
 
     #[test]

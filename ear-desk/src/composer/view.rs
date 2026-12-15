@@ -1,6 +1,6 @@
 //! The composer's views: the front door, the sheet and the New button.
 
-use super::{detected_label, enter_does, Composer, ComposerEvent, Detected, EnterDoes, Focus, Setup};
+use super::{details_text, detected_label, enter_does, Composer, ComposerEvent, Detected, EnterDoes, Focus, Setup};
 use crate::icons;
 use crate::prefs::{Motion, Prefs};
 use crate::theme::{Tokens, BOLD};
@@ -69,6 +69,13 @@ const VOICES_PT: f32 = 16.0;
 const VOICES_ICON_GAP: f32 = 12.0;
 const VOICES_BTN_TOP: f32 = 14.0;
 const VOICES_BELOW: f32 = 28.0;
+/// After a failure: the line saying how to run setup by hand and the
+/// details, smaller, with the gaps above them, and at most six lines of
+/// details.
+const VOICES_SMALL_PT: f32 = 13.0;
+const VOICES_LINE_GAP: f32 = 4.0;
+const VOICES_DETAIL_TOP: f32 = 12.0;
+const VOICES_DETAIL_ROWS: usize = 6;
 
 const SHEET_W: f32 = 640.0;
 const SHEET_TOP: f32 = 70.0;
@@ -95,6 +102,7 @@ const NEEDS_VOICES: &str = "Download the voices first.";
 const VOICES_NEEDED: &str = "ear needs its voices before it can talk.";
 const VOICES_RUNNING: &str = "Downloading voices. About 400 MB, so give it a few minutes.";
 const VOICES_FAILED: &str = "The voices didn't install. Check your connection and try again.";
+const VOICES_BY_HAND: &str = "Or run: ear-cli setup";
 
 /// The box's id, the same in the front door and the sheet.
 pub fn box_id() -> Id {
@@ -597,13 +605,15 @@ pub fn show_front_door(
 }
 
 /// The card saying the voices are missing, with the button that downloads
-/// them, as wide as `ui`. True when its button was pressed.
+/// them, as wide as `ui`. True when its button was pressed. After a failure
+/// it says how to run setup by hand, and a Details button shows what went
+/// wrong beneath, for keyboard and screen reader users too.
 pub fn voices_card(ui: &mut egui::Ui, s: &Setup, t: &Tokens, prefs: &Prefs) -> bool {
-    let w = ui.available_width();
     let (say, ink) = match s {
         Setup::Needed => (VOICES_NEEDED, t.text),
         Setup::Running => (VOICES_RUNNING, t.text),
         Setup::Failed(_) => (VOICES_FAILED, t.danger),
+        Setup::Ready => return false,
     };
     let btn = match s {
         Setup::Needed => Some(Btn {
@@ -622,25 +632,56 @@ pub fn voices_card(ui: &mut egui::Ui, s: &Setup, t: &Tokens, prefs: &Prefs) -> b
             hover: "Download the voices again, about 400 MB.",
             enabled: true,
         }),
-        Setup::Running => None,
+        _ => None,
     };
+    let failed = match s {
+        Setup::Failed(d) => Some(d.as_str()),
+        _ => None,
+    };
+    let open_id = ui.scope_id().with("voices_details_open");
+    let open = failed.is_some() && ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+
+    // Everything is laid out first, so the card's height is known.
+    let w = ui.available_width();
     // The words keep their place whether or not an icon sits beside them.
     let text_left = CARD_PAD_X + ICON + VOICES_ICON_GAP;
     let text_w = (w - text_left - CARD_PAD_X).max(0.0);
     let words = ui.painter().layout(say.to_string(), regular(VOICES_PT), ink, text_w);
     let first_row = words.rows.first().map_or(ICON, |r| r.rect().height());
-    let btn_part = if btn.is_some() { VOICES_BTN_TOP + BTN_H } else { 0.0 };
-    let h = (2.0 * CARD_PAD_Y + words.size().y.max(ICON) + btn_part).ceil();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, say));
+    let by_hand = failed.map(|_| ui.painter().layout(VOICES_BY_HAND.to_string(), regular(VOICES_SMALL_PT), t.text2, text_w));
+    let detail = failed.filter(|_| open).map(|d| {
+        let mut job = LayoutJob::single_section(details_text(d), TextFormat::simple(regular(VOICES_SMALL_PT), t.text2));
+        job.wrap = egui::text::TextWrapping {
+            max_width: text_w,
+            max_rows: VOICES_DETAIL_ROWS,
+            break_anywhere: true,
+            overflow_character: Some('\u{2026}'),
+        };
+        ui.painter().layout_job(job)
+    });
+    let mut h = 2.0 * CARD_PAD_Y + words.size().y.max(ICON);
+    if let Some(g) = &by_hand {
+        h += VOICES_LINE_GAP + g.size().y;
+    }
+    if btn.is_some() {
+        h += VOICES_BTN_TOP + BTN_H;
+    }
+    if let Some(g) = &detail {
+        h += VOICES_DETAIL_TOP + g.size().y;
+    }
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h.ceil()), Sense::hover());
+    let spoken = if failed.is_some() { format!("{say} {VOICES_BY_HAND}") } else { say.to_string() };
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &spoken));
     let radius = CornerRadius::same(CARD_RADIUS);
     let painter = ui.painter();
     painter.rect_filled(rect, radius, t.raised);
     painter.rect_stroke(rect, radius, Stroke::new(1.0, t.edge), StrokeKind::Inside);
 
-    let top = rect.top() + CARD_PAD_Y;
+    let left = rect.left() + text_left;
+    let mut y = rect.top() + CARD_PAD_Y;
     let mark = Rect::from_center_size(
-        Pos2::new(rect.left() + CARD_PAD_X + ICON / 2.0, (top + first_row / 2.0).round()),
+        Pos2::new(rect.left() + CARD_PAD_X + ICON / 2.0, (y + first_row / 2.0).round()),
         Vec2::splat(ICON),
     );
     match s {
@@ -648,22 +689,47 @@ pub fn voices_card(ui: &mut egui::Ui, s: &Setup, t: &Tokens, prefs: &Prefs) -> b
         Setup::Failed(_) => icons::warning(painter, mark, t.danger),
         // With Motion Off the words say it on their own.
         Setup::Running if prefs.motion != Motion::Off => crate::reader::spinner(ui, mark, t, prefs.motion),
-        Setup::Running => {}
+        _ => {}
     }
-    let text_rect = Rect::from_min_size(Pos2::new(rect.left() + text_left, top), words.size());
-    ui.painter().galley(text_rect.min, words, ink);
-    if let Setup::Failed(detail) = s {
-        ui.interact(text_rect, ui.scope_id().with("voices_details"), Sense::hover()).on_hover_ui(|ui| {
-            ui.set_max_width(480.0);
-            ui.label(RichText::new("Details").font(bold(14.0)).color(t.text));
-            ui.label(RichText::new(detail).font(regular(14.0)).color(t.text2));
-            ui.label(RichText::new("Or run: ear-cli setup").font(regular(14.0)).color(t.text2));
-        });
+    let words_rect = Rect::from_min_size(Pos2::new(left, y), words.size());
+    ui.painter().galley(words_rect.min, words.clone(), ink);
+    y += words.size().y.max(ICON);
+    if let Some(g) = by_hand {
+        y += VOICES_LINE_GAP;
+        ui.painter().galley(Pos2::new(left, y), g.clone(), t.text2);
+        y += g.size().y;
     }
-    let Some(b) = btn else { return false };
-    let bw = btn_width(ui, &b).min(text_w);
-    let at = Pos2::new(rect.left() + text_left, rect.bottom() - CARD_PAD_Y - BTN_H);
-    button(ui, Rect::from_min_size(at, Vec2::new(bw, BTN_H)), ui.scope_id().with("voices_button"), &b, t)
+    let mut pressed = false;
+    if let Some(b) = btn {
+        y += VOICES_BTN_TOP;
+        let bw = btn_width(ui, &b).min(text_w);
+        let r = Rect::from_min_size(Pos2::new(left, y), Vec2::new(bw, BTN_H));
+        pressed = button(ui, r, ui.scope_id().with("voices_button"), &b, t);
+        if failed.is_some() {
+            let d = Btn {
+                kind: Kind::Ghost,
+                label: "Details",
+                icon: Some(if open { icons::arrow_up } else { icons::arrow_down }),
+                key: None,
+                hover: if open { "Hide what went wrong." } else { "Show what went wrong." },
+                enabled: true,
+            };
+            let dw = btn_width(ui, &d);
+            let dr = Rect::from_min_size(
+                Pos2::new(r.right() + GAP, r.center().y - GHOST_H / 2.0),
+                Vec2::new(dw, GHOST_H),
+            );
+            if button(ui, dr, ui.scope_id().with("voices_details"), &d, t) {
+                ui.data_mut(|m| m.insert_temp(open_id, !open));
+            }
+        }
+        y += BTN_H;
+    }
+    if let Some(g) = detail {
+        y += VOICES_DETAIL_TOP;
+        ui.painter().galley(Pos2::new(left, y), g, t.text2);
+    }
+    pressed
 }
 
 /// The card for the most recent Continue item. True when pressed.

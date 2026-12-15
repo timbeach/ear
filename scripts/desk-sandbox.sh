@@ -86,6 +86,21 @@ cmd_start() {
   (cd "$ROOT" && cargo build --workspace)
   [ "$profile" = debug ] || (cd "$ROOT" && cargo build --release --workspace)
 
+  # --empty really starts empty: clear the sandbox's own data folder, so
+  # nothing left by an earlier start (such as links to the real voices) stays.
+  # Nothing follows links here: find does not, and rm removes a link, never
+  # its target.
+  if [ "$empty" = 1 ]; then
+    local clear="$SB/data/ear"
+    case "$clear" in
+      "$ROOT/target/desk-sandbox/"*) ;;
+      *) die "refusing to clear $clear: not under $ROOT/target/desk-sandbox/" ;;
+    esac
+    [ ! -L "$SB" ] && [ ! -L "$SB/data" ] && [ ! -L "$clear" ] || die "refusing to clear $clear: it is reached through a link"
+    if [ -d "$clear" ]; then
+      find "$clear" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    fi
+  fi
   mkdir -p "$SB/data/ear" "$SB/run/ear" "$SB/config" "$SB/shots"
   chmod 700 "$SB/run"
 
