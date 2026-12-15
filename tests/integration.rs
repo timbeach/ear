@@ -6,6 +6,15 @@ use ear::config::Config;
 use ear::engine::{piper_engine, Synth};
 
 #[test]
+fn after_forbidding_the_engine_cannot_reach_the_player() {
+    ear::mpv::forbid_real_player();
+    let e = ear::mpv::Mpv::connect().err().expect("connect must refuse");
+    assert!(e.to_string().contains("tests never touch the real player"), "{e}");
+    assert!(ear::mpv::Mpv::connect_or_spawn().is_err());
+    assert!(ear::mpv::Mpv::connect_or_spawn_at(ear::mpv::Mpv::socket_path()).is_err());
+}
+
+#[test]
 #[ignore]
 fn piper_synthesizes_real_audio() {
     ear::mpv::forbid_real_player();

@@ -194,8 +194,24 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The CLI's tests link the engine built normally, where its own
+    /// test-only refusal is not compiled in. Every test here calls this
+    /// first, so nothing it runs can reach the owner's real player.
+    fn no_real_player() {
+        ear::mpv::forbid_real_player();
+    }
+
+    #[test]
+    fn after_no_real_player_the_engine_cannot_reach_the_player() {
+        no_real_player();
+        let e = ear::mpv::Mpv::connect().err().expect("connect must refuse");
+        assert!(e.to_string().contains("tests never touch the real player"), "{e}");
+        assert!(ear::mpv::Mpv::connect_or_spawn().is_err());
+    }
+
     #[test]
     fn positional_inputs_parse() {
+        no_real_player();
         let c = Cli::parse_from(["ear-cli", "a.md", "https://x.com", "--fast"]);
         assert_eq!(c.inputs, vec!["a.md", "https://x.com"]);
         assert!(c.fast);
@@ -204,6 +220,7 @@ mod tests {
 
     #[test]
     fn subcommands_win_over_positionals() {
+        no_real_player();
         let c = Cli::parse_from(["ear-cli", "toggle"]);
         assert!(matches!(c.cmd, Some(Cmd::Toggle)));
         assert!(c.inputs.is_empty());
@@ -211,12 +228,14 @@ mod tests {
 
     #[test]
     fn speed_takes_rate() {
+        no_real_player();
         let c = Cli::parse_from(["ear-cli", "speed", "1.4"]);
         assert!(matches!(c.cmd, Some(Cmd::Speed { rate }) if (rate - 1.4).abs() < 1e-9));
     }
 
     #[test]
     fn tier_forcing() {
+        no_real_player();
         let c = Cli::parse_from(["ear-cli", "x.md", "--rich"]);
         assert_eq!(force_tier(&c).unwrap(), Some(Tier::Rich));
         let c = Cli::parse_from(["ear-cli", "x.md", "--engine", "piper"]);

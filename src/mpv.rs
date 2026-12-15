@@ -1,3 +1,6 @@
+// Tests never touch a real player: `connect` and `connect_or_spawn` refuse under test.
+// A test in another crate (the desk, the CLI, tests/) calls `forbid_real_player()` first.
+// To test player commands, use `Mpv::at` with a fake socket (see `tests::fake_mpv`).
 use crate::config;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
