@@ -273,19 +273,20 @@ pub fn play_item(base: &Path, slug: &str) -> Result<()> {
     }
     let mpv = Mpv::connect_or_spawn()?;
     let _ = crate::play::save_interrupt_resume(base, &mpv);
-    let mut st = session::load_state(base);
-    session::activate(&mut st, None, Some(slug.to_string()));
     let duration = std::fs::read_to_string(ogg.with_extension("json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v["duration"].as_f64());
-    let saved = st.shelf_resume.get(slug).copied();
-    let start = start_position(saved, duration);
-    if saved.is_some() && start.is_none() {
-        st.shelf_resume.remove(slug);
-        st.shelf_resume_at.remove(slug);
-    }
-    session::save_state(base, &st)?;
+    let start = session::update_state(base, |st| {
+        session::activate(st, None, Some(slug.to_string()));
+        let saved = st.shelf_resume.get(slug).copied();
+        let start = start_position(saved, duration);
+        if saved.is_some() && start.is_none() {
+            st.shelf_resume.remove(slug);
+            st.shelf_resume_at.remove(slug);
+        }
+        start
+    })?;
     mpv.loadfile(&ogg, "replace")?;
     let _ = mpv.unpause();
     if let Some(secs) = start {
@@ -322,17 +323,23 @@ fn remove_item_with(base: &Path, slug: &str, player: impl FnOnce() -> Option<Mpv
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v["title"].as_str().map(String::from))
         .unwrap_or_else(|| slug.to_string());
-    let mut st = session::load_state(base);
-    if st.active_shelf.as_deref() == Some(slug) {
+    // The state lets go of the item first, then the player is stopped, so
+    // no player call happens under the state lock.
+    let was_playing = session::update_state(base, |st| {
+        let playing = st.active_shelf.as_deref() == Some(slug);
+        if playing {
+            let s = st.active_session.clone();
+            session::activate(st, s, None);
+        }
+        st.shelf_resume.remove(slug);
+        st.shelf_resume_at.remove(slug);
+        playing
+    })?;
+    if was_playing {
         if let Some(mpv) = player() {
             let _ = mpv.stop();
         }
-        let s = st.active_session.clone();
-        session::activate(&mut st, s, None);
     }
-    st.shelf_resume.remove(slug);
-    st.shelf_resume_at.remove(slug);
-    session::save_state(base, &st)?;
     std::fs::remove_file(&ogg).with_context(|| format!("removing {}", ogg.display()))?;
     std::fs::remove_file(ogg.with_extension("json")).ok();
     Ok(title)
@@ -378,19 +385,27 @@ fn trash_item_with(base: &Path, slug: &str, player: impl FnOnce() -> Option<Mpv>
     }
     std::fs::create_dir_all(&trash)?;
     move_item(&shelf_dir(base), &trash, slug)?;
-    let mut st = session::load_state(base);
-    if st.active_shelf.as_deref() == Some(slug) {
-        // The state is saved before the player is stopped, so a failed save
-        // can still put the files back and leave everything as it was.
-        let s = st.active_session.clone();
-        session::activate(&mut st, s, None);
-        if let Err(e) = session::save_state(base, &st) {
+    // The state is saved before the player is stopped, so a failed save
+    // can still put the files back and leave everything as it was.
+    let was_playing = session::update_state(base, |st| {
+        let playing = st.active_shelf.as_deref() == Some(slug);
+        if playing {
+            let s = st.active_session.clone();
+            session::activate(st, s, None);
+        }
+        playing
+    });
+    match was_playing {
+        Err(e) => {
             let _ = move_item(&trash, &shelf_dir(base), slug);
             return Err(e);
         }
-        if let Some(mpv) = player() {
-            let _ = mpv.stop();
+        Ok(true) => {
+            if let Some(mpv) = player() {
+                let _ = mpv.stop();
+            }
         }
+        Ok(false) => {}
     }
     Ok(title)
 }
@@ -440,18 +455,14 @@ pub fn restore_item(base: &Path, slug: &str) -> Result<String> {
     };
     move_item_as(&trash, slug, &shelf, &to)?;
     if to != slug {
-        let mut st = session::load_state(base);
-        let secs = st.shelf_resume.remove(slug);
-        let at = st.shelf_resume_at.remove(slug);
-        if secs.is_some() || at.is_some() {
-            if let Some(v) = secs {
+        session::update_state(base, |st| {
+            if let Some(v) = st.shelf_resume.remove(slug) {
                 st.shelf_resume.insert(to.clone(), v);
             }
-            if let Some(v) = at {
+            if let Some(v) = st.shelf_resume_at.remove(slug) {
                 st.shelf_resume_at.insert(to.clone(), v);
             }
-            session::save_state(base, &st)?;
-        }
+        })?;
     }
     Ok(to)
 }
@@ -464,15 +475,11 @@ pub fn purge_trash(base: &Path) -> Result<()> {
         std::fs::remove_dir_all(&trash)
             .with_context(|| format!("emptying {}", trash.display()))?;
     }
-    let mut st = session::load_state(base);
     let gone = |slug: &String| !shelf_dir(base).join(format!("{slug}.ogg")).exists();
-    let before = (st.shelf_resume.len(), st.shelf_resume_at.len());
-    st.shelf_resume.retain(|k, _| !gone(k));
-    st.shelf_resume_at.retain(|k, _| !gone(k));
-    if before != (st.shelf_resume.len(), st.shelf_resume_at.len()) {
-        session::save_state(base, &st)?;
-    }
-    Ok(())
+    session::update_state(base, |st| {
+        st.shelf_resume.retain(|k, _| !gone(k));
+        st.shelf_resume_at.retain(|k, _| !gone(k));
+    })
 }
 
 /// Remove by the 1-based number shown in `ear ls`.
@@ -769,6 +776,27 @@ mod tests {
             assert_eq!(st.activation, before.wrapping_add(1));
             let sent = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("no stop was sent");
             assert_eq!(sent, r#"{"command":["stop"]}"#, "the player is stopped");
+        }
+    }
+
+    #[test]
+    fn an_item_started_while_the_removed_one_is_being_stopped_stays_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        for (slug, trash) in [("a", false), ("b", true)] {
+            fake_item(&base, slug, "X");
+            session::update_state(&base, |st| session::activate(st, None, Some(slug.into()))).unwrap();
+            // While the player is being reached, something else starts.
+            let player = || {
+                session::update_state(&base, |st| session::activate(st, None, Some("other".into()))).unwrap();
+                None
+            };
+            if trash {
+                trash_item_with(&base, slug, player).unwrap();
+            } else {
+                remove_item_with(&base, slug, player).unwrap();
+            }
+            assert_eq!(session::load_state(&base).active_shelf.as_deref(), Some("other"), "the start stands");
         }
     }
 

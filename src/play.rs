@@ -21,12 +21,16 @@ pub fn run_session(
     title: &str,
     source: &str,
 ) -> Result<String> {
-    let m = start_session(base, engine, paras, kinds, title, source)?;
-    synth_tail(base, mpv, engine, &m, 0, true)?;
+    let (m, activation) = start_session(base, engine, paras, kinds, title, source, None)?
+        .expect("an unconditional start always starts");
+    synth_tail_bound(base, mpv, engine, &m, 0, true, activation, &mut || {})?;
     Ok(m.id)
 }
 
-/// Create a session for `paras` and make it the active item.
+/// Create a session for `paras` and make it the active item. Returns the
+/// manifest and the activation the start established. With `unless_moved_on`
+/// set, the session is made active only if the activation is still that one;
+/// otherwise it returns `None` and the active item is left alone.
 fn start_session(
     base: &Path,
     engine: &dyn Synth,
@@ -34,15 +38,20 @@ fn start_session(
     kinds: &[ParaKind],
     title: &str,
     source: &str,
-) -> Result<session::Manifest> {
+    unless_moved_on: Option<u64>,
+) -> Result<Option<(session::Manifest, u64)>> {
     let m = session::new_session_kinds(
         base, title, source, engine.name(), engine.voice(), paras, kinds,
     )?;
-    let mut st = session::load_state(base);
-    session::activate(&mut st, Some(m.id.clone()), None);
-    st.active_offset = 0;
-    session::save_state(base, &st)?;
-    Ok(m)
+    let activation = session::update_state(base, |st| {
+        if unless_moved_on.is_some_and(|a| a != st.activation) {
+            return None;
+        }
+        session::activate(st, Some(m.id.clone()), None);
+        st.active_offset = 0;
+        Some(st.activation)
+    })?;
+    Ok(activation.map(|a| (m, a)))
 }
 
 /// True while `id` is still the active session of the same activation.
@@ -139,9 +148,7 @@ pub fn stop_at(base: &Path, mpv: &Mpv) -> Result<()> {
 
 /// Forget the active item (session and shelf) in the saved state.
 fn clear_active(base: &Path) -> Result<()> {
-    let mut st = session::load_state(base);
-    session::activate(&mut st, None, None);
-    session::save_state(base, &st)
+    session::update_state(base, |st| session::activate(st, None, None))
 }
 
 /// Toggle pause. When that leaves the player paused, save the place so a
@@ -162,21 +169,43 @@ fn after_toggle(base: &Path, mpv: &Mpv, paused: bool) -> Result<()> {
     if paused {
         return save_position(base, mpv);
     }
-    let mut st = session::load_state(base);
-    let Some(id) = st.active_session.clone() else {
-        return Ok(());
-    };
-    let before = st.resume.len();
-    st.resume.retain(|r| r.session != id);
-    if st.resume.len() != before {
-        session::save_state(base, &st)?;
-    }
-    Ok(())
+    session::update_state(base, |st| {
+        if let Some(id) = st.active_session.clone() {
+            st.resume.retain(|r| r.session != id);
+        }
+    })
 }
 
-/// The active item played to its end: forget its place and the active ids.
+/// The active item played to its end: forget its place and the active ids,
+/// whatever the active item is. Prefer `mark_finished_if`, which checks that
+/// the item that ended is still the active one.
 pub fn mark_finished(base: &Path) -> Result<()> {
-    let mut st = session::load_state(base);
+    session::update_state(base, finish_active)
+}
+
+/// `mark_finished`, but only while the active item is still `session` or
+/// `shelf` in activation `activation` (the item seen ending). Returns
+/// whether it was; otherwise nothing changes, so an item started meanwhile
+/// is neither stopped in the state nor loses its place.
+pub fn mark_finished_if(
+    base: &Path,
+    activation: u64,
+    session: Option<&str>,
+    shelf: Option<&str>,
+) -> Result<bool> {
+    session::update_state(base, |st| {
+        let same = st.activation == activation
+            && st.active_session.as_deref() == session
+            && st.active_shelf.as_deref() == shelf;
+        if same {
+            finish_active(st);
+        }
+        same
+    })
+}
+
+/// Forget the active item's place and the active ids.
+fn finish_active(st: &mut session::State) {
     if let Some(slug) = st.active_shelf.clone() {
         st.shelf_resume.remove(&slug);
         st.shelf_resume_at.remove(&slug);
@@ -184,38 +213,36 @@ pub fn mark_finished(base: &Path) -> Result<()> {
     if let Some(id) = st.active_session.clone() {
         st.resume.retain(|r| r.session != id);
     }
-    session::activate(&mut st, None, None);
-    session::save_state(base, &st)
+    session::activate(st, None, None);
 }
 
 /// Put a removed resume point back, replacing any point for the same
 /// session. Used by the desk's Undo.
 pub fn restore_resume(base: &Path, rp: ResumePoint) -> Result<()> {
-    let mut st = session::load_state(base);
-    st.resume.retain(|r| r.session != rp.session);
-    st.resume.push(rp);
-    session::save_state(base, &st)
+    session::update_state(base, |st| {
+        st.resume.retain(|r| r.session != rp.session);
+        st.resume.push(rp);
+    })
 }
 
 /// `save_position`, then forget the active shelf item: used when something
 /// else is about to replace it.
 pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
     save_position(base, mpv)?;
-    let mut st = session::load_state(base);
-    if st.active_shelf.is_some() {
-        let s = st.active_session.clone();
-        session::activate(&mut st, s, None);
-        session::save_state(base, &st)?;
-    }
-    Ok(())
+    session::update_state(base, |st| {
+        if st.active_shelf.is_some() {
+            let s = st.active_session.clone();
+            session::activate(st, s, None);
+        }
+    })
 }
 
 /// If the active item is a shelf item or a kokoro-tier (long-form) session,
 /// record where playback is, stamped with the time, so it can be resumed.
 ///
-/// The player is read first; the state is then loaded, changed and saved in
-/// one short span with no player call inside it. If the active item, its
-/// activation or its playlist offset changed while the player was being
+/// The player is read first, with no lock held; the state is then changed
+/// in one locked update with no player call inside it. If the active item,
+/// its activation or its playlist offset changed while the player was being
 /// read, the place read belongs to something else, and nothing is written.
 pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
     let seen = session::load_state(base);
@@ -225,24 +252,22 @@ pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
         if secs <= 1.0 {
             return Ok(());
         }
-        let mut st = session::load_state(base);
-        if !same_item(&seen, &st) {
-            return Ok(());
-        }
-        st.shelf_resume.insert(slug.clone(), secs);
-        st.shelf_resume_at.insert(slug, session::now_epoch());
-        return session::save_state(base, &st);
+        return session::update_state(base, |st| {
+            if same_item(&seen, st) {
+                st.shelf_resume.insert(slug.clone(), secs);
+                st.shelf_resume_at.insert(slug, session::now_epoch());
+            }
+        });
     }
     let Some(active) = seen.active_session.clone() else {
         return Ok(());
     };
     let Ok(m) = session::load_manifest(base, &active) else {
-        let mut st = session::load_state(base);
-        if !same_item(&seen, &st) {
-            return Ok(());
-        }
-        session::activate(&mut st, None, None);
-        return session::save_state(base, &st);
+        return session::update_state(base, |st| {
+            if same_item(&seen, st) {
+                session::activate(st, None, None);
+            }
+        });
     };
     if m.engine != "kokoro" {
         return Ok(());
@@ -256,19 +281,19 @@ pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
         return Ok(());
     }
     let secs = secs(mpv);
-    let mut st = session::load_state(base);
-    if !same_item(&seen, &st) {
-        return Ok(());
-    }
-    st.resume.retain(|r| r.session != active);
-    st.resume.push(ResumePoint {
-        session: active,
-        chunk_idx: st.active_offset + pos as usize,
-        secs,
-        title: m.title.clone(),
-        saved_at: session::now_epoch(),
-    });
-    session::save_state(base, &st)
+    session::update_state(base, |st| {
+        if !same_item(&seen, st) {
+            return;
+        }
+        st.resume.retain(|r| r.session != active);
+        st.resume.push(ResumePoint {
+            session: active,
+            chunk_idx: st.active_offset + pos as usize,
+            secs,
+            title: m.title.clone(),
+            saved_at: session::now_epoch(),
+        });
+    })
 }
 
 /// Whether two states name the same active item in the same activation,
@@ -304,10 +329,10 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
     let _ = save_interrupt_resume(base, &mpv);
     // Retire whatever was playing before touching the player, so its loop
     // stops instead of feeding the new playlist.
-    let mut st = session::load_state(base);
-    session::activate(&mut st, None, None);
-    session::save_state(base, &st)?;
-    let mut ours = st.activation;
+    let mut ours = session::update_state(base, |st| {
+        session::activate(st, None, None);
+        st.activation
+    })?;
     let _ = mpv.stop();
     let _ = mpv.set_speed(cfg.default_speed);
     let _ = mpv.unpause();
@@ -319,21 +344,32 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
         }
         Tier::Rich => {
             let mut kokoro = engine::kokoro_engine(cfg, voice);
-            let tried = start_session(base, &kokoro, &paras, &kinds, &title, &source).and_then(|m| {
-                ours = session::load_state(base).activation;
-                synth_tail(base, &mpv, &mut kokoro, &m, 0, true)
-            });
+            let tried = start_session(base, &kokoro, &paras, &kinds, &title, &source, None)
+                .and_then(|started| {
+                    let (m, a) = started.expect("an unconditional start always starts");
+                    ours = a;
+                    synth_tail_bound(base, &mpv, &mut kokoro, &m, 0, true, a, &mut || {})
+                });
             match tried {
                 Ok(()) => Ok(()),
-                // Something else was started meanwhile: leave it alone.
-                Err(e) if session::load_state(base).activation != ours => {
-                    eprintln!("ear-cli: kokoro failed ({e}); not falling back, another item is playing");
-                    Ok(())
-                }
                 Err(e) => {
-                    eprintln!("ear-cli: kokoro failed ({e}); falling back to piper");
+                    // Fall back only if nothing else was started meanwhile;
+                    // the check and the start are one locked update.
                     let mut piper = engine::piper_engine(cfg, None);
-                    run_session(base, &mpv, &mut piper, &paras, &kinds, &title, &source).map(|_| ())
+                    match start_session(base, &piper, &paras, &kinds, &title, &source, Some(ours)) {
+                        Ok(Some((m, a))) => {
+                            eprintln!("ear-cli: kokoro failed ({e}); falling back to piper");
+                            synth_tail_bound(base, &mpv, &mut piper, &m, 0, true, a, &mut || {})
+                        }
+                        Ok(None) => {
+                            eprintln!("ear-cli: kokoro failed ({e}); not falling back, another item is playing");
+                            Ok(())
+                        }
+                        Err(e2) => {
+                            eprintln!("ear-cli: kokoro failed ({e}); falling back to piper");
+                            Err(e2)
+                        }
+                    }
                 }
             }
         }
@@ -396,11 +432,11 @@ fn resume_session_at(
     let _ = save_interrupt_resume(base, mpv);
     // Switch the active item before touching the player, so the old item's
     // loop stops instead of appending to the resumed playlist.
-    let mut st = session::load_state(base);
-    session::activate(&mut st, Some(rp.session.clone()), None);
-    let activation = st.activation;
-    st.active_offset = rp.chunk_idx;
-    session::save_state(base, &st)?;
+    let activation = session::update_state(base, |st| {
+        session::activate(st, Some(rp.session.clone()), None);
+        st.active_offset = rp.chunk_idx;
+        st.activation
+    })?;
     let _ = mpv.stop();
     let _ = mpv.set_speed(cfg.default_speed);
     let _ = mpv.unpause();
@@ -415,13 +451,18 @@ fn resume_session_at(
     }
     // Once audio is playing, the point is redundant. With nothing loaded yet,
     // keep the point resumed from (not one the interrupt may have saved), so
-    // a failed or killed continue_session loses nothing.
-    let mut st = session::load_state(base);
-    st.resume.retain(|r| r.session != rp.session);
-    if next == rp.chunk_idx {
-        st.resume.push(rp.clone());
-    }
-    session::save_state(base, &st)?;
+    // a failed or killed continue_session loses nothing. If another item took
+    // over while the player was loading, the place is that item's business
+    // now (its start may just have saved this session's place): leave it.
+    session::update_state(base, |st| {
+        if st.activation != activation {
+            return;
+        }
+        st.resume.retain(|r| r.session != rp.session);
+        if next == rp.chunk_idx {
+            st.resume.push(rp.clone());
+        }
+    })?;
     println!("resuming: {} (paragraph {})", rp.title, rp.chunk_idx + 1);
     Ok(Resumed { missing_from: (next < m.chunks.len()).then_some(next), activation })
 }
@@ -452,7 +493,8 @@ pub fn continue_session(
 /// `continue_session` with the player and engine given. When nothing was
 /// loaded by the resume (`from` is the resumed paragraph), the first chunk
 /// replaces the playlist; otherwise it is appended after what is there. Once
-/// the first chunk is loaded, the session's resume point is dropped.
+/// the first chunk is loaded, the session's resume point is dropped, unless
+/// the activation has moved on by then.
 fn continue_session_at(
     base: &Path,
     mpv: &Mpv,
@@ -469,12 +511,11 @@ fn continue_session_at(
     synth_tail_bound(base, mpv, engine, m, from, from == st.active_offset, activation, &mut || {
         if !dropped {
             dropped = true;
-            let mut st = session::load_state(base);
-            let before = st.resume.len();
-            st.resume.retain(|r| r.session != m.id);
-            if st.resume.len() != before {
-                let _ = session::save_state(base, &st);
-            }
+            let _ = session::update_state(base, |st| {
+                if st.activation == activation {
+                    st.resume.retain(|r| r.session != m.id);
+                }
+            });
         }
     })
 }
@@ -482,13 +523,15 @@ fn continue_session_at(
 /// Drop a saved resume point. The session it pointed at becomes eligible for
 /// normal pruning again.
 pub fn clear_resume(base: &Path, session_id: &str) -> Result<()> {
-    let mut st = session::load_state(base);
-    let before = st.resume.len();
-    st.resume.retain(|r| r.session != session_id);
-    if st.resume.len() == before {
+    let found = session::update_state(base, |st| {
+        let before = st.resume.len();
+        st.resume.retain(|r| r.session != session_id);
+        st.resume.len() != before
+    })?;
+    if !found {
         bail!("no resume point for that session");
     }
-    session::save_state(base, &st)
+    Ok(())
 }
 
 /// Jump playback to an absolute paragraph of the active session. Fast path:
@@ -503,12 +546,12 @@ pub fn seek_to_paragraph(
     if idx >= m.chunks.len() {
         bail!("paragraph {idx} out of range");
     }
-    let mut st = session::load_state(base);
-    if st.active_session.as_deref() != Some(m.id.as_str()) {
+    let seen = session::load_state(base);
+    if seen.active_session.as_deref() != Some(m.id.as_str()) {
         bail!("session is not active");
     }
-    if idx >= st.active_offset {
-        return mpv.playlist_play_index(idx - st.active_offset);
+    if idx >= seen.active_offset {
+        return mpv.playlist_play_index(idx - seen.active_offset);
     }
     for i in idx..m.chunks.len() {
         if !m.chunk_path(base, i).exists() {
@@ -520,8 +563,13 @@ pub fn seek_to_paragraph(
         mpv.loadfile(&m.chunk_path(base, i), if i == idx { "replace" } else { "append" })?;
     }
     let _ = mpv.unpause();
-    st.active_offset = idx;
-    session::save_state(base, &st)
+    // The new offset belongs to the playlist just built, so it is written
+    // only if the session is still active in the same activation.
+    session::update_state(base, |st| {
+        if st.activation == seen.activation && st.active_session == seen.active_session {
+            st.active_offset = idx;
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1165,6 +1213,140 @@ mod tests {
         // The newer one still works.
         continue_session_at(dir.path(), &mpv, &mut fake, &m, 0, second.activation).unwrap();
         assert_eq!(fake.texts.len(), 5);
+    }
+
+    /// Fake mpv that answers success to everything and, the first time a
+    /// command containing `needle` arrives, runs `meanwhile` before answering:
+    /// something else changing the state while the player is busy.
+    fn fake_mpv_on(sock: &Path, needle: &'static str, meanwhile: impl FnOnce() + Send + 'static) {
+        let listener = UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            let mut meanwhile = Some(meanwhile);
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                    if line.contains(needle) {
+                        if let Some(f) = meanwhile.take() {
+                            f();
+                        }
+                    }
+                    let mut s = stream;
+                    s.write_all(b"{\"error\":\"success\",\"data\":null}\n").unwrap();
+                }
+            }
+        });
+    }
+
+    /// What another item's start does to a session it interrupts: it
+    /// becomes active and saves the session's place.
+    fn another_item_starts(base: &Path, interrupted: &str) {
+        session::update_state(base, |st| {
+            session::activate(st, None, Some("book".into()));
+            st.resume.retain(|r| r.session != interrupted);
+            st.resume.push(ResumePoint { session: interrupted.into(), chunk_idx: 4, secs: 2.0,
+                title: "Book".into(), saved_at: 99 });
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_continue_whose_activation_moved_on_keeps_the_saved_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let _rx = fake_mpv(&dir.path().join("mpv.sock"));
+        let m = session_with_resume(dir.path(), &[], 2);
+        let r = resume_session_at(dir.path(), &Config::default(), &Mpv::at(dir.path().join("mpv.sock")), &m.id).unwrap();
+        // Another item starts while the first chunk is being loaded.
+        let sock = dir.path().join("mpv2.sock");
+        let (base, id) = (dir.path().to_path_buf(), m.id.clone());
+        fake_mpv_on(&sock, "loadfile", move || another_item_starts(&base, &id));
+        continue_session_at(dir.path(), &Mpv::at(sock), &mut FakeSynth::new(), &m, r.missing_from.unwrap(), r.activation).unwrap();
+        let st = session::load_state(dir.path());
+        assert_eq!(st.active_shelf.as_deref(), Some("book"));
+        assert_eq!(st.resume.len(), 1, "the place saved by the interruption stays");
+        assert_eq!(st.resume[0].chunk_idx, 4);
+    }
+
+    #[test]
+    fn a_resume_overtaken_while_loading_keeps_the_place_the_new_start_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let m = session_with_resume(dir.path(), &[0, 1], 0);
+        let (base, id) = (dir.path().to_path_buf(), m.id.clone());
+        fake_mpv_on(&sock, "loadfile", move || another_item_starts(&base, &id));
+        resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
+        let st = session::load_state(dir.path());
+        assert_eq!(st.active_shelf.as_deref(), Some("book"), "the new start stands");
+        assert_eq!(st.resume.len(), 1);
+        assert_eq!(st.resume[0].chunk_idx, 4, "its saved place for the session stands");
+    }
+
+    #[test]
+    fn a_seek_overtaken_while_rebuilding_does_not_move_the_new_items_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunks: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let m = session::new_session(dir.path(), "T", "s", "kokoro", "v", &chunks).unwrap();
+        for i in 0..5 {
+            crate::engine::write_silence_wav(&m.chunk_path(dir.path(), i), 0.05).unwrap();
+        }
+        session::update_state(dir.path(), |st| {
+            session::activate(st, Some(m.id.clone()), None);
+            st.active_offset = 3;
+        })
+        .unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let (base, id) = (dir.path().to_path_buf(), m.id.clone());
+        fake_mpv_on(&sock, "\"stop\"", move || {
+            // The same session started again from the top: a new activation.
+            session::update_state(&base, |st| {
+                session::activate(st, Some(id), None);
+                st.active_offset = 0;
+            })
+            .unwrap();
+        });
+        seek_to_paragraph(dir.path(), &Mpv::at(sock), &m, 1).unwrap();
+        assert_eq!(session::load_state(dir.path()).active_offset, 0);
+    }
+
+    #[test]
+    fn mark_finished_if_ends_only_the_item_seen_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = session::update_state(dir.path(), |st| {
+            session::activate(st, None, Some("book".into()));
+            st.shelf_resume.insert("book".into(), 99.0);
+            st.activation
+        })
+        .unwrap();
+        // Another start of the same item came first: a new activation.
+        session::update_state(dir.path(), |st| session::activate(st, None, Some("book".into()))).unwrap();
+        assert!(!mark_finished_if(dir.path(), seen, None, Some("book")).unwrap());
+        let st = session::load_state(dir.path());
+        assert_eq!(st.active_shelf.as_deref(), Some("book"));
+        assert_eq!(st.shelf_resume["book"], 99.0);
+        // The current activation does end.
+        assert!(mark_finished_if(dir.path(), st.activation, None, Some("book")).unwrap());
+        let st = session::load_state(dir.path());
+        assert!(st.active_shelf.is_none() && st.shelf_resume.is_empty());
+    }
+
+    #[test]
+    fn a_fallback_start_does_nothing_once_another_item_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = session::update_state(dir.path(), |st| {
+            session::activate(st, None, None);
+            st.activation
+        })
+        .unwrap();
+        session::update_state(dir.path(), |st| session::activate(st, None, Some("book".into()))).unwrap();
+        let fake = FakeSynth::new();
+        let started = start_session(dir.path(), &fake, &["a".into()], &[], "T", "s", Some(stale)).unwrap();
+        assert!(started.is_none());
+        assert_eq!(session::load_state(dir.path()).active_shelf.as_deref(), Some("book"));
+        let current = session::load_state(dir.path()).activation;
+        let (m, a) = start_session(dir.path(), &fake, &["a".into()], &[], "T", "s", Some(current)).unwrap().unwrap();
+        let st = session::load_state(dir.path());
+        assert_eq!((st.active_session.as_deref(), st.activation), (Some(m.id.as_str()), a));
     }
 
     #[test]

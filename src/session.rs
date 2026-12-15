@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What a paragraph is, so players can style or skip it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -51,7 +51,7 @@ pub struct ResumePoint {
     pub saved_at: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub active_session: Option<String>,
     /// Chunk index of mpv playlist position 0 for the active session.
@@ -153,8 +153,106 @@ pub fn load_state(base: &Path) -> State {
         .unwrap_or_default()
 }
 
+/// How long `update_state` waits for another writer before giving up.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Load the state, let `f` change it, and save it if `f` changed anything,
+/// all while holding an exclusive lock on `<base>/state.lock`. Every change
+/// to the state goes through here, so two writers (the CLI, the desk's
+/// poller, a desk job) can never interleave and quietly throw away each
+/// other's change. Returns what `f` returns.
+///
+/// Keep `f` short: no player calls, no synthesis, no processes, no large
+/// files, and never a call back into `update_state` (that is a logic error;
+/// debug builds panic on it). Readers need no lock: `load_state` always sees
+/// a whole file, because `save_state` replaces it with a rename.
+///
+/// The lock is an advisory file lock, which the kernel releases when its
+/// holder exits, so a crashed process cannot leave it held. It is also
+/// released if `f` panics. Waiting for it is bounded (a few seconds), so a
+/// stuck writer gives an error instead of freezing the caller.
+///
+/// If the lock file cannot be created or locked (for example on a network
+/// file system without lock support), this returns an error and writes
+/// nothing. It never falls back to writing without the lock: one unlocked
+/// writer would undo the changes of every writer that did take it.
+pub fn update_state<R>(base: &Path, f: impl FnOnce(&mut State) -> R) -> Result<R> {
+    let _not_nested = NotNested::enter();
+    std::fs::create_dir_all(base).context("creating data dir")?;
+    let _lock = lock_state(base)?;
+    let mut st = load_state(base);
+    let before = st.clone();
+    let out = f(&mut st);
+    if st != before {
+        save_state(base, &st)?;
+    }
+    Ok(out)
+}
+
+/// Open and exclusively lock `<base>/state.lock`, waiting at most
+/// `LOCK_WAIT`. The lock lasts as long as the returned file is open.
+fn lock_state(base: &Path) -> Result<std::fs::File> {
+    use std::fs::TryLockError;
+    let path = base.join("state.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("creating the state lock {}", path.display()))?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => anyhow::bail!(
+                "the saved state stayed locked by another ear process for over {} s ({}); nothing was changed",
+                LOCK_WAIT.as_secs(),
+                path.display()
+            ),
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "could not lock {} (the file system may not support file locks); \
+                         the state is not changed without the lock",
+                        path.display()
+                    )
+                })
+            }
+        }
+    }
+}
+
+/// Marks this thread as inside `update_state` for as long as it lives, and
+/// in debug builds panics if the thread enters again, which would wait on a
+/// lock the thread itself holds.
+struct NotNested;
+
+thread_local! {
+    static IN_UPDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl NotNested {
+    fn enter() -> NotNested {
+        if cfg!(debug_assertions) && IN_UPDATE.with(|f| f.get()) {
+            panic!("update_state called from inside its own closure");
+        }
+        IN_UPDATE.with(|f| f.set(true));
+        NotNested
+    }
+}
+
+impl Drop for NotNested {
+    fn drop(&mut self) {
+        IN_UPDATE.with(|f| f.set(false));
+    }
+}
+
 /// Write `state.json` through a temporary file and a rename, so a reader in
-/// another process never sees a half-written file.
+/// another process never sees a half-written file. Changes to an existing
+/// state go through `update_state`, which calls this under the lock.
 pub fn save_state(base: &Path, st: &State) -> Result<()> {
     std::fs::create_dir_all(base).context("creating data dir")?;
     let json = serde_json::to_string_pretty(st)?;
@@ -391,5 +489,111 @@ mod tests {
         assert!(left.contains(&"0000000000-s".to_string())); // protected survives
         assert!(left.contains(&"0000000004-s".to_string())); // newest survives
         assert!(left.len() >= 3); // 2 kept by count + 1 protected
+    }
+
+    /// Two threads each add 1 to the activation `n` times through `bump`.
+    fn race(base: &Path, n: u64, bump: fn(&Path)) -> u64 {
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let base = base.to_path_buf();
+                std::thread::spawn(move || (0..n).for_each(|_| bump(&base)))
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        load_state(base).activation
+    }
+
+    #[test]
+    fn concurrent_updates_are_never_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let total = race(dir.path(), 300, |base| {
+            update_state(base, |st| st.activation += 1).unwrap();
+        });
+        assert_eq!(total, 600);
+    }
+
+    /// The same race written as a plain load, change and save: it loses
+    /// updates, which is what `update_state` exists to stop. Ignored because
+    /// it demonstrates the problem rather than testing the fix.
+    #[test]
+    #[ignore]
+    fn plain_load_and_save_loses_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let total = race(dir.path(), 300, |base| {
+            let mut st = load_state(base);
+            st.activation += 1;
+            save_state(base, &st).unwrap();
+        });
+        assert_eq!(total, 600, "lost {} of 600 updates", 600 - total);
+    }
+
+    #[test]
+    fn update_state_returns_the_result_and_saves_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = update_state(dir.path(), |st| {
+            activate(st, Some("s1".into()), None);
+            st.activation
+        })
+        .unwrap();
+        assert_eq!(got, 1);
+        assert_eq!(load_state(dir.path()).active_session.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn a_panicking_update_leaves_the_lock_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let caught = std::panic::catch_unwind(|| {
+            let _ = update_state(&base, |st| {
+                st.activation = 99;
+                panic!("in the middle of an update");
+            });
+        });
+        assert!(caught.is_err());
+        assert_eq!(load_state(dir.path()).activation, 0, "the panicking change was not saved");
+        update_state(dir.path(), |st| st.activation = 5).unwrap();
+        assert_eq!(load_state(dir.path()).activation, 5);
+    }
+
+    #[test]
+    fn an_update_that_changes_nothing_writes_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        update_state(dir.path(), |st| activate(st, Some("s1".into()), None)).unwrap();
+        let path = dir.path().join("state.json");
+        let before = std::fs::metadata(&path).unwrap();
+        update_state(dir.path(), |st| {
+            st.activation += 1;
+            st.activation -= 1;
+        })
+        .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.ino(), after.ino(), "the file was not replaced");
+        assert_eq!(before.mtime_nsec(), after.mtime_nsec());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "update_state called from inside its own closure")]
+    fn update_state_inside_update_state_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let _ = update_state(&base, |_| {
+            let _ = update_state(&base, |st| st.activation += 1);
+        });
+    }
+
+    #[test]
+    fn after_a_reentry_panic_the_thread_can_update_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let _ = std::panic::catch_unwind(|| {
+            let _ = update_state(&base, |_| {
+                let _ = update_state(&base, |_| ());
+                panic!("release builds reach here instead");
+            });
+        });
+        update_state(&base, |st| st.activation = 3).unwrap();
+        assert_eq!(load_state(&base).activation, 3);
     }
 }
