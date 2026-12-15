@@ -212,24 +212,35 @@ pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
 
 /// If the active item is a shelf item or a kokoro-tier (long-form) session,
 /// record where playback is, stamped with the time, so it can be resumed.
+///
+/// The player is read first; the state is then loaded, changed and saved in
+/// one short span with no player call inside it. If the active item, its
+/// activation or its playlist offset changed while the player was being
+/// read, the place read belongs to something else, and nothing is written.
 pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
-    let mut st = session::load_state(base);
-    if let Some(slug) = st.active_shelf.clone() {
-        let secs = mpv
-            .get_prop("time-pos")
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        if secs > 1.0 {
-            st.shelf_resume.insert(slug.clone(), secs);
-            st.shelf_resume_at.insert(slug, session::now_epoch());
+    let seen = session::load_state(base);
+    let secs = |mpv: &Mpv| mpv.get_prop("time-pos").ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if let Some(slug) = seen.active_shelf.clone() {
+        let secs = secs(mpv);
+        if secs <= 1.0 {
+            return Ok(());
         }
+        let mut st = session::load_state(base);
+        if !same_item(&seen, &st) {
+            return Ok(());
+        }
+        st.shelf_resume.insert(slug.clone(), secs);
+        st.shelf_resume_at.insert(slug, session::now_epoch());
         return session::save_state(base, &st);
     }
-    let Some(active) = st.active_session.clone() else {
+    let Some(active) = seen.active_session.clone() else {
         return Ok(());
     };
     let Ok(m) = session::load_manifest(base, &active) else {
+        let mut st = session::load_state(base);
+        if !same_item(&seen, &st) {
+            return Ok(());
+        }
         session::activate(&mut st, None, None);
         return session::save_state(base, &st);
     };
@@ -244,11 +255,11 @@ pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
     if pos < 0 {
         return Ok(());
     }
-    let secs = mpv
-        .get_prop("time-pos")
-        .ok()
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
+    let secs = secs(mpv);
+    let mut st = session::load_state(base);
+    if !same_item(&seen, &st) {
+        return Ok(());
+    }
     st.resume.retain(|r| r.session != active);
     st.resume.push(ResumePoint {
         session: active,
@@ -258,6 +269,15 @@ pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
         saved_at: session::now_epoch(),
     });
     session::save_state(base, &st)
+}
+
+/// Whether two states name the same active item in the same activation,
+/// with the same playlist offset.
+fn same_item(a: &session::State, b: &session::State) -> bool {
+    a.activation == b.activation
+        && a.active_session == b.active_session
+        && a.active_shelf == b.active_shelf
+        && a.active_offset == b.active_offset
 }
 
 pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -> Result<()> {
@@ -824,6 +844,79 @@ mod tests {
         assert_eq!(st.resume.len(), 1);
         assert_eq!(st.resume[0].chunk_idx, 12); // offset 10 + playlist-pos 2
         assert!((st.resume[0].secs - 3.5).abs() < 1e-9);
+    }
+
+    /// Fake mpv like `fake_mpv_with_props` that, when asked for `time-pos`,
+    /// first runs `meanwhile`: something else changing the state while the
+    /// player is being read.
+    fn fake_mpv_meanwhile(sock: &Path, meanwhile: impl Fn() + Send + 'static) {
+        let listener = UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                    let reply = if line.contains("playlist-pos") {
+                        "{\"error\":\"success\",\"data\":2}\n"
+                    } else if line.contains("time-pos") {
+                        meanwhile();
+                        "{\"error\":\"success\",\"data\":3.5}\n"
+                    } else {
+                        "{\"error\":\"success\",\"data\":null}\n"
+                    };
+                    let mut s = stream;
+                    s.write_all(reply.as_bytes()).unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_shelf_place_is_not_saved_once_another_item_took_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let mut st = session::load_state(&base);
+        session::activate(&mut st, None, Some("old".into()));
+        session::save_state(&base, &st).unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let b2 = base.clone();
+        fake_mpv_meanwhile(&sock, move || {
+            let mut st = session::load_state(&b2);
+            session::activate(&mut st, None, Some("new".into()));
+            session::save_state(&b2, &st).unwrap();
+        });
+        save_position(&base, &Mpv::at(sock)).unwrap();
+        let st = session::load_state(&base);
+        assert_eq!(st.active_shelf.as_deref(), Some("new"), "the switch stands");
+        assert!(st.shelf_resume.is_empty(), "no place written for either item");
+    }
+
+    #[test]
+    fn a_session_place_is_not_saved_once_another_item_took_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let chunks: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let a = session::new_session(&base, "A", "s", "kokoro", "v", &chunks).unwrap();
+        let mut st = session::load_state(&base);
+        session::activate(&mut st, Some(a.id.clone()), None);
+        session::save_state(&base, &st).unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let b2 = base.clone();
+        fake_mpv_meanwhile(&sock, move || {
+            // the same session started again: a new activation
+            let mut st = session::load_state(&b2);
+            let id = st.active_session.clone();
+            session::activate(&mut st, id, None);
+            st.active_offset = 1;
+            session::save_state(&b2, &st).unwrap();
+        });
+        let before = session::load_state(&base).activation;
+        save_position(&base, &Mpv::at(sock)).unwrap();
+        let st = session::load_state(&base);
+        assert_eq!(st.activation, before + 1, "the new activation stands");
+        assert_eq!(st.active_offset, 1);
+        assert!(st.resume.is_empty(), "nothing written");
     }
 
     #[test]
