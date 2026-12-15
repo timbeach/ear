@@ -19,6 +19,11 @@ impl Removal {
         self.pending.as_ref().map(Pending::key)
     }
 
+    /// What the pending removal's Undo notice says.
+    pub fn notice_text(&self) -> Option<String> {
+        self.pending.as_ref().map(Pending::notice_text)
+    }
+
     /// Readies a new removal by finishing the pending one. False, doing
     /// nothing, while another removal has not come back.
     pub fn begin(&mut self, base: &Path) -> anyhow::Result<bool> {
@@ -41,14 +46,24 @@ impl Removal {
         self.busy = false;
     }
 
-    /// Puts the pending removal back. Returns what came back.
+    /// Puts the pending removal back. Returns what came back; a shelf item
+    /// whose name was taken again comes back under a free one. If it cannot
+    /// be put back, it stays pending, so nothing is deleted and Undo can be
+    /// tried again.
     pub fn undo(&mut self, base: &Path) -> anyhow::Result<Option<Pending>> {
         let Some(p) = self.pending.take() else { return Ok(None) };
-        match &p {
-            Pending::Shelf { slug, .. } => ear::shelf::restore_item(base, slug)?,
-            Pending::Session { point } => ear::play::restore_resume(base, point.clone())?,
+        let back = match &p {
+            Pending::Shelf { slug, title } => ear::shelf::restore_item(base, slug)
+                .map(|slug| Pending::Shelf { slug, title: title.clone() }),
+            Pending::Session { point } => ear::play::restore_resume(base, point.clone()).map(|()| p.clone()),
+        };
+        match back {
+            Ok(back) => Ok(Some(back)),
+            Err(e) => {
+                self.pending = Some(p);
+                Err(e)
+            }
         }
-        Ok(Some(p))
     }
 
     /// Makes the pending removal final: a shelf item's files are deleted. A
@@ -170,6 +185,37 @@ mod tests {
         r.finish(base).unwrap();
         assert!(session::load_state(base).resume.is_empty());
         assert_eq!(r.hidden(), None);
+    }
+
+    #[test]
+    fn an_undo_that_fails_keeps_the_removal_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        put(base, "a", "Book A");
+        let mut r = Removal::default();
+        assert!(r.begin(base).unwrap());
+        r.done(trash(base, "a").unwrap());
+        // the audio goes missing from the trash: nothing can be put back
+        std::fs::rename(base.join("shelf/.trash/a.ogg"), base.join("aside.ogg")).unwrap();
+        assert!(r.undo(base).is_err());
+        assert_eq!(r.hidden(), Some("shelf:a".to_string()), "still pending, nothing purged");
+        assert!(base.join("shelf/.trash/a.json").exists());
+        std::fs::rename(base.join("aside.ogg"), base.join("shelf/.trash/a.ogg")).unwrap();
+        assert!(r.undo(base).unwrap().is_some(), "Undo again works");
+        assert!(on_shelf(base, "a"));
+    }
+
+    #[test]
+    fn undo_brings_an_item_back_under_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        put(base, "a", "Book A");
+        let mut r = Removal::default();
+        assert!(r.begin(base).unwrap());
+        r.done(trash(base, "a").unwrap());
+        put(base, "a", "Another A");
+        assert_eq!(r.undo(base).unwrap(), Some(Pending::Shelf { slug: "a-2".into(), title: "Book A".into() }));
+        assert!(on_shelf(base, "a") && on_shelf(base, "a-2"));
     }
 
     #[test]

@@ -367,12 +367,17 @@ pub fn trash_item(base: &Path, slug: &str) -> Result<String> {
     move_item(&shelf_dir(base), &trash, slug)?;
     let mut st = session::load_state(base);
     if st.active_shelf.as_deref() == Some(slug) {
+        // The state is saved before the player is stopped, so a failed save
+        // can still put the files back and leave everything as it was.
+        let s = st.active_session.clone();
+        session::activate(&mut st, s, None);
+        if let Err(e) = session::save_state(base, &st) {
+            let _ = move_item(&trash, &shelf_dir(base), slug);
+            return Err(e);
+        }
         if let Ok(mpv) = Mpv::connect() {
             let _ = mpv.stop();
         }
-        let s = st.active_session.clone();
-        session::activate(&mut st, s, None);
-        session::save_state(base, &st)?;
     }
     Ok(title)
 }
@@ -380,14 +385,19 @@ pub fn trash_item(base: &Path, slug: &str) -> Result<String> {
 /// Move `<slug>.json` (if any) and then `<slug>.ogg` between folders. If the
 /// ogg move fails the sidecar goes back, so the item is never left split.
 fn move_item(from: &Path, to: &Path, slug: &str) -> Result<()> {
-    let (src_json, dst_json) = (from.join(format!("{slug}.json")), to.join(format!("{slug}.json")));
+    move_item_as(from, slug, to, slug)
+}
+
+/// `move_item`, where the item takes the name `to_slug` in `to`.
+fn move_item_as(from: &Path, slug: &str, to: &Path, to_slug: &str) -> Result<()> {
+    let (src_json, dst_json) = (from.join(format!("{slug}.json")), to.join(format!("{to_slug}.json")));
     let moved_json = src_json.exists();
     if moved_json {
         std::fs::rename(&src_json, &dst_json)
             .with_context(|| format!("moving {}", src_json.display()))?;
     }
     let src_ogg = from.join(format!("{slug}.ogg"));
-    if let Err(e) = std::fs::rename(&src_ogg, to.join(format!("{slug}.ogg"))) {
+    if let Err(e) = std::fs::rename(&src_ogg, to.join(format!("{to_slug}.ogg"))) {
         if moved_json {
             let _ = std::fs::rename(&dst_json, &src_json);
         }
@@ -396,20 +406,41 @@ fn move_item(from: &Path, to: &Path, slug: &str) -> Result<()> {
     Ok(())
 }
 
-/// Undo `trash_item`: move the files back onto the shelf.
-pub fn restore_item(base: &Path, slug: &str) -> Result<()> {
+/// Undo `trash_item`: move the files back onto the shelf. If the name was
+/// taken on the shelf again meanwhile, the item comes back under a free one
+/// (`slug-2`, `slug-3`, ... as `unique_slug` makes them), and its saved
+/// position moves with it. Returns the slug it came back under.
+pub fn restore_item(base: &Path, slug: &str) -> Result<String> {
     let trash = trash_dir(base);
     if !trash.join(format!("{slug}.ogg")).exists() {
         bail!("nothing to restore for '{slug}'");
     }
     let shelf = shelf_dir(base);
-    if ["ogg", "json", "rendering"]
-        .iter()
-        .any(|ext| shelf.join(format!("{slug}.{ext}")).exists())
-    {
-        bail!("the shelf already has an item named '{slug}'");
+    let taken = |s: &str| {
+        ["ogg", "json", "rendering"].iter().any(|ext| shelf.join(format!("{s}.{ext}")).exists())
+            || (s != slug && (trash.join(format!("{s}.ogg")).exists() || trash.join(format!("{s}.json")).exists()))
+    };
+    let to = if taken(slug) {
+        (2..).map(|n| format!("{slug}-{n}")).find(|s| !taken(s)).expect("unbounded range")
+    } else {
+        slug.to_string()
+    };
+    move_item_as(&trash, slug, &shelf, &to)?;
+    if to != slug {
+        let mut st = session::load_state(base);
+        let secs = st.shelf_resume.remove(slug);
+        let at = st.shelf_resume_at.remove(slug);
+        if secs.is_some() || at.is_some() {
+            if let Some(v) = secs {
+                st.shelf_resume.insert(to.clone(), v);
+            }
+            if let Some(v) = at {
+                st.shelf_resume_at.insert(to.clone(), v);
+            }
+            session::save_state(base, &st)?;
+        }
     }
-    move_item(&trash, &shelf, slug)
+    Ok(to)
 }
 
 /// Delete everything in the trash for good, and forget saved positions of
@@ -748,18 +779,50 @@ mod tests {
     }
 
     #[test]
-    fn restore_refuses_to_overwrite_a_live_item() {
+    fn restore_comes_back_under_a_free_name_when_the_old_one_is_taken() {
         let dir = tempfile::tempdir().unwrap();
         fake_item(dir.path(), "a", "A");
+        let mut st = session::load_state(dir.path());
+        st.shelf_resume.insert("a".into(), 5.0);
+        st.shelf_resume_at.insert("a".into(), 77);
+        session::save_state(dir.path(), &st).unwrap();
         trash_item(dir.path(), "a").unwrap();
         fake_item(dir.path(), "a", "New A");
         std::fs::write(shelf_dir(dir.path()).join("a.ogg"), b"live-audio").unwrap();
-        assert!(restore_item(dir.path(), "a").is_err());
-        assert_eq!(std::fs::read(shelf_dir(dir.path()).join("a.ogg")).unwrap(), b"live-audio");
-        assert!(std::fs::read_to_string(shelf_dir(dir.path()).join("a.json"))
-            .unwrap().contains("New A"));
-        let trash = shelf_dir(dir.path()).join(".trash");
-        assert!(trash.join("a.ogg").exists() && trash.join("a.json").exists());
+
+        assert_eq!(restore_item(dir.path(), "a").unwrap(), "a-2");
+        let shelf = shelf_dir(dir.path());
+        assert_eq!(std::fs::read(shelf.join("a.ogg")).unwrap(), b"live-audio");
+        assert!(std::fs::read_to_string(shelf.join("a.json")).unwrap().contains("New A"));
+        assert_eq!(std::fs::read(shelf.join("a-2.ogg")).unwrap(), b"x");
+        assert!(std::fs::read_to_string(shelf.join("a-2.json")).unwrap().contains(r#""title":"A""#));
+        let trash = shelf.join(".trash");
+        assert!(!trash.join("a.ogg").exists() && !trash.join("a.json").exists(), "nothing left in the trash");
+        let st = session::load_state(dir.path());
+        assert_eq!(st.shelf_resume.get("a-2"), Some(&5.0), "the place moved with it");
+        assert_eq!(st.shelf_resume_at.get("a-2"), Some(&77));
+        assert!(!st.shelf_resume.contains_key("a"));
+    }
+
+    #[test]
+    fn a_trash_whose_state_cannot_be_saved_leaves_the_shelf_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fake_item(base, "a", "A");
+        let mut st = session::load_state(base);
+        session::activate(&mut st, None, Some("a".into()));
+        session::save_state(base, &st).unwrap();
+        // The state file is replaced through a new file beside it: with the
+        // data folder read-only that fails, after the item has moved.
+        std::fs::create_dir_all(trash_dir(base)).unwrap();
+        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = trash_item(base, "a");
+        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err());
+        assert!(shelf_dir(base).join("a.ogg").exists() && shelf_dir(base).join("a.json").exists());
+        assert!(!trash_dir(base).join("a.ogg").exists() && !trash_dir(base).join("a.json").exists());
+        assert_eq!(session::load_state(base).active_shelf.as_deref(), Some("a"));
     }
 
     #[test]
@@ -768,7 +831,7 @@ mod tests {
         std::fs::create_dir_all(shelf_dir(dir.path())).unwrap();
         std::fs::write(shelf_dir(dir.path()).join("a.ogg"), b"x").unwrap();
         assert_eq!(trash_item(dir.path(), "a").unwrap(), "a");
-        restore_item(dir.path(), "a").unwrap();
+        assert_eq!(restore_item(dir.path(), "a").unwrap(), "a");
         assert!(shelf_dir(dir.path()).join("a.ogg").exists());
         assert!(!shelf_dir(dir.path()).join("a.json").exists());
         assert!(!shelf_dir(dir.path()).join(".trash/a.json").exists());
