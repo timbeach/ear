@@ -9,7 +9,7 @@ use crate::data::{
 use ear::session::{self, Manifest, State};
 use eframe::egui;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -116,8 +116,15 @@ pub struct World {
 /// True when anything a view draws differs between two worlds.
 pub fn worth_a_repaint(a: &World, b: &World) -> bool {
     let (sa, sb) = (&a.snap, &b.snap);
-    let doc_key = |w: &World| w.doc.as_ref().map(|d| d.key.clone());
-    let durations = |w: &World| w.doc.as_ref().map(|d| d.durations.clone());
+    // Borrowed, never copied: a document can hold a whole book.
+    fn doc_key(w: &World) -> Option<&str> {
+        w.doc.as_ref().map(|d| d.key.as_str())
+    }
+    let same_durations = match (&a.doc, &b.doc) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x.durations == y.durations,
+        (None, None) => true,
+        _ => false,
+    };
     a.phase != b.phase
         || a.current != b.current
         || doc_key(a) != doc_key(b)
@@ -131,7 +138,7 @@ pub fn worth_a_repaint(a: &World, b: &World) -> bool {
         || sa.time_pos.floor() != sb.time_pos.floor()
         || sa.duration.floor() != sb.duration.floor()
         || a.lib != b.lib
-        || durations(a) != durations(b)
+        || !same_durations
 }
 
 /// A new item counts as fresh for this long after its session was made:
@@ -151,6 +158,16 @@ struct Shared {
     listen_in_flight: AtomicBool,
     wake: Mutex<Wake>,
     cv: Condvar,
+    /// Set when the frame log is on: frames and looks counted for it.
+    counts: Option<Counts>,
+}
+
+/// What the frame log reports once a second.
+#[derive(Default)]
+struct Counts {
+    frames: AtomicU64,
+    /// Microseconds spent building frames.
+    frame_us: AtomicU64,
 }
 
 /// A poisoned lock only means another thread panicked mid-update; the data
@@ -168,7 +185,9 @@ pub struct Poller {
 impl Poller {
     /// Takes a first look at once (so the first frame has data), then keeps
     /// looking on a thread of its own.
-    pub fn spawn(base: PathBuf, ctx: egui::Context) -> Poller {
+    /// With `framelog`, the thread also prints once a second how many
+    /// frames were built and how many looks it took in that second.
+    pub fn spawn(base: PathBuf, ctx: egui::Context, framelog: bool) -> Poller {
         let mut looker = Looker::new(base);
         let first = looker.look(&World::empty(), false);
         let shared = Arc::new(Shared {
@@ -176,6 +195,7 @@ impl Poller {
             listen_in_flight: AtomicBool::new(false),
             wake: Mutex::new(Wake { nudged: false, stop: false }),
             cv: Condvar::new(),
+            counts: framelog.then(Counts::default),
         });
         let theirs = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
@@ -198,6 +218,14 @@ impl Poller {
         self.shared.listen_in_flight.store(on, Ordering::Relaxed);
     }
 
+    /// Counts one frame for the frame log; does nothing when it is off.
+    pub fn count_frame(&self, took: Duration) {
+        if let Some(c) = &self.shared.counts {
+            c.frames.fetch_add(1, Ordering::Relaxed);
+            c.frame_us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
     /// Look again now instead of at the next tick. Call after any action so
     /// the window reacts at once.
     pub fn nudge(&self) {
@@ -214,7 +242,24 @@ impl Drop for Poller {
 }
 
 fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
+    // For the frame log: when this second began, its looks, their time, and
+    // how many of them woke the window.
+    let mut second = Instant::now();
+    let (mut looks, mut look_us, mut woke) = (0u64, 0u128, 0u64);
     loop {
+        if let Some(c) = &shared.counts {
+            if second.elapsed() >= Duration::from_secs(1) {
+                let frames = c.frames.swap(0, Ordering::Relaxed);
+                let frame_us = c.frame_us.swap(0, Ordering::Relaxed);
+                eprintln!(
+                    "per second: {frames} frames ({:.1} ms), {looks} looks ({:.1} ms), {woke} wakes",
+                    frame_us as f64 / 1000.0,
+                    look_us as f64 / 1000.0,
+                );
+                second = Instant::now();
+                (looks, look_us, woke) = (0, 0, 0);
+            }
+        }
         let prev = Arc::clone(&lock(&shared.world));
         let deadline = looker.next_look(prev.phase);
         {
@@ -238,10 +283,14 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
                 looker.library_due = true;
             }
         }
+        let started = Instant::now();
         let next = looker.look(&prev, shared.listen_in_flight.load(Ordering::Relaxed));
         let repaint = worth_a_repaint(&prev, &next);
         *lock(&shared.world) = Arc::new(next);
+        looks += 1;
+        look_us += started.elapsed().as_micros();
         if repaint {
+            woke += 1;
             ctx.request_repaint();
         }
     }
@@ -475,6 +524,34 @@ mod tests {
         assert!(renders_finished(&cur, &cur).is_empty(), "said once");
         let gone = Library::default();
         assert!(renders_finished(&Library { rendering: vec![job("dead", true)], ..Library::default() }, &gone).is_empty());
+    }
+
+    #[test]
+    fn a_look_that_changes_nothing_drawn_is_not_worth_a_repaint() {
+        // A book's worth of paragraphs, playing: the next look a quarter of
+        // a second later has moved on within the same second.
+        let mut book = ReaderDoc::clone(&doc("book", "Book", false));
+        book.texts = (0..3900).map(|i| format!("p{i}")).collect::<Vec<_>>().into();
+        book.durations = vec![Some(5.0); 3900];
+        let book = Arc::new(book);
+        let at = |t: f64, doc: Arc<ReaderDoc>| {
+            let mut w = world(Some(doc), Phase::Playing, ear::session::State::default());
+            w.snap.mpv_up = true;
+            w.snap.pos = 0;
+            w.snap.time_pos = t;
+            w.current = Some(546);
+            w
+        };
+        assert!(!worth_a_repaint(&at(2730.25, Arc::clone(&book)), &at(2730.5, Arc::clone(&book))));
+        // The same document read again into a new copy is still the same.
+        let copy = Arc::new(ReaderDoc::clone(&book));
+        assert!(!worth_a_repaint(&at(2730.25, Arc::clone(&book)), &at(2730.5, copy)));
+        // The time shown moves on a second: worth it.
+        assert!(worth_a_repaint(&at(2730.75, Arc::clone(&book)), &at(2731.0, Arc::clone(&book))));
+        // A paragraph's length filled in: worth it.
+        let mut longer = ReaderDoc::clone(&book);
+        longer.durations[7] = Some(6.0);
+        assert!(worth_a_repaint(&at(2730.25, Arc::clone(&book)), &at(2730.5, Arc::new(longer))));
     }
 
     #[test]

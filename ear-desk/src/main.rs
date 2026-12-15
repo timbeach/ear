@@ -107,8 +107,12 @@ struct Desk {
     /// so a quick second `[` or `]` steps from it rather than from the old speed.
     speed_asked: Option<(f64, Instant)>,
     /// Set when `EAR_DESK_FRAMELOG` is in the environment at startup: frames
-    /// slower than 16 ms are reported on stderr, timed from this start.
+    /// slower than 16 ms are reported on stderr, timed from this start, and
+    /// the poller reports frames and looks per second.
     framelog: Option<Instant>,
+    /// For the frame log: what asked for the frames of the current second,
+    /// as "file:line" with a count, and when that second began.
+    repaint_causes: (HashMap<String, u32>, Option<Instant>),
 }
 
 impl Desk {
@@ -119,7 +123,8 @@ impl Desk {
         if let Err(e) = pending::clear_leftovers(&base) {
             eprintln!("ear: could not empty the shelf's trash: {e:#}");
         }
-        let poller = Poller::spawn(base.clone(), ctx.clone());
+        let framelog = std::env::var_os("EAR_DESK_FRAMELOG").map(|_| Instant::now());
+        let poller = Poller::spawn(base.clone(), ctx.clone(), framelog.is_some());
         Desk {
             world: poller.world(),
             poller,
@@ -149,7 +154,8 @@ impl Desk {
             pending_first_run_zoom: first_run,
             window_title: "ear".into(),
             speed_asked: None,
-            framelog: std::env::var_os("EAR_DESK_FRAMELOG").map(|_| Instant::now()),
+            framelog,
+            repaint_causes: (HashMap::new(), None),
         }
     }
 
@@ -1017,6 +1023,8 @@ impl eframe::App for Desk {
         self.frame(ui);
         if let (Some(since), Some(started)) = (self.framelog, started) {
             let took = started.elapsed();
+            self.poller.count_frame(took);
+            self.log_repaint_causes(ui.ctx());
             if took > Duration::from_millis(16) {
                 let paras = self.world.doc.as_ref().map_or(0, |d| d.texts.len());
                 eprintln!(
@@ -1030,6 +1038,23 @@ impl eframe::App for Desk {
 }
 
 impl Desk {
+    /// For the frame log: tallies what asked for this frame and, once a
+    /// second, prints the tally, most frequent first.
+    fn log_repaint_causes(&mut self, ctx: &egui::Context) {
+        let (tally, since) = &mut self.repaint_causes;
+        for c in ctx.repaint_causes() {
+            *tally.entry(format!("{}:{}", c.file, c.line)).or_default() += 1;
+        }
+        let began = *since.get_or_insert_with(Instant::now);
+        if began.elapsed() >= Duration::from_secs(1) {
+            let mut rows: Vec<_> = tally.drain().collect();
+            rows.sort_by(|a, b| b.1.cmp(&a.1));
+            let rows: Vec<String> = rows.iter().take(6).map(|(at, n)| format!("{n}x {at}")).collect();
+            eprintln!("repaints asked by: {}", rows.join(", "));
+            *since = None;
+        }
+    }
+
     /// One frame of the whole window.
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();

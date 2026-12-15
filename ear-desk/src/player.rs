@@ -105,6 +105,18 @@ pub fn progress(doc: &ReaderDoc, current: Option<usize>, time_pos: f64) -> f32 {
     frac.clamp(0.0, 1.0) as f32
 }
 
+/// The progress fill glides only across a jump at least this wide, in
+/// points: a seek or a new paragraph. Playback creeping on is drawn where
+/// it is, since a glide restarted by every look would never settle and the
+/// window would draw at the screen's rate the whole time it plays.
+const GLIDE_MIN: f32 = 4.0;
+
+/// How long the fill takes to move from `shown` to `target` on a rail
+/// `rail_w` wide: `secs` across a visible jump, else no time at all.
+pub fn progress_glide(shown: f32, target: f32, rail_w: f32, secs: f32) -> f32 {
+    if (target - shown).abs() * rail_w >= GLIDE_MIN { secs } else { 0.0 }
+}
+
 /// Where a click at `frac` along the bar should go.
 pub fn seek_target(doc: &ReaderDoc, frac: f32) -> SeekTarget {
     let frac = frac.clamp(0.0, 1.0);
@@ -359,9 +371,14 @@ fn progress_bar(
         (true, Some(p)) => ui.ctx().animate_value_with_time(anim, frac_at(p), 0.0),
         _ => match pending(ui, pending_id, reported, tol) {
             Some(v) => ui.ctx().animate_value_with_time(anim, v, 0.0),
-            None => ui.ctx().animate_value_with_time(anim, reported, motion.dur(0.25)),
+            None => {
+                let was = ui.data(|d| d.get_temp::<f32>(anim.with("shown"))).unwrap_or(reported);
+                let secs = progress_glide(was, reported, rail.width(), motion.dur(0.25));
+                ui.ctx().animate_value_with_time(anim, reported, secs)
+            }
         },
     };
+    ui.data_mut(|d| d.insert_temp(anim.with("shown"), shown));
 
     let x = rail.left() + shown * rail.width();
     let fill = Rect::from_min_max(rail.min, Pos2::new(x, rail.max.y));
@@ -790,6 +807,19 @@ mod tests {
         assert_eq!(step_speed(3.0, 1), 3.0);
         assert_eq!(step_speed(0.2, 1), 0.5, "a value below the range comes back into it");
         assert_eq!(step_speed(1.2000000001, 1), 1.3);
+    }
+
+    #[test]
+    fn the_progress_fill_glides_only_across_a_visible_jump() {
+        // Playback creeping on by a fraction of a pixel per look: no glide,
+        // or the glide never settles and the window draws every frame.
+        assert_eq!(progress_glide(0.25, 0.25 + 3e-6, 770.0, 0.25), 0.0);
+        assert_eq!(progress_glide(0.25, 0.2513, 770.0, 0.25), 0.0, "one pixel");
+        // A seek or a new paragraph moves it visibly: glide.
+        assert_eq!(progress_glide(0.25, 0.5, 770.0, 0.25), 0.25);
+        assert_eq!(progress_glide(0.5, 0.25, 770.0, 0.25), 0.25, "either way");
+        // With Motion Off there is nothing to glide.
+        assert_eq!(progress_glide(0.25, 0.5, 770.0, 0.0), 0.0);
     }
 
     #[test]
