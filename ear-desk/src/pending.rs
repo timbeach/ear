@@ -5,7 +5,6 @@ use crate::shelf_panel::Pending;
 use ear::session::ResumePoint;
 use std::path::Path;
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the panel view uses this in the next commit"))]
 /// The one removal waiting for its Undo, and whether another is under way.
 #[derive(Default)]
 pub struct Removal {
@@ -14,7 +13,6 @@ pub struct Removal {
     busy: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the panel view uses this in the next commit"))]
 impl Removal {
     /// The key of the row the pending removal hides.
     pub fn hidden(&self) -> Option<String> {
@@ -63,7 +61,6 @@ impl Removal {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the panel view uses this in the next commit"))]
 /// Moves a shelf item into the trash. It may stop the player, so the desk
 /// runs this off its UI thread.
 pub fn trash(base: &Path, slug: &str) -> anyhow::Result<Pending> {
@@ -71,14 +68,12 @@ pub fn trash(base: &Path, slug: &str) -> anyhow::Result<Pending> {
     Ok(Pending::Shelf { slug: slug.to_string(), title })
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the panel view uses this in the next commit"))]
 /// Takes a session's saved place out of Continue.
 pub fn forget(base: &Path, point: ResumePoint) -> anyhow::Result<Pending> {
     ear::play::clear_resume(base, &point.session)?;
     Ok(Pending::Session { point })
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the panel view uses this in the next commit"))]
 /// At startup: deletes whatever a desk that quit without finishing left in
 /// the trash. No removal can be pending in a desk that has just started.
 pub fn clear_leftovers(base: &Path) -> anyhow::Result<()> {

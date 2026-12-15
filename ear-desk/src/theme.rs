@@ -14,7 +14,6 @@ pub const READER_PT: f32 = 20.0;
 pub const LINE_HEIGHT: f32 = 1.55;
 pub const PLAY_SIZE: f32 = 46.0;
 pub const CTL_SIZE: f32 = 40.0;
-#[expect(dead_code, reason = "used from the library rows")]
 pub const ROW_MIN: f32 = 48.0;
 pub const RADIUS: f32 = 8.0;
 
@@ -230,35 +229,51 @@ pub fn apply(ctx: &egui::Context, t: &Tokens, motion: Motion) {
     apply_motion(ctx, motion);
 }
 
-/// Draws `text` with every ASCII digit in a cell as wide as `0`, so changing
-/// numbers do not shift their neighbours. It lays out each character on its
-/// own, so it is meant for short number strings, not prose.
+/// Lays out `text` with every ASCII digit in a cell as wide as `0`, so
+/// changing numbers do not shift their neighbours: each character with its
+/// left offset, and the whole size. It lays out each character on its own,
+/// so it is meant for short number strings, not prose.
+fn tabular_layout(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> (Vec<(f32, std::sync::Arc<egui::Galley>)>, Vec2) {
+    let cell = painter.fonts_mut(|f| f.glyph_width(&font, '0'));
+    let mut x = 0.0;
+    let mut height: f32 = 0.0;
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let g = painter.layout_no_wrap(ch.to_string(), font.clone(), color);
+        let digit = ch.is_ascii_digit();
+        let w = if digit { cell } else { g.size().x };
+        let offset = if digit { (cell - g.size().x) / 2.0 } else { 0.0 };
+        height = height.max(g.size().y);
+        out.push((x + offset, g));
+        x += w;
+    }
+    (out, Vec2::new(x, height))
+}
+
+/// Draws `text` with tabular digits (see [`tabular_layout`]) as a widget.
 pub fn tabular(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) -> egui::Response {
-    let cell = ui.ctx().fonts_mut(|f| f.glyph_width(&font, '0'));
-    let galleys: Vec<_> = text
-        .chars()
-        .map(|ch| {
-            let g = ui.painter().layout_no_wrap(ch.to_string(), font.clone(), color);
-            (ch.is_ascii_digit(), g)
-        })
-        .collect();
-    let width: f32 = galleys
-        .iter()
-        .map(|(digit, g)| if *digit { cell } else { g.size().x })
-        .sum();
-    let height = galleys.iter().map(|(_, g)| g.size().y).fold(0.0, f32::max);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let (glyphs, size) = tabular_layout(ui.painter(), text, font, color);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
-        let mut x = rect.min.x;
-        for (digit, g) in galleys {
-            let w = if digit { cell } else { g.size().x };
-            let offset = if digit { (cell - g.size().x) / 2.0 } else { 0.0 };
-            ui.painter()
-                .galley(egui::pos2(x + offset, rect.min.y), g, color);
-            x += w;
+        for (x, g) in glyphs {
+            ui.painter().galley(egui::pos2(rect.min.x + x, rect.min.y), g, color);
         }
     }
     response
+}
+
+/// Paints `text` with tabular digits, its top left at `pos`. Returns its size.
+pub fn paint_tabular(painter: &egui::Painter, pos: egui::Pos2, text: &str, font: FontId, color: Color32) -> Vec2 {
+    let (glyphs, size) = tabular_layout(painter, text, font, color);
+    for (x, g) in glyphs {
+        painter.galley(egui::pos2(pos.x + x, pos.y), g, color);
+    }
+    size
 }
 
 #[cfg(test)]

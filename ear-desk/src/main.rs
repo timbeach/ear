@@ -19,7 +19,9 @@ use notices::{plain_error, plain_error_at, Notice, NoticeAction, NoticeId, Notic
 use player::PlayerEvent;
 use poll::{Phase, Poller, World};
 use prefs::Prefs;
+use shelf_panel::{Pending, ShelfEvent};
 use eframe::egui;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -76,7 +78,15 @@ struct Desk {
     notices: Notices<Job>,
     /// The frame time notices were last aged at, in seconds.
     notice_clock: Option<f64>,
-    rm_armed: Option<(String, Instant)>,
+    /// The shelf panel's own state: a rename under way, an open row menu.
+    shelf: shelf_panel::ShelfState,
+    /// The removal waiting for its Undo, if any.
+    removal: pending::Removal,
+    /// The notice offering that Undo.
+    removal_notice: Option<NoticeId>,
+    /// Sessions being resumed on a background thread: another Play for
+    /// one of them is ignored until it reports back.
+    resuming: HashSet<String>,
     setup_ok: bool,
     setup_running: bool,
     file_dialog: egui_file_dialog::FileDialog,
@@ -99,6 +109,10 @@ impl Desk {
     fn new(prefs: Prefs, first_run: bool, ctx: egui::Context) -> Self {
         let base = config::data_dir();
         let (bg_tx, bg_rx) = mpsc::channel();
+        // A removal left pending by a desk that did not quit cleanly is final now.
+        if let Err(e) = pending::clear_leftovers(&base) {
+            eprintln!("ear: could not empty the shelf's trash: {e:#}");
+        }
         let poller = Poller::spawn(base.clone(), ctx.clone());
         Desk {
             world: poller.world(),
@@ -113,7 +127,10 @@ impl Desk {
             listens: 0,
             notices: Notices::default(),
             notice_clock: None,
-            rm_armed: None,
+            shelf: shelf_panel::ShelfState::default(),
+            removal: pending::Removal::default(),
+            removal_notice: None,
+            resuming: HashSet::new(),
             setup_ok: ear::engine::engine_available(&base),
             setup_running: false,
             file_dialog: picker::new_dialog(),
@@ -169,8 +186,13 @@ impl Desk {
     /// Carries out the button pressed on a notice.
     fn notice_action(&mut self, a: NoticeAction, job: Option<Job>) {
         match a {
-            // Nothing can be undone yet; removing gains an Undo later.
-            NoticeAction::Undo => {}
+            NoticeAction::Undo => {
+                self.removal_notice = None;
+                if let Err(e) = self.removal.undo(&self.base) {
+                    self.fail(&e);
+                }
+                self.poller.nudge();
+            }
             NoticeAction::TryAgain => {
                 if let Some(job) = job {
                     self.run(job);
@@ -191,8 +213,134 @@ impl Desk {
         let now = ctx.input(|i| i.time);
         let dt = self.notice_clock.map_or(0.0, |then| (now - then).max(0.0)) as f32;
         self.notice_clock = Some(now);
-        // Nothing carries Undo yet, so an expired notice needs no finishing.
-        let _expired = self.notices.tick(dt);
+        self.notices.tick(dt);
+        // The Undo notice has gone (expired, or pushed aside by another
+        // notice): its removal is final.
+        if self.removal_notice.is_some_and(|id| !self.notices.contains(id)) {
+            self.finish_removal();
+        }
+    }
+
+    /// Makes the pending removal final and takes its notice away.
+    fn finish_removal(&mut self) {
+        if let Some(id) = self.removal_notice.take() {
+            self.notices.retire(id);
+        }
+        if let Err(e) = self.removal.finish(&self.base) {
+            self.fail(&e);
+        }
+    }
+
+    /// Removes the row `key`, finishing any removal still pending first.
+    /// Nothing is deleted until the Undo notice has gone. A shelf item is
+    /// moved to the trash on a background thread, since it may stop the
+    /// player; a session's saved place is set aside at once.
+    fn remove(&mut self, key: &str) {
+        let point = key
+            .strip_prefix("session:")
+            .and_then(|id| self.world.lib.resume.iter().find(|r| r.session == id))
+            .map(|r| r.point.clone());
+        let slug = key.strip_prefix("shelf:").map(String::from);
+        if point.is_none() && slug.is_none() {
+            return;
+        }
+        if let Some(id) = self.removal_notice.take() {
+            self.notices.retire(id);
+        }
+        match self.removal.begin(&self.base) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => return self.fail(&e),
+        }
+        if let Some(point) = point {
+            match pending::forget(&self.base, point) {
+                Ok(p) => self.removed(p),
+                Err(e) => {
+                    self.removal.failed();
+                    self.fail(&e);
+                }
+            }
+        } else if let Some(slug) = slug {
+            let (base, tx, ctx) = (self.base.clone(), self.bg_tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let r = pending::trash(&base, &slug).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Report::Removed(r));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// A removal was made: its row hides and a notice offers Undo.
+    fn removed(&mut self, p: Pending) {
+        let text = p.notice_text();
+        self.removal.done(p);
+        self.removal_notice = Some(self.notices.push(Notice::with_undo(text)));
+        self.poller.nudge();
+    }
+
+    /// Carries out what the shelf panel asked for.
+    fn shelf_event(&mut self, ev: ShelfEvent) {
+        match ev {
+            ShelfEvent::New => self.show_composer(),
+            ShelfEvent::Play(key) => self.play_row(&key),
+            ShelfEvent::Rename { slug, title } => {
+                if title.trim().is_empty() {
+                    self.shelf.rename_failed();
+                    self.notices.push(Notice::info("A title can't be empty. It keeps its old one."));
+                } else if let Err(e) = ear::shelf::rename_item(&self.base, &slug, &title) {
+                    self.shelf.rename_failed();
+                    self.fail(&e);
+                }
+            }
+            ShelfEvent::Remove(key) => self.remove(&key),
+            ShelfEvent::TryAgain(slug) => self.respawn_render(slug),
+            ShelfEvent::RemoveRender(slug) => {
+                if let Err(e) = ear::shelf::dismiss_render(&self.base, &slug) {
+                    self.fail(&e);
+                }
+            }
+        }
+        self.poller.nudge();
+        self.ctx.request_repaint();
+    }
+
+    /// Plays the row `key`. The loaded item is not started again: paused,
+    /// it plays on; playing, it carries on as it is.
+    fn play_row(&mut self, key: &str) {
+        let loaded = self.world.doc.as_ref().filter(|_| self.world.phase != Phase::Nothing);
+        let is_loaded = loaded.is_some_and(|d| {
+            key.strip_prefix(if d.session { "session:" } else { "shelf:" }) == Some(d.key.as_str())
+        });
+        if is_loaded && matches!(self.world.phase, Phase::Playing | Phase::Paused | Phase::Preparing) {
+            if self.world.phase == Phase::Paused {
+                self.perform(PlayerEvent::Toggle);
+            }
+            return;
+        }
+        if let Some(slug) = key.strip_prefix("shelf:") {
+            self.play_shelf(slug.to_string());
+        } else if let Some(id) = key.strip_prefix("session:") {
+            let title = self
+                .world
+                .lib
+                .resume
+                .iter()
+                .find(|r| r.session == id)
+                .map(|r| r.title.clone())
+                .or_else(|| loaded.map(|d| d.title.clone()))
+                .unwrap_or_default();
+            self.spawn_resume(id.to_string(), title);
+        }
+    }
+
+    /// Starts a failed render again, on a background thread: it starts a
+    /// worker process.
+    fn respawn_render(&mut self, slug: String) {
+        let base = self.base.clone();
+        let job = Job::Respawn { slug: slug.clone() };
+        self.spawn_job(job, move || {
+            ear::shelf::respawn_render(&base, &slug).err().map(|e| plain_error(&format!("{e:#}"), None))
+        });
     }
 
     fn mpv_do(&mut self, f: impl FnOnce(&Mpv) -> anyhow::Result<()>) {
@@ -234,7 +382,15 @@ impl Desk {
                     self.setup_ok = ear::engine::engine_available(&self.base);
                     self.notify(setup_notice(result), None);
                 }
+                Report::Removed(Ok(p)) => self.removed(p),
+                Report::Removed(Err(raw)) => {
+                    self.removal.failed();
+                    self.notify(plain_error(&raw, None), None);
+                }
                 Report::Done { notice, job } => {
+                    if let Job::Resume { sid, .. } = &job {
+                        self.resuming.remove(sid);
+                    }
                     // A submission that failed comes back to the box, if the
                     // box is still empty, to be fixed and sent again.
                     if let (Job::Submit { payload, .. }, Some(n)) = (&job, &notice) {
@@ -406,6 +562,7 @@ impl Desk {
             Job::Submit { payload, to_shelf } => self.submit(payload, to_shelf),
             Job::Resume { sid, title } => self.spawn_resume(sid, title),
             Job::PlayShelf { slug } => self.play_shelf(slug),
+            Job::Respawn { slug } => self.respawn_render(slug),
         }
     }
 
@@ -434,7 +591,12 @@ impl Desk {
         });
     }
 
+    /// Resumes a session on a background thread. While that runs, another
+    /// resume of the same session is ignored, so it cannot start twice.
     fn spawn_resume(&mut self, sid: String, title: String) {
+        if !self.resuming.insert(sid.clone()) {
+            return;
+        }
         let (base, cfg) = (self.base.clone(), self.cfg.clone());
         let job = Job::Resume { sid: sid.clone(), title };
         self.spawn_job(job, move || {
@@ -624,7 +786,7 @@ impl Desk {
             ComposerEvent::Paste => self.read_clipboard(),
             ComposerEvent::PickFile => self.pick_file(),
             ComposerEvent::Close => self.close_sheet(),
-            ComposerEvent::ContinueLast => match last_continue(&self.world.lib) {
+            ComposerEvent::ContinueLast => match last_continue(&self.world, self.removal.hidden().as_deref()) {
                 Some(Last { target: Target::Session(sid), title, .. }) => self.spawn_resume(sid, title),
                 Some(Last { target: Target::Shelf(slug), .. }) => self.play_shelf(slug),
                 None => {}
@@ -710,6 +872,7 @@ enum Job {
     Submit { payload: Payload, to_shelf: bool },
     Resume { sid: String, title: String },
     PlayShelf { slug: String },
+    Respawn { slug: String },
 }
 
 /// Reports the end of a listen when dropped, so the poller's flag cannot
@@ -739,6 +902,8 @@ enum Report {
     Opened(NoticeId),
     /// The clipboard's text, or the raw error from reading it.
     Clipboard(Result<String, String>),
+    /// A shelf item moved to the trash, or the raw error.
+    Removed(Result<Pending, String>),
 }
 
 fn saving_notice(title: &str) -> Notice {
@@ -783,6 +948,13 @@ fn setup_notice(result: Result<(), String>) -> Notice {
 impl eframe::App for Desk {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.prefs);
+    }
+
+    /// Quitting inside an Undo's time makes the removal final.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Err(e) = self.removal.finish(&self.base) {
+            eprintln!("ear: could not finish removing: {e:#}");
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -845,12 +1017,25 @@ impl Desk {
         if !self.setup_ok {
             egui::Panel::top("setup_banner").show(ui, |ui| ui_setup_banner(ui, self));
         }
-        // The old shelf list sits on the left until a later task replaces it.
         if !narrow(ctx) {
-            egui::Panel::left("library")
-                .default_size(260.0)
-                .size_range(120.0..=600.0)
-                .show(ui, |ui| ui_library(ui, self));
+            let hidden = self.removal.hidden();
+            let groups = shelf_panel::groups(&world, hidden.as_deref());
+            let playing = world.phase == Phase::Playing;
+            let frame = egui::Frame::new().fill(tokens.panel).inner_margin(egui::Margin {
+                left: 12,
+                right: 12,
+                top: 14,
+                bottom: 14,
+            });
+            let ev = egui::Panel::left("library")
+                .default_size(shelf_panel::WIDTH)
+                .size_range(220.0..=520.0)
+                .frame(frame)
+                .show(ui, |ui| shelf_panel::show(ui, &mut self.shelf, &groups, playing, &tokens, &self.prefs))
+                .inner;
+            if let Some(ev) = ev {
+                self.shelf_event(ev);
+            }
         }
         // The menu may have changed the look this frame.
         let tokens = theme::Tokens::of(self.prefs.look);
@@ -860,7 +1045,7 @@ impl Desk {
             .frame(egui::Frame::new().fill(tokens.page))
             .show(ui, |ui| {
                 if door {
-                    let last = last_continue(&self.world.lib);
+                    let last = last_continue(&self.world, self.removal.hidden().as_deref());
                     let last = last.as_ref().map(|l| (l.title.as_str(), l.meta.as_str()));
                     composer_ev =
                         composer::show_front_door(ui, &mut self.composer, last, voices_ok, &tokens, &self.prefs);
@@ -919,51 +1104,32 @@ struct Last {
 }
 
 /// The item saved most recently with a place to pick up from: a session's
-/// resume point or a shelf item's saved position.
-fn last_continue(lib: &data::Library) -> Option<Last> {
-    let session = lib.resume.iter().max_by_key(|r| r.saved_at).map(|r| {
-        let last = Last {
-            title: data::display_title(&r.title),
+/// resume point or a shelf item's saved position. The same item heads the
+/// shelf panel's Continue group; one being removed (`hidden`) is skipped.
+fn last_continue(world: &World, hidden: Option<&str>) -> Option<Last> {
+    let lib = &world.lib;
+    let groups = shelf_panel::groups(world, hidden);
+    let row = groups.cont.iter().find(|r| !r.now)?;
+    if let Some(id) = row.key.strip_prefix("session:") {
+        let r = lib.resume.iter().find(|r| r.session == id)?;
+        return Some(Last {
+            title: row.title.clone(),
             meta: format!("Stopped at paragraph {}", r.chunk_idx + 1),
-            target: Target::Session(r.session.clone()),
-        };
-        (r.saved_at, last)
-    });
-    let shelf = lib
-        .shelf
-        .iter()
-        .filter_map(|s| s.resume_secs.map(|secs| (s, secs)))
-        .max_by_key(|(s, _)| s.resume_at)
-        .map(|(s, secs)| {
-            let left = s.duration.map(|d| (d - secs).max(0.0));
-            let meta = match (secs >= 60.0, left) {
-                (true, Some(l)) => format!("{} in, {} left", span(secs), span(l)),
-                (true, None) => format!("{} in", span(secs)),
-                (false, Some(l)) => format!("{} left", span(l)),
-                (false, None) => "On your shelf".to_string(),
-            };
-            let last = Last {
-                title: data::display_title(&s.title),
-                meta,
-                target: Target::Shelf(s.slug.clone()),
-            };
-            (s.resume_at, last)
+            target: Target::Session(id.to_string()),
         });
-    match (session, shelf) {
-        (Some(a), Some(b)) => Some(if b.0 > a.0 { b.1 } else { a.1 }),
-        (a, b) => a.or(b).map(|(_, l)| l),
     }
-}
-
-/// A length in words: "under a minute", "12 min", "6 h 20 min".
-fn span(secs: f64) -> String {
-    let mins = (secs / 60.0).round() as u64;
-    match (mins / 60, mins % 60) {
-        (0, 0) => "under a minute".to_string(),
-        (0, m) => format!("{m} min"),
-        (h, 0) => format!("{h} h"),
-        (h, m) => format!("{h} h {m} min"),
-    }
+    let slug = row.key.strip_prefix("shelf:")?;
+    let s = lib.shelf.iter().find(|s| s.slug == slug)?;
+    let secs = s.resume_secs?;
+    let left = s.duration.map(|d| (d - secs).max(0.0));
+    let fmt = shelf_panel::fmt_dur;
+    let meta = match (secs >= 60.0, left) {
+        (true, Some(l)) => format!("{} in, {} left", fmt(secs), fmt(l)),
+        (true, None) => format!("{} in", fmt(secs)),
+        (false, Some(l)) => format!("{} left", fmt(l)),
+        (false, None) => "On your shelf".to_string(),
+    };
+    Some(Last { title: row.title.clone(), meta, target: Target::Shelf(slug.to_string()) })
 }
 
 /// "Title (ear)" while an item is chosen and the player has it, is getting
@@ -1016,158 +1182,6 @@ fn ui_setup_banner(ui: &mut egui::Ui, app: &mut Desk) {
             app.start_setup();
         }
     });
-}
-
-fn ui_library(ui: &mut egui::Ui, app: &mut Desk) {
-    ui.add_space(12.0);
-    let tokens = theme::Tokens::of(app.prefs.look);
-    if composer::new_button(ui, &tokens) {
-        app.show_composer();
-    }
-    ui.add_space(6.0);
-    let world = app.world.clone();
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if !world.lib.rendering.is_empty() {
-            ui.label(egui::RichText::new("RENDERING").small().strong());
-            let jobs: Vec<(String, usize, usize, bool, Option<String>)> = world
-                .lib
-                .rendering
-                .iter()
-                .map(|r| (r.slug.clone(), r.done, r.total, r.stalled, r.error.clone()))
-                .collect();
-            for (slug, done, total, stalled, error) in jobs {
-                ui.add(egui::Label::new(&slug).truncate());
-                if stalled {
-                    let msg = egui::RichText::new("✖ render failed")
-                        .color(ui.visuals().error_fg_color)
-                        .strong();
-                    let resp = ui.label(msg);
-                    if let Some(e) = &error {
-                        resp.on_hover_text(e);
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.small_button("retry").clicked() {
-                            if let Err(e) = ear::shelf::respawn_render(&app.base, &slug) {
-                                app.fail(&e);
-                            }
-                            app.poller.nudge();
-                        }
-                        if ui.small_button("dismiss").clicked() {
-                            if let Err(e) = ear::shelf::dismiss_render(&app.base, &slug) {
-                                app.fail(&e);
-                            }
-                            app.poller.nudge();
-                        }
-                    });
-                } else {
-                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
-                    ui.add(egui::ProgressBar::new(frac).text(format!("{done}/{total}")));
-                }
-            }
-            ui.separator();
-        }
-        ui.label(egui::RichText::new("SHELF").small().strong());
-        let items: Vec<(String, String, Option<f64>)> = world
-            .lib
-            .shelf
-            .iter()
-            .map(|s| (s.slug.clone(), s.title.clone(), s.resume_secs))
-            .collect();
-        if items.is_empty() {
-            ui.label(egui::RichText::new("empty — add files below").weak());
-        }
-        for (slug, title, resume) in items {
-            let label = match resume {
-                Some(s) => format!("{title}  ({:.0}m{:02.0}s)", s / 60.0, s % 60.0),
-                None => title,
-            };
-            ui.horizontal(|ui| {
-                // Truncating fixed-width title button: the panel's drag width
-                // rules the titles, never the other way around.
-                if left_title_button(ui, &label) {
-                    app.play_shelf(slug.clone());
-                }
-                let key = format!("shelf:{slug}");
-                if armed_remove_button(ui, app, &key) {
-                    match ear::shelf::remove_item(&app.base, &slug) {
-                        Ok(t) => {
-                            app.notices.push(Notice::info(format!("Removed {}.", data::notice_title(&t))));
-                            app.poller.nudge();
-                        }
-                        Err(e) => app.fail(&e),
-                    }
-                }
-            });
-        }
-        ui.separator();
-        ui.label(egui::RichText::new("RESUME").small().strong());
-        let points: Vec<(String, String, usize)> = world
-            .lib
-            .resume
-            .iter()
-            .map(|r| (r.session.clone(), r.title.clone(), r.chunk_idx))
-            .collect();
-        if points.is_empty() {
-            ui.label(egui::RichText::new("no resume points").weak());
-        }
-        for (sid, title, idx) in points {
-            ui.horizontal(|ui| {
-                let label = format!("⏸ {title} ¶{}", idx + 1);
-                if left_title_button(ui, &label) {
-                    app.spawn_resume(sid.clone(), title.clone());
-                }
-                let key = format!("resume:{sid}");
-                if armed_remove_button(ui, app, &key) {
-                    match ear::play::clear_resume(&app.base, &sid) {
-                        Ok(()) => {
-                            let t = data::notice_title(&title);
-                            app.notices.push(Notice::info(format!("Removed {t} from Continue.")));
-                            app.poller.nudge();
-                        }
-                        Err(e) => app.fail(&e),
-                    }
-                }
-            });
-        }
-    });
-}
-
-/// Fixed-width, truncating, LEFT-aligned title button. egui deliberately
-/// centers button text in horizontal layouts (Layout::left_to_right sets
-/// main_align: Center), so we allocate the row slot with main_align: Min.
-fn left_title_button(ui: &mut egui::Ui, label: &str) -> bool {
-    let w = (ui.available_width() - 46.0).max(40.0);
-    let h = ui.spacing().interact_size.y;
-    ui.allocate_ui_with_layout(
-        egui::vec2(w, h),
-        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
-        |ui| {
-            let btn = egui::Button::new(label)
-                .wrap_mode(egui::TextWrapMode::Truncate)
-                .min_size(egui::vec2(w, h));
-            ui.add(btn).on_hover_text(label).clicked()
-        },
-    )
-    .inner
-}
-
-/// Two-click remove button ("x" -> "x sure?"). Returns true on the confirmed
-/// second click. ASCII on purpose: the default egui fonts lack the ✕ glyph
-/// and render tofu squares.
-fn armed_remove_button(ui: &mut egui::Ui, app: &mut Desk, key: &str) -> bool {
-    let armed = matches!(&app.rm_armed,
-        Some((k, t)) if k == key && t.elapsed() < Duration::from_secs(3));
-    let label = if armed { "x sure?" } else { "x" };
-    if ui.small_button(label).on_hover_text("remove").clicked() {
-        if armed {
-            app.rm_armed = None;
-            return true;
-        }
-        app.rm_armed = Some((key.to_string(), Instant::now()));
-        // Redraw once the arming lapses, so "sure?" does not linger.
-        ui.ctx().request_repaint_after(Duration::from_secs(3));
-    }
-    false
 }
 
 #[cfg(test)]

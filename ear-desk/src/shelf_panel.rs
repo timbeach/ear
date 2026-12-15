@@ -1,9 +1,21 @@
 //! The shelf panel on the left: New, then what is getting ready, what to
 //! continue and what is on the shelf, as two-line rows.
 
+use crate::composer;
 use crate::data::{display_title, notice_title, ReaderDoc};
+use crate::icons;
+use crate::notices::plain_error;
 use crate::poll::{Phase, World};
+use crate::prefs::{Motion, Prefs};
+use crate::theme::{self, Tokens, BOLD, ROW_MIN};
+use eframe::egui::{
+    self, text::LayoutJob, text::TextWrapping, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Galley,
+    Id, Margin, Popup, PopupCloseBehavior, Pos2, Rect, RectAlign, Role, ScrollArea, Sense, Stroke, StrokeKind,
+    TextEdit, TextFormat, UiBuilder, Vec2, WidgetInfo,
+};
 use std::cmp::Reverse;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// What a row stands for.
 #[derive(Clone, PartialEq, Debug)]
@@ -36,7 +48,6 @@ pub struct Groups {
     pub shelf: Vec<Row>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the panel view uses this in the next commit"))]
 /// A length in words: "under a minute", "12 min", "1 h", "6 h 20 min".
 pub fn fmt_dur(secs: f64) -> String {
     let secs = secs.max(0.0);
@@ -51,7 +62,6 @@ pub fn fmt_dur(secs: f64) -> String {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the panel view uses this in the next commit"))]
 /// A shelf item's second line: its length, or how far in and how much is left.
 pub fn shelf_meta(duration: Option<f64>, pos: Option<f64>) -> String {
     match (duration, pos) {
@@ -92,6 +102,8 @@ fn doc_key(d: &ReaderDoc) -> String {
 /// The loaded item's row, from what the player says now.
 fn now_row(world: &World, d: &ReaderDoc) -> Row {
     let lib = &world.lib;
+    // Heard to the end: the line is full.
+    let ended = world.phase == Phase::Ended;
     if d.session {
         let saved = lib.resume.iter().find(|r| r.session == d.key).map(|r| r.chunk_idx);
         let idx = world.current.or(saved).unwrap_or(0);
@@ -100,7 +112,7 @@ fn now_row(world: &World, d: &ReaderDoc) -> Row {
             key: doc_key(d),
             title: display_title(&d.title),
             meta,
-            progress: progress.or(Some(0.0)),
+            progress: if ended { Some(1.0) } else { progress.or(Some(0.0)) },
             now: true,
             kind: RowKind::Session,
         }
@@ -118,7 +130,7 @@ fn now_row(world: &World, d: &ReaderDoc) -> Row {
             key: doc_key(d),
             title: display_title(title),
             meta: shelf_meta(duration, pos),
-            progress: Some(pos.and_then(|p| fraction(p, duration)).unwrap_or(0.0)),
+            progress: Some(if ended { 1.0 } else { pos.and_then(|p| fraction(p, duration)).unwrap_or(0.0) }),
             now: true,
             kind: RowKind::Shelf,
         }
@@ -133,7 +145,6 @@ fn sort_rows(rows: &mut [(u64, Row)]) {
     });
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the panel view uses this in the next commit"))]
 /// The panel's rows from one look at the world, leaving out the row whose
 /// key is `hidden` (one being removed).
 pub fn groups(world: &World, hidden: Option<&str>) -> Groups {
@@ -145,8 +156,7 @@ pub fn groups(world: &World, hidden: Option<&str>) -> Groups {
         .iter()
         .map(|j| {
             let failed = j.stalled.then(|| {
-                j.error.clone().filter(|e| !e.trim().is_empty())
-                    .unwrap_or_else(|| "It stopped without saying why.".to_string())
+                j.error.clone().filter(|e| !e.trim().is_empty()).unwrap_or_else(|| NO_REASON.to_string())
             });
             let meta = if failed.is_some() {
                 "Stopped part way.".to_string()
@@ -219,7 +229,6 @@ pub enum Pending {
     Session { point: ear::session::ResumePoint },
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the panel view uses this in the next commit"))]
 impl Pending {
     /// The key of the row it hides.
     pub fn key(&self) -> String {
@@ -236,6 +245,479 @@ impl Pending {
             Pending::Session { point } => format!("Removed {} from Continue.", notice_title(&point.title)),
         }
     }
+}
+
+/// What the panel asks the desk to do.
+#[derive(Clone, PartialEq, Debug)]
+pub enum ShelfEvent {
+    New,
+    /// Play the row with this key.
+    Play(String),
+    Rename { slug: String, title: String },
+    /// Remove the row with this key.
+    Remove(String),
+    /// Start the failed render of this slug again.
+    TryAgain(String),
+    /// Give up on the failed render of this slug.
+    RemoveRender(String),
+}
+
+/// What the panel keeps between frames.
+#[derive(Default)]
+pub struct ShelfState {
+    /// The key of the row whose title is being edited, and the title as typed.
+    renaming: Option<(String, String)>,
+    /// The edit has just begun: the field takes the caret and selects the title.
+    rename_started: bool,
+    /// A new title sent to the desk, shown on its row until the shelf has it.
+    renamed: Option<(String, String)>,
+    /// The row whose menu is open, and the rect the menu opens beside.
+    menu: Option<(Row, Rect)>,
+    /// When a row was last clicked to play, in egui's seconds.
+    last_play: Option<f64>,
+}
+
+impl ShelfState {
+    /// A rename did not take: the row shows its old title again.
+    pub fn rename_failed(&mut self) {
+        self.renamed = None;
+    }
+}
+
+/// The panel's width when the desk first opens.
+pub const WIDTH: f32 = 276.0;
+const PAD_L: f32 = 14.0;
+const PAD_R: f32 = 10.0;
+const PAD_T: f32 = 9.0;
+const PAD_B: f32 = 11.0;
+const TITLE_PT: f32 = 15.0;
+const TITLE_LINE: f32 = 19.5;
+const META_PT: f32 = 13.0;
+const META_GAP: f32 = 3.0;
+const GROUP_PT: f32 = 13.0;
+const GROUP_TOP: f32 = 20.0;
+const GROUP_BOTTOM: f32 = 6.0;
+/// Space between New and the scrolling rows.
+const SCROLL_TOP: f32 = 6.0;
+const ROW_GAP: f32 = 2.0;
+const ROW_RADIUS: u8 = 8;
+const MORE_W: f32 = 32.0;
+const MORE_H: f32 = 36.0;
+const MORE_GAP: f32 = 6.0;
+const MORE_ICON: f32 = 18.0;
+const PROG_H: f32 = 3.0;
+const PROG_BOTTOM: f32 = 4.0;
+const MARK_W: f32 = 3.0;
+const MARK_INSET: f32 = 8.0;
+const BARS: f32 = 16.0;
+const BARS_GAP: f32 = 4.0;
+const WARN: f32 = 15.0;
+const BTN_H: f32 = 36.0;
+const BTN_PAD: f32 = 12.0;
+const BTN_GAP: f32 = 8.0;
+const RENAME_H: f32 = 30.0;
+const MENU_W: f32 = 168.0;
+const MENU_ROW: f32 = 36.0;
+/// How much of the accent tints the loaded row.
+const NOW_TINT: f32 = 0.16;
+/// A failed render's reason when its log says nothing.
+const NO_REASON: &str = "It stopped without saying why.";
+/// Clicks closer together than this, in seconds, play once.
+const DOUBLE_CLICK: f64 = 0.6;
+/// How often the level bars move. Each step repaints the whole window, so
+/// they step about ten times a second rather than at the screen's rate.
+const LEVEL_FRAME: Duration = Duration::from_millis(100);
+/// One rise and fall of the level bars, in seconds.
+const LEVEL_PERIOD: f64 = 1.1;
+
+fn regular(pt: f32) -> FontId {
+    FontId::new(pt, FontFamily::Proportional)
+}
+
+fn bold(pt: f32) -> FontId {
+    FontId::new(pt, FontFamily::Name(BOLD.into()))
+}
+
+/// The loaded row's background: the accent laid thinly over the panel.
+pub fn now_fill(t: &Tokens) -> Color32 {
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * NOW_TINT).round() as u8;
+    let (p, a) = (t.panel, t.accent);
+    Color32::from_rgb(mix(p.r(), a.r()), mix(p.g(), a.g()), mix(p.b(), a.b()))
+}
+
+/// The second line's colour on a row's background: dim only on the panel.
+fn meta_color(t: &Tokens, on_panel: bool) -> Color32 {
+    if on_panel { t.dim } else { t.text2 }
+}
+
+/// `text` wrapped to `width` on at most `rows` lines, the last cut short
+/// with an ellipsis.
+fn wrapped(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, rows: usize, line: Option<f32>) -> Arc<Galley> {
+    let mut format = TextFormat::simple(font, color);
+    format.line_height = line;
+    let mut job = LayoutJob::single_section(text.to_string(), format);
+    job.wrap = TextWrapping { max_width: width.max(1.0), max_rows: rows, break_anywhere: false, overflow_character: Some('\u{2026}') };
+    ui.painter().layout_job(job)
+}
+
+/// The level bars' heights: rising and falling in turn while `moving`,
+/// else a still glyph.
+fn level_heights(time: f64, moving: bool) -> [f32; 3] {
+    if !moving {
+        return [0.4, 1.0, 0.65];
+    }
+    let bar = |delay: f64| {
+        let phase = ((time - delay) / LEVEL_PERIOD).rem_euclid(1.0);
+        (0.3 + 0.7 * (0.5 - 0.5 * (std::f64::consts::TAU * phase).cos())) as f32
+    };
+    [bar(0.0), bar(0.25), bar(0.5)]
+}
+
+/// Draws the panel: New, then each group that has rows. `playing` says
+/// the loaded item's audio is playing now.
+pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t: &Tokens, prefs: &Prefs) -> Option<ShelfEvent> {
+    let mut event = None;
+    if composer::new_button(ui, t) {
+        event = Some(ShelfEvent::New);
+    }
+    // A title the shelf now has needs no echo.
+    if let Some((key, title)) = &st.renamed {
+        let rows = g.getting_ready.iter().chain(&g.cont).chain(&g.shelf);
+        if rows.clone().any(|r| &r.key == key && &r.title == title) || !rows.clone().any(|r| &r.key == key) {
+            st.renamed = None;
+        }
+    }
+    let moving = playing && prefs.motion == Motion::Full;
+    // Rows scrolled up stop short of New.
+    ui.add_space(SCROLL_TOP);
+    ScrollArea::vertical()
+        .id_salt("shelf_rows")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, ROW_GAP);
+            let mut any = false;
+            for (name, rows) in [("Getting ready", &g.getting_ready), ("Continue", &g.cont), ("Shelf", &g.shelf)] {
+                if rows.is_empty() {
+                    continue;
+                }
+                group_name(ui, name, if any { GROUP_TOP } else { GROUP_TOP - SCROLL_TOP }, t);
+                any = true;
+                for row in rows {
+                    if let Some(ev) = row_ui(ui, st, row, moving, t) {
+                        event = Some(ev);
+                    }
+                }
+            }
+            if !any {
+                ui.add_space(GROUP_TOP);
+                let w = ui.available_width() - 12.0;
+                let g = wrapped(ui, "Nothing here yet. What you save to the shelf shows here.", regular(14.0), t.dim, w, 4, None);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), g.size().y), Sense::hover());
+                ui.painter().galley(rect.min + Vec2::new(6.0, 0.0), g, t.dim);
+            }
+        });
+    if let Some(ev) = menu(ui, st, t) {
+        event = Some(ev);
+    }
+    event
+}
+
+/// A group's name, in the dim colour, sentence case.
+fn group_name(ui: &mut egui::Ui, name: &str, above: f32, t: &Tokens) {
+    ui.add_space(above - ROW_GAP);
+    let g = ui.painter().layout_no_wrap(name.to_string(), bold(GROUP_PT), t.dim);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), g.size().y), Sense::hover());
+    ui.painter().galley(rect.min + Vec2::new(6.0, 0.0), g, t.dim);
+    ui.add_space(GROUP_BOTTOM - ROW_GAP);
+}
+
+/// One row: title, second line, progress, and the more button.
+fn row_ui(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, moving: bool, t: &Tokens) -> Option<ShelfEvent> {
+    let mut event = None;
+    let id = Id::unique(("ear_shelf_row", &row.key));
+    let w = ui.available_width();
+    let text_w = w - PAD_L - PAD_R - MORE_W - MORE_GAP;
+    let failed = match &row.kind {
+        RowKind::Render { failed } => failed.as_deref(),
+        _ => None,
+    };
+    let playable = matches!(row.kind, RowKind::Session | RowKind::Shelf);
+    let renaming = st.renaming.as_ref().is_some_and(|(k, _)| k == &row.key);
+    let menu_here = st.menu.as_ref().is_some_and(|(r, _)| r.key == row.key);
+
+    let shown_title = match &st.renamed {
+        Some((k, title)) if k == &row.key => title.as_str(),
+        _ => row.title.as_str(),
+    };
+    let title = wrapped(ui, shown_title, regular(TITLE_PT), t.text, text_w, 2, Some(TITLE_LINE));
+    // The field takes no less room than the title, so nothing below moves.
+    let title_h = if renaming { title.size().y.max(RENAME_H) } else { title.size().y };
+    let meta_h = ui.fonts_mut(|f| f.row_height(&regular(META_PT)));
+    // The row says why in plain words; the engine's own words show on hover.
+    let plain = failed.map(|raw| if raw == NO_REASON { raw.to_string() } else { plain_error(raw, None).text });
+    let reason = plain.map(|r| wrapped(ui, &r, regular(META_PT), t.text2, w - PAD_L - PAD_R, 3, None));
+    let mut h = PAD_T + title_h + META_GAP + meta_h + PAD_B;
+    if let Some(r) = &reason {
+        h += META_GAP + r.size().y + BTN_GAP + BTN_H;
+    }
+    let h = h.max(ROW_MIN).ceil();
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let sense = if playable && !renaming { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(rect, id, sense);
+    let hovered = ui.rect_contains_pointer(rect);
+    let on_panel = !row.now && !(hovered && playable) && !menu_here;
+    let painter = ui.painter().clone();
+    let radius = CornerRadius::same(ROW_RADIUS);
+    if row.now {
+        painter.rect_filled(rect, radius, now_fill(t));
+        let mark = Rect::from_min_max(
+            Pos2::new(rect.left() + 4.0, rect.top() + MARK_INSET),
+            Pos2::new(rect.left() + 4.0 + MARK_W, rect.bottom() - MARK_INSET),
+        );
+        painter.rect_filled(mark, CornerRadius::same(2), t.accent);
+    } else if (hovered && playable) || menu_here {
+        painter.rect_filled(rect, radius, t.raised);
+    }
+
+    // Line one: the title, or the field to rename it.
+    let title_pos = Pos2::new(rect.left() + PAD_L, rect.top() + PAD_T);
+    if renaming {
+        if let Some(ev) = rename_field(ui, st, row, Rect::from_min_size(title_pos, Vec2::new(text_w, RENAME_H)), t) {
+            event = Some(ev);
+        }
+    } else {
+        painter.galley(title_pos, title, t.text);
+    }
+
+    // Line two: the level bars on the loaded row, then the words.
+    let meta_color = if failed.is_some() { t.danger } else { meta_color(t, on_panel) };
+    let mut x = rect.left() + PAD_L;
+    let meta_y = title_pos.y + title_h + META_GAP;
+    let mid = meta_y + meta_h / 2.0;
+    if row.now {
+        let time = ui.input(|i| i.time);
+        let r = Rect::from_center_size(Pos2::new(x + BARS / 2.0 - 2.5, mid), Vec2::splat(BARS));
+        icons::level(&painter, r, t.accent, level_heights(time, moving));
+        x += BARS - 2.5 + BARS_GAP;
+        if moving {
+            ui.ctx().request_repaint_after(LEVEL_FRAME);
+        }
+    }
+    if failed.is_some() {
+        icons::warning(&painter, Rect::from_center_size(Pos2::new(x + WARN / 2.0, mid), Vec2::splat(WARN)), t.danger);
+        x += WARN + 6.0;
+    }
+    theme::paint_tabular(&painter, Pos2::new(x, meta_y), &row.meta, regular(META_PT), meta_color);
+
+    // A failed render: its reason, then what can be done.
+    if let (Some(r), RowKind::Render { .. }) = (reason, &row.kind) {
+        let slug = row.key.trim_start_matches("render:").to_string();
+        let y = meta_y + meta_h + META_GAP;
+        let reason_rect = Rect::from_min_size(Pos2::new(rect.left() + PAD_L, y), r.size());
+        painter.galley(reason_rect.min, r.clone(), t.text2);
+        if let Some(raw) = failed.filter(|raw| *raw != NO_REASON) {
+            ui.interact(reason_rect, id.with("reason"), Sense::hover()).on_hover_ui(|ui| {
+                ui.set_max_width(420.0);
+                ui.label(egui::RichText::new("Details").font(bold(META_PT + 1.0)).color(t.text));
+                ui.label(egui::RichText::new(raw).font(regular(META_PT + 1.0)).color(t.text2));
+            });
+        }
+        let mut bx = rect.left() + PAD_L;
+        let by = y + r.size().y + BTN_GAP;
+        for (label, ev) in [("Try again", ShelfEvent::TryAgain(slug.clone())), ("Remove", ShelfEvent::RemoveRender(slug))] {
+            let bw = (ui.painter().layout_no_wrap(label.into(), regular(TITLE_PT), t.text).size().x + 2.0 * BTN_PAD).ceil();
+            let b = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, BTN_H));
+            if small_button(ui, b, id.with(label), label, t) {
+                event = Some(ev);
+            }
+            bx += bw + BTN_GAP;
+        }
+    }
+
+    // The progress line along the bottom.
+    if let Some(p) = row.progress {
+        let line = Rect::from_min_max(
+            Pos2::new(rect.left() + PAD_L, rect.bottom() - PROG_BOTTOM - PROG_H),
+            Pos2::new(rect.right() - PAD_R, rect.bottom() - PROG_BOTTOM),
+        );
+        painter.rect_filled(line, CornerRadius::same(2), t.line);
+        let fill = Rect::from_min_max(line.min, Pos2::new(line.left() + line.width() * p.clamp(0.0, 1.0), line.bottom()));
+        if fill.width() > 0.0 {
+            painter.rect_filled(fill, CornerRadius::same(2), if row.now { t.accent } else { t.dim });
+        }
+    }
+
+    // The more button, its room always kept; shown on hover or focus.
+    if playable && !renaming {
+        let more = Rect::from_min_size(
+            Pos2::new(rect.right() - PAD_R - MORE_W, rect.top() + (PAD_T - 4.0).max(2.0)),
+            Vec2::new(MORE_W, MORE_H),
+        );
+        let mresp = ui.interact(more, id.with("more"), Sense::click());
+        let more_focus = mresp.has_focus();
+        if hovered || resp.has_focus() || more_focus || menu_here {
+            let hot = mresp.hovered() || menu_here;
+            if hot {
+                painter.rect_filled(more, CornerRadius::same(6), if row.now { t.raised } else { t.panel });
+            }
+            let icon = Rect::from_center_size(more.center(), Vec2::splat(MORE_ICON));
+            icons::more(&painter, icon, if hot { t.text } else { t.text2 });
+        }
+        if more_focus {
+            painter.rect_stroke(more, CornerRadius::same(6), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+        }
+        mresp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "More"));
+        let mresp = mresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("More");
+        if mresp.clicked() {
+            open_menu(ui, st, row, more);
+        }
+    }
+
+    if resp.has_focus() {
+        painter.rect_stroke(rect, radius, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, playable, row.title.as_str()));
+    if playable && !renaming {
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        if resp.clicked() {
+            // The played row moves to the top of Continue, so the second
+            // click of a double click would land on another row: one play
+            // per quick burst of clicks.
+            let now = ui.input(|i| i.time);
+            if st.last_play.is_none_or(|then| now - then > DOUBLE_CLICK) {
+                event = Some(ShelfEvent::Play(row.key.clone()));
+            }
+            st.last_play = Some(now);
+        }
+        if resp.secondary_clicked() {
+            let at = resp.interact_pointer_pos().unwrap_or(rect.center());
+            open_menu(ui, st, row, Rect::from_pos(at));
+        }
+    }
+    event
+}
+
+fn menu_id() -> Id {
+    Id::unique("ear_shelf_row_menu")
+}
+
+fn open_menu(ui: &egui::Ui, st: &mut ShelfState, row: &Row, anchor: Rect) {
+    st.menu = Some((row.clone(), anchor));
+    Popup::open_id(ui.ctx(), menu_id());
+}
+
+/// The open row menu: Play, Rename (shelf items only), Remove.
+fn menu(ui: &mut egui::Ui, st: &mut ShelfState, t: &Tokens) -> Option<ShelfEvent> {
+    let id = menu_id();
+    let Some((row, anchor)) = st.menu.clone() else { return None };
+    if !Popup::is_id_open(ui.ctx(), id) {
+        st.menu = None;
+        return None;
+    }
+    let shelf = row.kind == RowKind::Shelf;
+    // A session that is loaded has no saved place to take out of Continue.
+    let removable = shelf || !row.now;
+    let frame = Frame::new()
+        .fill(t.raised)
+        .stroke(Stroke::new(1.0, t.edge))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(6));
+    let mut chosen = None;
+    Popup::new(id, ui.ctx().clone(), anchor, ui.layer_id())
+        .open_memory(None)
+        .align(RectAlign::BOTTOM_END)
+        .gap(4.0)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .frame(frame)
+        .width(MENU_W)
+        .show(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+            if menu_item(ui, "Play", t) {
+                chosen = Some(ShelfEvent::Play(row.key.clone()));
+            }
+            if shelf && menu_item(ui, "Rename", t) {
+                st.renaming = Some((row.key.clone(), row.title.clone()));
+                st.rename_started = true;
+                ui.ctx().request_repaint();
+                Popup::close_id(ui.ctx(), id);
+            }
+            if removable && menu_item(ui, "Remove", t) {
+                chosen = Some(ShelfEvent::Remove(row.key.clone()));
+            }
+        });
+    if chosen.is_some() {
+        Popup::close_id(ui.ctx(), id);
+    }
+    if !Popup::is_id_open(ui.ctx(), id) {
+        st.menu = None;
+    }
+    chosen
+}
+
+fn menu_item(ui: &mut egui::Ui, label: &str, t: &Tokens) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), MENU_ROW), Sense::click());
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), t.panel);
+    }
+    let g = ui.painter().layout_no_wrap(label.to_string(), regular(TITLE_PT), t.text);
+    ui.painter().galley(Pos2::new(rect.left() + 12.0, rect.center().y - g.size().y / 2.0), g, t.text);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    resp.widget_info(|| WidgetInfo::labeled(Role::MenuItem, true, label));
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// A small outlined button on a failed render's row.
+fn small_button(ui: &mut egui::Ui, rect: Rect, id: Id, label: &str, t: &Tokens) -> bool {
+    let resp = ui.interact(rect, id, Sense::click());
+    let radius = CornerRadius::same(8);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, radius, t.raised);
+    }
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, t.edge), StrokeKind::Inside);
+    let g = ui.painter().layout_no_wrap(label.to_string(), regular(TITLE_PT), t.text);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, t.text);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(3.0), CornerRadius::same(11), Stroke::new(2.0, t.accent), StrokeKind::Outside);
+    }
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// The title as a text field. Enter keeps the new title; Escape or a
+/// click anywhere else leaves the old one.
+fn rename_field(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, rect: Rect, t: &Tokens) -> Option<ShelfEvent> {
+    let id = Id::unique(("ear_shelf_rename", &row.key));
+    let (_, draft) = st.renaming.as_mut()?;
+    if std::mem::take(&mut st.rename_started) {
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(draft)));
+        state.store(ui.ctx(), id);
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    let edit = TextEdit::singleline(draft)
+        .id(id)
+        .font(regular(TITLE_PT))
+        .text_color(t.text)
+        .margin(Margin::symmetric(6, 4))
+        .desired_width(rect.width());
+    // A child that takes no room in `ui`: the row's rect is already taken.
+    let resp = ui.new_child(UiBuilder::new().max_rect(rect)).add(edit);
+    if resp.lost_focus() {
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let (key, title) = st.renaming.take()?;
+        let title = title.trim().to_string();
+        if enter && title != row.title {
+            let slug = key.trim_start_matches("shelf:").to_string();
+            if !title.is_empty() {
+                st.renamed = Some((key, title.clone()));
+            }
+            return Some(ShelfEvent::Rename { slug, title });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -323,5 +805,71 @@ mod tests {
 
         let hidden = groups(&w, Some("shelf:c"));
         assert!(hidden.cont.iter().all(|r| r.key != "shelf:c"));
+    }
+
+    #[test]
+    fn a_failed_render_says_so_and_why() {
+        let mut w = world();
+        w.lib.rendering = vec![
+            RenderJob { slug: "x".into(), title: "x".into(), done: 3, total: 9, stalled: true, error: Some("kokoro died".into()) },
+            RenderJob { slug: "y".into(), title: "y".into(), done: 0, total: 0, stalled: true, error: None },
+        ];
+        let g = groups(&w, None);
+        assert_eq!(g.getting_ready[0].meta, "Stopped part way.");
+        assert_eq!(g.getting_ready[0].kind, RowKind::Render { failed: Some("kokoro died".into()) });
+        assert_eq!(g.getting_ready[1].kind, RowKind::Render { failed: Some("It stopped without saying why.".into()) });
+        assert_eq!(g.getting_ready[1].progress, None);
+    }
+
+    #[test]
+    fn the_loaded_session_shows_the_live_paragraph_and_keeps_its_place() {
+        let mut w = world();
+        let doc = ReaderDoc {
+            key: "s2".into(), title: "Alpha".into(), session: true,
+            texts: (0..4).map(|i| i.to_string()).collect::<Vec<_>>().into(), times: Vec::new(),
+            kinds: Vec::new(), chars: Vec::new(), durations: Vec::new(), total_secs: None, source: String::new(),
+        };
+        w.doc = Some(Arc::new(doc));
+        w.current = Some(2);
+        let g = groups(&w, None);
+        assert_eq!(g.cont[0].key, "session:s2");
+        assert_eq!(g.cont[0].meta, "\u{b6} 3 of 4");
+        assert_eq!(g.cont[0].progress, Some(0.75));
+        assert_eq!(g.shelf.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["shelf:b", "shelf:a"]);
+        // paused, the same: the row does not move
+        w.phase = Phase::Paused;
+        assert_eq!(groups(&w, None).cont[0].key, "session:s2");
+        // an old state the player does not hold marks nothing
+        w.phase = Phase::Nothing;
+        assert!(groups(&w, None).cont.iter().all(|r| !r.now));
+    }
+
+    #[test]
+    fn the_level_bars_stand_still_unless_moving() {
+        assert_eq!(level_heights(3.7, false), level_heights(9.1, false));
+        assert_ne!(level_heights(0.0, true), level_heights(0.4, true));
+        assert!(level_heights(0.0, true).iter().all(|h| (0.3..=1.0).contains(h)));
+    }
+
+    #[test]
+    fn row_colours_are_readable() {
+        use crate::theme::{contrast, Look};
+        for look in [Look::Night, Look::Paper] {
+            let t = Tokens::of(look);
+            let now = now_fill(&t);
+            let at_least = |a, b, min: f32, what: &str| {
+                let c = contrast(a, b);
+                assert!(c >= min, "{look:?} {what}: {c:.2} < {min}");
+            };
+            at_least(t.text, now, 4.5, "title on the loaded row");
+            at_least(meta_color(&t, false), now, 4.5, "meta on the loaded row");
+            at_least(meta_color(&t, false), t.raised, 4.5, "meta on a hovered row");
+            at_least(meta_color(&t, true), t.panel, 4.5, "meta on the panel");
+            at_least(t.accent, now, 3.0, "marker and bars on the loaded row");
+            at_least(t.danger, t.panel, 4.5, "a failed render's words");
+            at_least(t.text2, t.panel, 4.5, "a failed render's reason");
+            at_least(t.edge, t.panel, 3.0, "button outline");
+            at_least(t.text, t.raised, 4.5, "menu words");
+        }
     }
 }

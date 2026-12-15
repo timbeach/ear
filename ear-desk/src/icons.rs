@@ -163,3 +163,23 @@ pub fn folder(painter: &Painter, rect: Rect, color: Color32) {
     let edge = edge.iter().map(|&(x, y)| g.free(x, y)).collect();
     painter.add(Shape::closed_line(edge, g.stroke(color)));
 }
+
+/// Three dots in a row: more.
+pub fn more(painter: &Painter, rect: Rect, color: Color32) {
+    let g = Grid::new(painter, rect);
+    for x in [3.5, 9.0, 14.5] {
+        painter.circle_filled(g.free(x, 9.0), 1.6 * g.unit, color);
+    }
+}
+
+/// Three upright bars standing on one line: sound is playing. `heights`
+/// are each bar's share of the full height, 0 to 1, left to right.
+pub fn level(painter: &Painter, rect: Rect, color: Color32, heights: [f32; 3]) {
+    let g = Grid::new(painter, rect);
+    let (bottom, top) = (15.0, 3.0);
+    for (i, h) in heights.iter().enumerate() {
+        let x = 3.5 + 4.5 * i as f32;
+        let y = bottom - (bottom - top) * h.clamp(0.1, 1.0);
+        g.bar(painter, (x, y), (x + 3.0, bottom), color);
+    }
+}

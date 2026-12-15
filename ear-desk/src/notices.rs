@@ -45,7 +45,6 @@ impl Notice {
     }
 
     /// Information with an Undo button, showing for 8 seconds.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used once removing an item can be undone"))]
     pub fn with_undo(text: impl Into<String>) -> Notice {
         Notice { action: Some(NoticeAction::Undo), secs: Some(8.0), ..Notice::info(text) }
     }
@@ -268,6 +267,11 @@ impl<J> Notices<J> {
         if self.shown.as_ref().is_some_and(|(e, _)| e.id == id) {
             self.dismiss();
         }
+    }
+
+    /// Whether the notice `id` is showing or waiting to show.
+    pub fn contains(&self, id: NoticeId) -> bool {
+        self.shown.as_ref().is_some_and(|(e, _)| e.id == id) || self.queue.iter().any(|e| e.id == id)
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "the window reads the notice through show"))]
@@ -551,6 +555,21 @@ mod tests {
         assert_eq!(n.current().unwrap().text, "bad", "errors do not expire");
         n.dismiss();
         assert_eq!(n.current().unwrap().text, "later");
+    }
+
+    #[test]
+    fn a_notice_is_contained_until_it_goes() {
+        let mut n: Notices = Notices::default();
+        let u = n.push(Notice::with_undo("Removed A."));
+        assert!(n.contains(u));
+        let e = n.push(Notice::error("bad"));
+        assert!(!n.contains(u), "replaced by the error");
+        let u = n.push(Notice::with_undo("Removed B."));
+        assert!(n.contains(u) && n.contains(e), "waiting behind the error");
+        n.dismiss();
+        assert!(n.contains(u));
+        n.tick(8.5);
+        assert!(!n.contains(u), "expired");
     }
 
     #[test]
