@@ -481,7 +481,7 @@ pub fn strip(ui: &mut egui::Ui, t: &Tokens) -> Option<StripEvent> {
     let line = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - 1.0), full.max);
     ui.painter().rect_filled(line, 0.0, t.line);
     let shelf = composer::Btn {
-        kind: composer::Kind::Outline,
+        kind: composer::Kind::Strip,
         label: "Shelf",
         icon: Some(icons::list),
         key: None,

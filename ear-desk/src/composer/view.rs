@@ -140,6 +140,8 @@ pub(crate) enum Kind {
     Ghost,
     /// A secondary action: outlined.
     Outline,
+    /// The narrow strip's Shelf: filled with `raised`, a thin `line` border.
+    Strip,
     /// The primary action: filled with the accent.
     Primary,
     /// New: an accent outline and accent words.
@@ -159,7 +161,7 @@ impl Kind {
     fn font(self) -> FontId {
         match self {
             Kind::Ghost => regular(15.0),
-            Kind::Outline => regular(16.0),
+            Kind::Outline | Kind::Strip => regular(16.0),
             Kind::Primary | Kind::New => bold(16.0),
         }
     }
@@ -167,16 +169,17 @@ impl Kind {
         match self {
             Kind::Ghost => 12.0,
             Kind::Outline => 18.0,
+            Kind::Strip => 12.0,
             Kind::Primary => 22.0,
             Kind::New => 14.0,
         }
     }
     fn icon_gap(self) -> f32 {
-        if self == Kind::Ghost { 8.0 } else { 10.0 }
+        if matches!(self, Kind::Ghost | Kind::Strip) { 8.0 } else { 10.0 }
     }
     fn radius(self) -> u8 {
         match self {
-            Kind::Ghost | Kind::New => 8,
+            Kind::Ghost | Kind::New | Kind::Strip => 8,
             Kind::Outline | Kind::Primary => 10,
         }
     }
@@ -229,6 +232,8 @@ pub(crate) fn button(ui: &mut egui::Ui, rect: Rect, id: Id, b: &Btn, t: &Tokens)
             t.line,
         ),
         Kind::Outline => (hot.then_some(t.raised), Stroke::new(1.5, t.edge), t.text, t.dim, t.line),
+        // Hovered, its border darkens to `edge`.
+        Kind::Strip => (Some(t.raised), Stroke::new(1.0, if hot { t.edge } else { t.line }), t.text, t.dim, t.line),
         Kind::Primary => (
             Some(t.accent),
             Stroke::new(1.5, t.accent),
@@ -766,7 +771,7 @@ fn continue_card(ui: &mut egui::Ui, title: &str, meta: &str, t: &Tokens) -> bool
         painter.rect_stroke(rect, radius, Stroke::new(2.0, t.accent), StrokeKind::Outside);
     }
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Continue {title}")));
-    let hover = if title_g.elided { format!("Continue {title} (Space)") } else { "Continue (Space)".to_string() };
+    let hover = if title_g.elided { format!("Continue {title}") } else { "Continue".to_string() };
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hover).clicked()
 }
 

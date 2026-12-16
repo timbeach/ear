@@ -633,6 +633,13 @@ impl Desk {
         if self.composer.sheet_open {
             self.close_sheet();
         }
+        // Nothing under the backdrop keeps the keyboard: typing and Space
+        // would otherwise reach the hidden box.
+        self.ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
         self.shelf_slid_in = true;
     }
 

@@ -13,8 +13,8 @@ use eframe::egui::{self, Key, Modifiers};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum EscapeDoes {
     ClosePicker,
-    CloseSheet,
     CloseMenu,
+    CloseSheet,
     CancelRename,
     /// Close the shelf panel slid in over a narrow window.
     CloseShelf,
@@ -45,14 +45,23 @@ pub fn escape_does(i: &EscapeIn) -> EscapeDoes {
     use EscapeDoes::*;
     let order = [
         (i.picker_open, ClosePicker),
-        (i.sheet_open, CloseSheet),
         (i.menu_open, CloseMenu),
+        (i.sheet_open, CloseSheet),
         (i.renaming, CancelRename),
         (i.shelf_open, CloseShelf),
         (i.follow_suspended, BackToCurrent),
         (i.field_focused, LeaveField),
     ];
     order.into_iter().find(|(open, _)| *open).map_or(Nothing, |(_, does)| does)
+}
+
+/// A fresh press of Escape, with no modifier, is among `events`. A held
+/// key's repeats do not count, so holding Escape closes one thing only.
+fn escape_pressed(events: &[egui::Event]) -> bool {
+    events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. }
+            if modifiers.matches_logically(Modifiers::NONE))
+    })
 }
 
 impl Desk {
@@ -81,7 +90,8 @@ impl Desk {
             let (slower, faster) = (n(Key::OpenBracket, false), n(Key::CloseBracket, false));
             // The page keys are left alone where no reader shows.
             let mut page = None;
-            if reader {
+            // Nor while the slid-in shelf covers the reader.
+            if reader && !self.shelf_slid_in {
                 for (k, p) in [(Key::PageUp, Page::Up), (Key::PageDown, Page::Down), (Key::Home, Page::Top), (Key::End, Page::Bottom)] {
                     if n(k, true) > 0 {
                         page = Some(p);
@@ -123,13 +133,7 @@ impl Desk {
     /// itself, so it is left for it; every other case takes the key, so
     /// nothing else sees it this frame.
     fn escape(&mut self, ctx: &egui::Context) {
-        let pressed = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, modifiers, .. }
-                    if modifiers.matches_logically(Modifiers::NONE))
-            })
-        });
-        if !pressed {
+        if !ctx.input(|i| escape_pressed(&i.events)) {
             return;
         }
         let door = self.world.phase == Phase::Nothing;
@@ -254,7 +258,19 @@ mod tests {
         assert_eq!(escape_does(&EscapeIn { shelf_open: true, follow_suspended: true, field_focused: true, ..base }), CloseShelf);
         assert_eq!(escape_does(&EscapeIn { renaming: true, shelf_open: true, follow_suspended: true, ..base }), CancelRename);
         assert_eq!(escape_does(&EscapeIn { menu_open: true, renaming: true, shelf_open: true, ..base }), CloseMenu);
-        assert_eq!(escape_does(&EscapeIn { sheet_open: true, menu_open: true, follow_suspended: true, ..base }), CloseSheet);
-        assert_eq!(escape_does(&EscapeIn { picker_open: true, sheet_open: true, ..base }), ClosePicker);
+        // a menu floats over the sheet, so it closes first
+        assert_eq!(escape_does(&EscapeIn { sheet_open: true, menu_open: true, follow_suspended: true, ..base }), CloseMenu);
+        assert_eq!(escape_does(&EscapeIn { sheet_open: true, renaming: true, follow_suspended: true, ..base }), CloseSheet);
+        assert_eq!(escape_does(&EscapeIn { picker_open: true, sheet_open: true, menu_open: true, ..base }), ClosePicker);
+    }
+
+    #[test]
+    fn only_a_fresh_escape_press_counts() {
+        let esc = |repeat, modifiers| Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat, modifiers };
+        assert!(escape_pressed(&[esc(false, Modifiers::NONE)]));
+        assert!(!escape_pressed(&[esc(true, Modifiers::NONE)]), "a held key's repeat closes nothing more");
+        assert!(!escape_pressed(&[esc(false, Modifiers::COMMAND)]));
+        assert!(!escape_pressed(&[key(Key::Space, false)]));
+        assert!(escape_pressed(&[esc(true, Modifiers::NONE), esc(false, Modifiers::NONE)]));
     }
 }
