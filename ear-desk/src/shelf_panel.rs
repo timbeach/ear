@@ -744,6 +744,9 @@ fn row_ui(
             let moved = st.order_at_click.as_deref().is_some_and(|o| o != order);
             if !(resp.double_clicked() && moved) {
                 event = Some(ShelfEvent::Play(row.key.clone()));
+                // Played from the keyboard, the row lets go of it, so Space
+                // pauses and plays again as it does everywhere else.
+                resp.surrender_focus();
             }
             st.order_at_click = Some(order.to_vec());
         }

@@ -364,7 +364,7 @@ fn progress_bar(
     let doc = doc.filter(|d| d.total_secs.is_some_and(|s| s > 0.0) || !d.texts.is_empty());
     // Without a loaded item there is nothing to seek in: the bar only draws.
     let live = transport_live(world.phase);
-    let sense = if doc.is_some() && live { Sense::click_and_drag() } else { Sense::hover() };
+    let sense = if doc.is_some() && live { Sense::CLICK | Sense::DRAG } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense);
     // The rail stops half a knob short of each end, so the knob stays inside.
     let rail = Rect::from_min_max(

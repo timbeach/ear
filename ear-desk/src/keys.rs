@@ -90,8 +90,8 @@ impl Desk {
             let (slower, faster) = (n(Key::OpenBracket, false), n(Key::CloseBracket, false));
             // The page keys are left alone where no reader shows.
             let mut page = None;
-            // Nor while the slid-in shelf covers the reader.
-            if reader && !self.shelf_slid_in {
+            // Nor while the slid-in shelf or the New sheet covers the reader.
+            if reader && !self.shelf_slid_in && !self.composer.sheet_open {
                 for (k, p) in [(Key::PageUp, Page::Up), (Key::PageDown, Page::Down), (Key::Home, Page::Top), (Key::End, Page::Bottom)] {
                     if n(k, true) > 0 {
                         page = Some(p);
