@@ -151,11 +151,8 @@ impl Mpv {
         if real_player_forbidden() && is_real_socket(&p) {
             bail!(FORBIDDEN);
         }
-        if UnixStream::connect(&p).is_ok() {
-            return Ok(Mpv { sock_path: p });
-        }
         // The player outlives us: dropping the handle does not stop it.
-        Self::spawn_at(p).map(|(mpv, _child)| mpv)
+        connect_or_spawn_with(p, &|p| Self::spawn_at(p).map(|(mpv, _child)| mpv))
     }
 
     /// Start a new mpv listening at `p` and return it with its process, so a
@@ -275,11 +272,94 @@ impl Mpv {
     }
 }
 
+/// How long a start waits for another start of the same player to finish:
+/// longer than `spawn_at` waits for its socket.
+const SPAWN_LOCK_WAIT: Duration = Duration::from_secs(8);
+
+/// Connects to the player at `p`, or starts one there with `spawn`. The
+/// check and the start happen under a file lock next to the socket
+/// (`<socket>.spawn.lock`), so two cold starts at once (two processes, or
+/// two threads) start one player between them: a second start that checked
+/// before the first player listened would otherwise remove its socket and
+/// start another, leaving the first playing with nothing able to stop it.
+/// The lock is held only while starting, never while playing, and the wait
+/// for it is bounded; if it cannot be had, the start goes ahead without it.
+fn connect_or_spawn_with(p: PathBuf, spawn: &dyn Fn(PathBuf) -> Result<Mpv>) -> Result<Mpv> {
+    if UnixStream::connect(&p).is_ok() {
+        return Ok(Mpv { sock_path: p });
+    }
+    let _held = lock_spawn(&p);
+    // Another start may have finished while this one waited.
+    if UnixStream::connect(&p).is_ok() {
+        return Ok(Mpv { sock_path: p });
+    }
+    spawn(p)
+}
+
+/// Takes the lock that keeps two starts of the player at `sock` apart; it
+/// is let go when the returned file is dropped (or the process ends).
+/// `None` if it could not be created or was not had within the wait.
+fn lock_spawn(sock: &Path) -> Option<std::fs::File> {
+    let mut name = sock.as_os_str().to_owned();
+    name.push(".spawn.lock");
+    let path = PathBuf::from(name);
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < SPAWN_LOCK_WAIT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn two_cold_starts_at_once_start_one_player() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let players: Arc<Mutex<Vec<UnixListener>>> = Arc::default();
+        let gate = Arc::new(Barrier::new(2));
+        let starts: Vec<_> = (0..2)
+            .map(|_| {
+                let (sock, spawned, players, gate) =
+                    (sock.clone(), spawned.clone(), players.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    // A player that takes a while to start listening, as mpv does.
+                    let spawn = |p: PathBuf| {
+                        spawned.fetch_add(1, Ordering::SeqCst);
+                        let _ = std::fs::remove_file(&p);
+                        std::thread::sleep(Duration::from_millis(200));
+                        players.lock().unwrap().push(UnixListener::bind(&p)?);
+                        Ok(Mpv::at(p))
+                    };
+                    connect_or_spawn_with(sock, &spawn).is_ok()
+                })
+            })
+            .collect();
+        for s in starts {
+            assert!(s.join().unwrap());
+        }
+        assert_eq!(spawned.load(Ordering::SeqCst), 1, "the second start used the first one's player");
+    }
 
     /// Fake mpv: accepts connections forever, records each command line,
     /// replies success.
