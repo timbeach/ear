@@ -62,7 +62,7 @@ impl Desk {
     ) {
         let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let notice = work();
+            let notice = run_caught(work);
             if let Some(id) = working {
                 let _ = tx.send(Report::Opened(id));
             }
@@ -306,6 +306,14 @@ pub(crate) enum Job {
     Rename { slug: String, title: String },
 }
 
+/// Runs a job's work. If it panics, a plain error comes back in place of
+/// its notice, so the job still reports and its guard and working notice
+/// are let go (as `start_setup` does for the voices).
+fn run_caught(work: impl FnOnce() -> Option<Notice>) -> Option<Notice> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Some(plain_error("the job stopped unexpectedly (a panic)", None)))
+}
+
 /// Seconds since 1970, for a saved place made by the desk.
 fn now_epoch() -> u64 {
     std::time::SystemTime::now()
@@ -372,4 +380,17 @@ fn opening_notice(inputs: &[String]) -> Option<Notice> {
         many => format!("Opening {} files\u{2026}", many.len()),
     };
     Some(Notice::working(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_that_panics_still_says_how_it_ended() {
+        let notice = run_caught(|| panic!("a bug in a job"));
+        let n = notice.expect("a notice comes back");
+        assert_eq!(n.tone, notices::Tone::Error);
+        assert_eq!(run_caught(|| None), None);
+    }
 }
