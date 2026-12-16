@@ -185,6 +185,7 @@ pub fn worth_a_repaint(a: &World, b: &World) -> bool {
         || a.voices_ok != b.voices_ok
         || a.current != b.current
         || doc_key(a) != doc_key(b)
+        || a.doc.as_ref().map(|d| &d.title) != b.doc.as_ref().map(|d| &d.title)
         || sa.mpv_up != sb.mpv_up
         || sa.pos != sb.pos
         || sa.count != sb.count
@@ -581,6 +582,7 @@ impl Looker {
         } else {
             None
         };
+        doc = retitled(doc, &lib);
         if !keep_ended {
             if !same_item {
                 self.grew_at = None;
@@ -681,6 +683,21 @@ impl Looker {
             return Some(Arc::new(doc));
         }
         load_doc(base, &snap.state).map(Arc::new)
+    }
+}
+
+/// A shelf item's document under the title the shelf now gives it, so a
+/// rename of the loaded item reaches the reader, the player, the window
+/// title and the end card. Otherwise the same document comes back.
+fn retitled(doc: Option<Arc<ReaderDoc>>, lib: &Library) -> Option<Arc<ReaderDoc>> {
+    let d = doc?;
+    match lib.shelf.iter().find(|i| !d.session && i.slug == d.key) {
+        Some(item) if item.title != d.title => {
+            let mut renamed = ReaderDoc::clone(&d);
+            renamed.title = item.title.clone();
+            Some(Arc::new(renamed))
+        }
+        _ => Some(d),
     }
 }
 
@@ -1059,6 +1076,24 @@ mod tests {
         assert!(synthesizing(&Synthesis { age_secs: 10, has_audio: false, ..none }));
         assert!(!synthesizing(&Synthesis { age_secs: 10, has_audio: true, ..none }), "audio exists: it is not the first chunk we wait for");
         assert!(!synthesizing(&Synthesis { age_secs: 200, has_audio: false, ..none }), "three minutes on with no audio: given up");
+    }
+
+    #[test]
+    fn a_rename_of_the_loaded_shelf_item_reaches_its_document() {
+        let item = |slug: &str, title: &str| crate::data::ShelfItem {
+            slug: slug.into(), title: title.into(), resume_secs: None, has_sidecar: true,
+            duration: None, created_at: 0, resume_at: 0,
+        };
+        let lib = Library { shelf: vec![item("book", "A better name")], ..Library::default() };
+        let d = doc("book", "Book", false);
+        assert_eq!(retitled(Some(d), &lib).unwrap().title, "A better name");
+        // Unchanged, the very same document comes back, so nothing redraws.
+        let same = doc("book", "A better name", false);
+        assert!(Arc::ptr_eq(&retitled(Some(Arc::clone(&same)), &lib).unwrap(), &same));
+        // A session is not a shelf item, whatever its key.
+        let s = doc("book", "Book", true);
+        assert_eq!(retitled(Some(s), &lib).unwrap().title, "Book");
+        assert!(retitled(None, &lib).is_none());
     }
 
     #[test]
