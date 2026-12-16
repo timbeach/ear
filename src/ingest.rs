@@ -90,7 +90,7 @@ fn from_pdf(p: &Path) -> Result<String> {
         .arg(p)
         .arg("-")
         .output()
-        .context("pdftotext not found — install poppler: sudo pacman -S poppler")?;
+        .context("pdftotext not found, install poppler: sudo pacman -S poppler")?;
     if !out.status.success() {
         bail!("pdftotext failed on {}: {}", p.display(), String::from_utf8_lossy(&out.stderr));
     }
@@ -98,7 +98,7 @@ fn from_pdf(p: &Path) -> Result<String> {
 }
 
 /// Reader-mode extraction with a sanity floor: JS-rendered SPAs and redirect
-/// stubs "succeed" with a few useless words — surface that as an error
+/// stubs "succeed" with a few useless words; surface that as an error
 /// instead of speaking junk.
 pub fn extract_readable(body: String, u: &str) -> Result<(String, String)> {
     let parsed = url::Url::parse(u).context("parsing URL")?;
@@ -107,7 +107,7 @@ pub fn extract_readable(body: String, u: &str) -> Result<(String, String)> {
         .map_err(|e| anyhow::anyhow!("readability extraction failed: {e:?}"))?;
     if product.text.chars().count() < 200 {
         bail!(
-            "page has almost no readable text ({} chars) — probably JS-rendered or a redirect page; ear can only read static HTML",
+            "page has almost no readable text ({} chars), probably JS-rendered or a redirect page; ear can only read static HTML",
             product.text.chars().count()
         );
     }

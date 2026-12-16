@@ -62,7 +62,7 @@ pub fn build_feed(
     );
     out.push_str(&format!("<title>{}</title>\n", xml_escape(channel_title)));
     out.push_str(&format!("<link>{}</link>\n", xml_escape(base_url)));
-    out.push_str("<description>a private shelf, spoken — rendered by ear</description>\n");
+    out.push_str("<description>a private shelf, spoken, rendered by ear</description>\n");
     for it in items {
         out.push_str("<item>\n");
         out.push_str(&format!("<title>{}</title>\n", xml_escape(&it.title)));
@@ -130,14 +130,14 @@ pub fn collect_items(base: &Path) -> Vec<FeedItem> {
 pub fn ship(base: &Path, cfg: &Config) -> Result<()> {
     if cfg.ship_remote.is_empty() || cfg.ship_url.is_empty() {
         bail!(
-            "shipping isn't configured — add to ~/.config/ear/config.toml:\n\
+            "shipping isn't configured, add to ~/.config/ear/config.toml:\n\
              ship_remote = \"host:/path/to/dir\"   # rsync destination\n\
              ship_url    = \"https://example.com/shelf\"  # public base URL"
         );
     }
     let items = collect_items(base);
     if items.is_empty() {
-        bail!("shelf is empty — nothing to ship");
+        bail!("shelf is empty, nothing to ship");
     }
     let url_base = cfg.ship_url.trim_end_matches('/');
     let enclosure_base = with_auth(url_base, &cfg.ship_auth);
@@ -155,7 +155,7 @@ pub fn ship(base: &Path, cfg: &Config) -> Result<()> {
         .arg(format!("{}/", shelf_dir.display()))
         .arg(&cfg.ship_remote)
         .status()
-        .context("running rsync — is it installed and the host reachable?")?;
+        .context("running rsync (is it installed and the host reachable?)")?;
     if !status.success() {
         bail!("rsync to {} failed", cfg.ship_remote);
     }

@@ -352,7 +352,7 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
         bail!("nothing to speak");
     }
     if !engine::engine_available(base) {
-        bail!("no TTS engine available — run: ear-cli setup (and install piper)");
+        bail!("no TTS engine available, run: ear-cli setup (and install piper)");
     }
     let title = ings[0].title.clone();
     let source = ings
@@ -638,7 +638,7 @@ pub fn seek_to_paragraph(
     }
     for i in idx..m.chunks.len() {
         if !m.chunk_path(base, i).exists() {
-            bail!("chunk audio missing — session was cleaned up");
+            bail!("chunk audio missing: the session was cleaned up");
         }
     }
     // No stop first: `replace` swaps the playlist without passing through

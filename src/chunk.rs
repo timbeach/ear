@@ -51,7 +51,7 @@ fn hard_split(s: &str, max: usize) -> Vec<String> {
 
 /// Split an oversized paragraph on sentence boundaries (word boundaries as
 /// last resort) into pieces of at most `max` chars. Port of the blog
-/// pipeline's `_synth_with_fallback` — keeps Kokoro's 510-phoneme ceiling safe.
+/// pipeline's `_synth_with_fallback`; it keeps Kokoro's 510-phoneme ceiling safe.
 pub fn split_long(p: &str, max: usize) -> Vec<String> {
     if p.chars().count() <= max {
         return vec![p.to_string()];

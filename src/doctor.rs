@@ -59,7 +59,7 @@ pub fn doctor(cfg: &Config) -> bool {
             println!("ok       {name}");
         } else {
             all_ok = false;
-            println!("MISSING  {name} — fix: {hint}");
+            println!("MISSING  {name}, fix: {hint}");
         }
     }
     all_ok
@@ -104,7 +104,7 @@ pub fn setup(cfg: &Config) -> Result<()> {
     std::fs::create_dir_all(kdir.join("models"))?;
     std::fs::create_dir_all(base.join("piper"))?;
 
-    // 1. helper (always refresh — embedded source is canonical)
+    // 1. helper (always refresh: the embedded source is canonical)
     std::fs::write(kdir.join("ear-kokoro.py"), KOKORO_HELPER_SRC)?;
     println!("wrote    {}", kdir.join("ear-kokoro.py").display());
 
@@ -116,7 +116,7 @@ pub fn setup(cfg: &Config) -> Result<()> {
             .args(["-m", "venv"])
             .arg(&venv)
             .status()
-            .context("python3 not found — install: sudo pacman -S python")?;
+            .context("python3 not found, install: sudo pacman -S python")?;
         if !st.success() {
             bail!("venv creation failed");
         }
@@ -131,7 +131,7 @@ pub fn setup(cfg: &Config) -> Result<()> {
     }
 
     // 3. kokoro models: $EAR_KOKORO_MODELS (dir with existing copies) is
-    // symlinked instead of downloading — saves ~340 MB if you already have
+    // symlinked instead of downloading, saves ~340 MB if you already have
     // them from another kokoro install.
     let local_models = std::env::var_os("EAR_KOKORO_MODELS").map(std::path::PathBuf::from);
     for (fname, url) in
@@ -157,7 +157,7 @@ pub fn setup(cfg: &Config) -> Result<()> {
         &onnx.with_extension("onnx.json"),
     )?;
 
-    println!("\nsetup complete — run: ear-cli doctor");
+    println!("\nsetup complete, run: ear-cli doctor");
     Ok(())
 }
 

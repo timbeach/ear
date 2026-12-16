@@ -174,7 +174,7 @@ impl Mpv {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .context("mpv not found — install: sudo pacman -S mpv")?;
+            .context("mpv not found, install: sudo pacman -S mpv")?;
         for _ in 0..50 {
             if UnixStream::connect(&p).is_ok() {
                 return Ok((Mpv { sock_path: p }, child));
@@ -216,7 +216,7 @@ impl Mpv {
                 }
                 bail!("mpv error: {err}");
             }
-            // else: async event line — skip
+            // else: async event line, skip
         }
     }
 

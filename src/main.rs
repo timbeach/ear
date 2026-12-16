@@ -192,7 +192,7 @@ fn main() -> Result<()> {
             let mut srcs: Vec<Source> = cli.inputs.iter().map(|s| ingest::classify(s)).collect();
             if srcs.is_empty() {
                 if std::io::stdin().is_terminal() {
-                    bail!("nothing to speak — pass files/URLs, pipe text in, or use: ear-cli sel");
+                    bail!("nothing to speak: pass files or URLs, pipe text in, or use: ear-cli sel");
                 }
                 srcs.push(Source::Stdin);
             }

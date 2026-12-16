@@ -129,7 +129,7 @@ impl Synth for Piper {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .context("piper not found — install: pipx install piper-tts (or: yay -S piper-tts-bin)")?;
+            .context("piper not found, install: pipx install piper-tts (or: yay -S piper-tts-bin)")?;
         child
             .stdin
             .take()
@@ -139,7 +139,7 @@ impl Synth for Piper {
         let status = child.wait().context("waiting for piper")?;
         if !status.success() {
             bail!(
-                "piper exited with {status} — is the voice model at {} (run: ear-cli setup)?",
+                "piper exited with {status}; is the voice model at {} (run: ear-cli setup)?",
                 self.model.display()
             );
         }
@@ -252,7 +252,7 @@ impl Kokoro {
             return Ok(());
         }
         if !self.python.exists() {
-            bail!("kokoro venv missing at {} — run: ear-cli setup", self.python.display());
+            bail!("kokoro venv missing at {}, run: ear-cli setup", self.python.display());
         }
         let mut child = Command::new(&self.python)
             .arg(&self.helper)

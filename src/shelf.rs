@@ -59,7 +59,7 @@ pub fn unique_slug(base: &Path, title: &str) -> String {
         .expect("unbounded range")
 }
 
-/// The background render worker must always be the `ear` CLI binary —
+/// The background render worker must always be the `ear` CLI binary,
 /// NOT whatever binary is calling this (ear-desk links this lib too, and
 /// spawning ear-desk as a worker opens a phantom GUI window instead of
 /// rendering). Prefer the sibling binary next to the current executable,
@@ -90,13 +90,13 @@ fn spawn_render_worker(base: &Path, id: &str, slug: &str) -> Result<()> {
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
         .spawn()
-        .context("setsid not found — install util-linux")?;
+        .context("setsid not found, install util-linux")?;
     Ok(())
 }
 
 pub fn add(base: &Path, ings: Vec<Ingested>, cfg: &Config) -> Result<()> {
     if !engine::engine_available(base) {
-        bail!("no TTS engine available — run: ear-cli setup (and install piper)");
+        bail!("no TTS engine available, run: ear-cli setup (and install piper)");
     }
     std::fs::create_dir_all(shelf_dir(base))?;
     for ing in ings {
@@ -200,7 +200,7 @@ pub fn render_shelf(base: &Path, id: &str, slug: &str, cfg: &Config) -> Result<(
         .args(["-c:a", "libopus", "-b:a", "64k", "-ac", "1"])
         .arg(&ogg)
         .output()
-        .context("ffmpeg not found — install: sudo pacman -S ffmpeg")?;
+        .context("ffmpeg not found, install: sudo pacman -S ffmpeg")?;
     if !out.status.success() {
         bail!("ffmpeg concat failed: {}", String::from_utf8_lossy(&out.stderr));
     }
@@ -255,13 +255,13 @@ pub fn ls(base: &Path) -> String {
     }
     for rp in &st.resume {
         out.push_str(&format!(
-            " ⏸  {} (paragraph {}) — ear-cli resume\n",
+            " ⏸  {} (paragraph {}): ear-cli resume\n",
             rp.title,
             rp.chunk_idx + 1
         ));
     }
     if out.is_empty() {
-        out.push_str("shelf is empty — try: ear-cli add <file-or-url>\n");
+        out.push_str("shelf is empty, try: ear-cli add <file-or-url>\n");
     }
     out
 }
@@ -520,7 +520,7 @@ pub fn pull_list(host: &str) -> Result<Vec<String>> {
         .arg(host)
         .arg(format!("ls {REMOTE_SHELF} 2>/dev/null"))
         .output()
-        .context("running ssh — is openssh installed and the host reachable?")?;
+        .context("running ssh (is openssh installed and the host reachable?)")?;
     if !out.status.success() {
         bail!("ssh {host} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -548,7 +548,7 @@ pub fn pull(base: &Path, host: &str, ns: &[usize]) -> Result<()> {
         }
         let slug = &slugs[n - 1];
         if shelf_dir(base).join(format!("{slug}.ogg")).exists() {
-            println!("have     {slug} — skipping");
+            println!("have     {slug}, skipping");
             continue;
         }
         let status = Command::new("scp")
@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn render_worker_is_always_the_cli_binary() {
         // In tests current_exe is the test harness binary; its sibling
-        // "ear-cli" doesn't exist, so we must fall back to PATH — but the
+        // "ear-cli" doesn't exist, so we must fall back to PATH, but the
         // resolved name must always be "ear-cli", never the caller.
         let exe = render_worker_exe();
         assert_eq!(exe.file_name().and_then(|s| s.to_str()), Some("ear-cli"));
