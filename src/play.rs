@@ -153,10 +153,14 @@ pub fn stop(base: &Path) -> Result<()> {
     }
 }
 
+/// `stop` with the player given. The player is stopped even when the
+/// state cannot be saved, so a full disk never leaves audio playing; the
+/// first error is returned.
 pub fn stop_at(base: &Path, mpv: &Mpv) -> Result<()> {
     let _ = save_interrupt_resume(base, mpv);
-    clear_active(base)?;
-    mpv.stop()
+    let cleared = clear_active(base);
+    let stopped = mpv.stop();
+    cleared.and(stopped)
 }
 
 /// Forget the active item (session and shelf) in the saved state.
@@ -515,6 +519,10 @@ fn resume_session_at(
     let _ = mpv.unpause();
     let mut next = rp.chunk_idx;
     while next < m.chunks.len() && m.chunk_path(base, next).exists() {
+        // Another item took over: what is left is not its audio.
+        if !still_current(base, &rp.session, activation) {
+            break;
+        }
         let mode = if next == rp.chunk_idx { "replace" } else { "append" };
         mpv.loadfile(&m.chunk_path(base, next), mode)?;
         next += 1;
@@ -804,6 +812,18 @@ mod tests {
         stop_at(dir.path(), &Mpv::at(sock)).unwrap();
         let st = session::load_state(dir.path());
         assert!(st.active_session.is_none() && st.active_shelf.is_none());
+    }
+
+    #[test]
+    fn stop_stops_the_player_even_when_the_state_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        // A data folder that is a file: nothing can be locked or saved there.
+        let base = dir.path().join("not-a-folder");
+        std::fs::write(&base, b"").unwrap();
+        assert!(stop_at(&base, &Mpv::at(sock)).is_err(), "the save error is still returned");
+        assert!(rx.try_iter().any(|c| c.contains("\"stop\"")), "the player was stopped");
     }
 
     #[test]
@@ -1405,7 +1425,12 @@ mod tests {
     /// Fake mpv that answers success to everything and, the first time a
     /// command containing `needle` arrives, runs `meanwhile` before answering:
     /// something else changing the state while the player is busy.
-    fn fake_mpv_on(sock: &Path, needle: &'static str, meanwhile: impl FnOnce() + Send + 'static) {
+    fn fake_mpv_on(
+        sock: &Path,
+        needle: &'static str,
+        meanwhile: impl FnOnce() + Send + 'static,
+    ) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
         let listener = UnixListener::bind(sock).unwrap();
         std::thread::spawn(move || {
             let mut meanwhile = Some(meanwhile);
@@ -1419,11 +1444,13 @@ mod tests {
                             f();
                         }
                     }
+                    let _ = tx.send(line.trim().to_string());
                     let mut s = stream;
                     s.write_all(b"{\"error\":\"success\",\"data\":null}\n").unwrap();
                 }
             }
         });
+        rx
     }
 
     /// What another item's start does to a session it interrupts: it
@@ -1453,6 +1480,18 @@ mod tests {
         assert_eq!(st.active_shelf.as_deref(), Some("book"));
         assert_eq!(st.resume.len(), 1, "the place saved by the interruption stays");
         assert_eq!(st.resume[0].chunk_idx, 4);
+    }
+
+    #[test]
+    fn a_resume_overtaken_while_loading_stops_loading_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let m = session_with_resume(dir.path(), &[0, 1, 2, 3], 0);
+        let (base, id) = (dir.path().to_path_buf(), m.id.clone());
+        let rx = fake_mpv_on(&sock, "loadfile", move || another_item_starts(&base, &id));
+        resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
+        let loads = rx.try_iter().filter(|c| c.contains("loadfile")).count();
+        assert_eq!(loads, 1, "nothing more goes to the playlist of the item that took over");
     }
 
     #[test]
