@@ -131,6 +131,12 @@ pub fn new_dialog() -> FileDialog {
         show_devices: false,
         show_removable_devices: false,
         default_file_filter: Some(READABLE.into()),
+        // Hiding its button does not take away its key (Ctrl N), which
+        // would start a folder that Enter then makes on disk.
+        keybindings: egui_file_dialog::FileDialogKeyBindings {
+            new_folder: Vec::new(),
+            ..Default::default()
+        },
         ..FileDialogConfig::default()
     }
     .add_file_filter(READABLE, Filter::new(is_readable));

@@ -711,6 +711,10 @@ impl Desk {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         picker::open(&mut self.file_dialog, &self.prefs, home.as_deref());
         self.picking = true;
+        // A few more frames, so hover text left by the pointer on the button
+        // that opened it is not left drawn over the picker.
+        self.ctx.request_repaint();
+        self.ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     /// Puts chosen or dropped files in the box, brings up the sheet when the
@@ -902,7 +906,10 @@ impl Desk {
     /// One frame of the whole window.
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
-        self.age_notices(ctx);
+        // Notices neither age nor show while the picker covers the window.
+        if !picker::is_open(&self.file_dialog) {
+            self.age_notices(ctx);
+        }
         self.refresh();
         self.apply_first_run_zoom(ctx);
         // egui's own zoom keys reach 0.2 and 5.0; the desk supports 0.5 to 3.0.
@@ -1070,8 +1077,11 @@ impl Desk {
         picker::show(&mut self.file_dialog, ctx, &tokens);
         self.after_picker();
 
-        // Notices sit just above the player.
-        if let Some(a) = self.notices.show(ctx, player_rect, &tokens, &self.prefs) {
+        // Notices sit just above the player, never over the picker.
+        let shown = (!picker::is_open(&self.file_dialog))
+            .then(|| self.notices.show(ctx, player_rect, &tokens, &self.prefs))
+            .flatten();
+        if let Some(a) = shown {
             let job = self.notices.acted_job();
             self.notice_action(a, job);
         }
