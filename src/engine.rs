@@ -48,9 +48,15 @@ pub fn piper_program() -> &'static str {
     })
 }
 
-/// The kokoro venv python exists under `base`.
+/// The voice model files kokoro needs, under `base`.
+pub const KOKORO_MODEL_FILES: [&str; 2] = ["kokoro-v1.0.onnx", "voices-v1.0.bin"];
+
+/// Kokoro can speak: the venv python and both model files exist under
+/// `base`. Downloads land under their real names only once whole, so a
+/// model file that exists is a whole one.
 pub fn kokoro_usable(base: &Path) -> bool {
     base.join("kokoro/venv/bin/python").exists()
+        && KOKORO_MODEL_FILES.iter().all(|f| base.join("kokoro/models").join(f).exists())
 }
 
 /// The piper binary is on the path and the configured voice model file exists.
@@ -64,8 +70,8 @@ pub fn piper_usable(cfg: &Config) -> bool {
     on_path && piper_engine(cfg, None).model.exists()
 }
 
-/// Is any TTS engine actually usable? True if the kokoro venv exists under
-/// `base` or piper is installed with its voice model. The pre-flight for
+/// Is any TTS engine actually usable? True if kokoro's venv and models
+/// exist under `base` or piper is installed with its voice model. The pre-flight for
 /// anything that would otherwise fail in a background worker nobody is watching.
 pub fn engine_available(base: &Path) -> bool {
     kokoro_usable(base) || piper_usable(&config::load())
@@ -350,15 +356,34 @@ mod tests {
         assert!(["piper", "piper-tts"].contains(&piper_program()));
     }
 
+    fn touch(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"").unwrap();
+    }
+
     #[test]
-    fn engine_available_sees_kokoro_venv() {
+    fn engine_available_sees_kokoro_venv_and_models() {
         let dir = tempfile::tempdir().unwrap();
-        // no venv (piper may or may not be on the dev machine's PATH, so only
-        // assert the venv branch's positive case, which is hermetic)
-        let venv_py = dir.path().join("kokoro/venv/bin/python");
-        std::fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
-        std::fs::write(&venv_py, b"").unwrap();
+        // (piper may or may not be on the dev machine's PATH, so only assert
+        // the kokoro branch's positive case, which is hermetic)
+        touch(&dir.path().join("kokoro/venv/bin/python"));
+        touch(&dir.path().join("kokoro/models/kokoro-v1.0.onnx"));
+        touch(&dir.path().join("kokoro/models/voices-v1.0.bin"));
         assert!(engine_available(dir.path()));
+    }
+
+    #[test]
+    fn kokoro_needs_its_models_as_well_as_the_venv() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("kokoro/venv/bin/python"));
+        assert!(!kokoro_usable(dir.path()), "a venv alone cannot speak");
+        touch(&dir.path().join("kokoro/models/kokoro-v1.0.onnx"));
+        assert!(!kokoro_usable(dir.path()), "the voices file is missing");
+        // A download cut short is left under its part name, not the real one.
+        touch(&dir.path().join("kokoro/models/voices-v1.0.bin.part"));
+        assert!(!kokoro_usable(dir.path()));
+        touch(&dir.path().join("kokoro/models/voices-v1.0.bin"));
+        assert!(kokoro_usable(dir.path()));
     }
 
     #[test]

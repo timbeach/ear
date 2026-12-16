@@ -49,7 +49,7 @@ pub fn doctor(cfg: &Config) -> bool {
         ("kokoro helper", base.join("kokoro/ear-kokoro.py").exists(), "ear-cli setup".into()),
         (
             "kokoro models",
-            base.join("kokoro/models/kokoro-v1.0.onnx").exists(),
+            crate::engine::KOKORO_MODEL_FILES.iter().all(|f| base.join("kokoro/models").join(f).exists()),
             "ear-cli setup".into(),
         ),
     ];
@@ -65,21 +65,36 @@ pub fn doctor(cfg: &Config) -> bool {
     all_ok
 }
 
+/// Where a download is written until it is whole: `<dest>.part`.
+fn part_path(dest: &Path) -> std::path::PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".part");
+    name.into()
+}
+
+/// Fetches `url` to `dest`. The file is written as `<dest>.part` and renamed
+/// only when the download finished, so a download that failed or was cut
+/// off never sits at `dest` looking whole; a part left by an earlier attempt
+/// is replaced, never trusted.
 fn download(url: &str, dest: &Path) -> Result<()> {
     if dest.exists() {
         println!("have     {}", dest.display());
         return Ok(());
     }
     println!("fetch    {url}");
+    let part = part_path(dest);
+    let _ = std::fs::remove_file(&part);
     let status = Command::new("curl")
         .args(["-L", "--fail", "--create-dirs", "-o"])
-        .arg(dest)
+        .arg(&part)
         .arg(url)
         .status()
-        .context("curl not found — install: sudo pacman -S curl")?;
+        .context("curl not found, install it with: sudo pacman -S curl")?;
     if !status.success() {
+        let _ = std::fs::remove_file(&part);
         bail!("download failed: {url}");
     }
+    std::fs::rename(&part, dest).with_context(|| format!("moving {} into place", part.display()))?;
     Ok(())
 }
 
@@ -149,6 +164,33 @@ pub fn setup(cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_url(p: &Path) -> String {
+        format!("file://{}", p.display())
+    }
+
+    #[test]
+    fn a_failed_download_leaves_nothing_under_the_real_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("models/model.onnx");
+        assert!(download(&file_url(&dir.path().join("nowhere")), &dest).is_err());
+        assert!(!dest.exists());
+        assert!(!part_path(&dest).exists());
+    }
+
+    #[test]
+    fn a_download_lands_under_its_real_name_and_replaces_a_leftover_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        std::fs::write(&src, b"the whole file").unwrap();
+        let dest = dir.path().join("models/model.onnx");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        // What a download cut off last time left behind.
+        std::fs::write(part_path(&dest), b"the who").unwrap();
+        download(&file_url(&src), &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"the whole file");
+        assert!(!part_path(&dest).exists());
+    }
 
     #[test]
     fn piper_voice_url_layout() {
