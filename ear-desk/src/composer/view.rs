@@ -79,6 +79,10 @@ const VOICES_DETAIL_ROWS: usize = 6;
 
 const SHEET_W: f32 = 640.0;
 const SHEET_TOP: f32 = 70.0;
+/// In a short window: the least space kept above and below the sheet, and
+/// the least height its typing area shrinks to before the sheet scrolls.
+const SHEET_EDGE: f32 = 8.0;
+const SHEET_TEXT_MIN: f32 = 44.0;
 /// The sheet leaves this much of the main area showing, side to side.
 const SHEET_MARGIN: f32 = 32.0;
 const SHEET_PAD: i8 = 18;
@@ -216,6 +220,10 @@ pub(crate) fn btn_width(ui: &egui::Ui, b: &Btn) -> f32 {
 pub(crate) fn button(ui: &mut egui::Ui, rect: Rect, id: Id, b: &Btn, t: &Tokens) -> bool {
     let sense = if b.enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense);
+    // In a sheet that scrolls, a button reached with Tab comes into view.
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     let mut painter = ui.painter().clone();
     if !b.enabled {
         painter.multiply_opacity(DISABLED);
@@ -791,9 +799,16 @@ pub fn show_sheet(
     if alpha <= 0.0 {
         return None;
     }
+    // Over the main area; over the whole window when the main area is too
+    // short for even the smallest sheet.
+    let area = if area.height() >= sheet_least_h() { area } else { ctx.content_rect() };
+    let fit = sheet_fit(area.height());
     let w = SHEET_W.min(area.width() - SHEET_MARGIN).max(0.0).floor();
     let card_left = (area.center().x - w / 2.0).round();
-    let card_top = (area.top() + SHEET_TOP + (1.0 - alpha) * SHEET_RISE).round();
+    let card_top = (area.top() + fit.top + (1.0 - alpha) * SHEET_RISE).round();
+    // What is left for the body below the heading; past that it scrolls, so
+    // Listen now and Save to shelf can always be reached.
+    let body_max = (area.bottom() - SHEET_EDGE - card_top - sheet_chrome_h()).max(0.0);
 
     egui::Area::new(id)
         .order(Order::Middle)
@@ -828,7 +843,18 @@ pub fn show_sheet(
                             ui.set_width(w - 2.0 * SHEET_PAD as f32);
                             let mut event = sheet_head(ui, t);
                             ui.add_space(HEAD_GAP);
-                            if let Some(e) = body(ui, c, SHEET_TEXT_H, "Audio keeps playing.", voices_ok, t) {
+                            let inner_w = ui.available_width();
+                            let body_ev = ScrollArea::vertical()
+                                .id_salt("composer_sheet_scroll")
+                                .max_height(body_max)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                    ui.set_width(inner_w);
+                                    body(ui, c, fit.text_h, "Audio keeps playing.", voices_ok, t)
+                                })
+                                .inner;
+                            if let Some(e) = body_ev {
                                 event = Some(e);
                             }
                             event
@@ -843,6 +869,41 @@ pub fn show_sheet(
             if open { card.inner } else { None }
         })
         .inner
+}
+
+/// Where the sheet sits in a main area `h` points tall, and how tall its
+/// typing area is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct SheetFit {
+    top: f32,
+    text_h: f32,
+}
+
+/// The sheet's height apart from its typing area, with the words on their
+/// own line above the buttons (the taller case).
+fn sheet_fixed_h() -> f32 {
+    let box_chrome = 2.0 * BOX_PAD + FOOT_TOP + GHOST_H + FOOT_BOTTOM;
+    let actions = ACTIONS_TOP + HINT_ROW + 8.0 + BTN_H;
+    sheet_chrome_h() + box_chrome + actions
+}
+
+/// The sheet's padding and heading: what does not scroll.
+fn sheet_chrome_h() -> f32 {
+    SHEET_PAD as f32 + HEAD_H + HEAD_GAP + SHEET_PAD_BOTTOM as f32
+}
+
+/// The least main area the sheet fits in with its smallest typing area.
+fn sheet_least_h() -> f32 {
+    sheet_fixed_h() + SHEET_TEXT_MIN + 2.0 * SHEET_EDGE
+}
+
+/// In a short main area the sheet first comes up closer to the top, then
+/// its typing area shrinks; below that its body scrolls.
+fn sheet_fit(h: f32) -> SheetFit {
+    let full = sheet_fixed_h() + SHEET_TEXT_H;
+    let top = SHEET_TOP.min(((h - full) / 2.0).max(SHEET_EDGE)).round();
+    let text_h = (h - top - SHEET_EDGE - sheet_fixed_h()).clamp(SHEET_TEXT_MIN, SHEET_TEXT_H).floor();
+    SheetFit { top, text_h }
 }
 
 /// "New" and the Esc key that closes the sheet.
@@ -871,4 +932,28 @@ fn sheet_head(ui: &mut egui::Ui, t: &Tokens) -> Option<ComposerEvent> {
         .on_hover_text("Close (Esc)")
         .clicked()
         .then_some(ComposerEvent::Close)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sheet_fits_a_short_window() {
+        // Tall enough: as designed.
+        assert_eq!(sheet_fit(700.0), SheetFit { top: SHEET_TOP, text_h: SHEET_TEXT_H });
+        // A 525 point window in the narrow layout leaves 377 for the main
+        // area: the sheet comes up higher and keeps its whole typing area.
+        let f = sheet_fit(377.0);
+        assert!(f.top < SHEET_TOP && f.top >= SHEET_EDGE);
+        assert!(f.top + sheet_fixed_h() + f.text_h + SHEET_EDGE <= 377.0, "{f:?}");
+        // Shorter: the typing area gives way before anything else.
+        let f = sheet_fit(320.0);
+        assert_eq!(f.top, SHEET_EDGE);
+        assert!(f.text_h < SHEET_TEXT_H && f.text_h >= SHEET_TEXT_MIN);
+        assert!(f.top + sheet_fixed_h() + f.text_h + SHEET_EDGE <= 320.0, "{f:?}");
+        // Shorter still it stops shrinking; the body scrolls instead.
+        assert_eq!(sheet_fit(200.0).text_h, SHEET_TEXT_MIN);
+        assert_eq!(sheet_least_h(), sheet_fixed_h() + SHEET_TEXT_MIN + 2.0 * SHEET_EDGE);
+    }
 }
