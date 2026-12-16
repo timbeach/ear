@@ -12,7 +12,8 @@ pub struct SpeakOpts {
     pub voice: Option<String>,
 }
 
-pub fn run_session(
+#[cfg(test)]
+fn run_session(
     base: &Path,
     mpv: &Mpv,
     engine: &mut dyn Synth,
@@ -362,7 +363,7 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
     let _ = save_interrupt_resume(base, &mpv);
     // Retire whatever was playing before touching the player, so its loop
     // stops instead of feeding the new playlist.
-    let mut ours = session::update_state(base, |st| {
+    let ours = session::update_state(base, |st| {
         session::activate(st, None, None);
         st.activation
     })?;
@@ -373,41 +374,80 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
     let result = match tier {
         Tier::Fast => {
             let mut piper = engine::piper_engine(cfg, voice);
-            run_session(base, &mpv, &mut piper, &paras, &kinds, &title, &source).map(|_| ())
+            speak_on(base, &mpv, &mut piper, None, &paras, &kinds, &title, &source, ours)
         }
         Tier::Rich => {
             let mut kokoro = engine::kokoro_engine(cfg, voice);
-            let tried = start_session(base, &kokoro, &paras, &kinds, &title, &source, None)
-                .and_then(|started| {
-                    let (m, a) = started.expect("an unconditional start always starts");
+            let mut piper = engine::piper_engine(cfg, None);
+            speak_on(base, &mpv, &mut kokoro, Some(&mut piper), &paras, &kinds, &title, &source, ours)
+        }
+    };
+    let _ = session::prune_sessions(base, cfg.max_sessions);
+    result
+}
+
+/// The synthesis half of `speak`, once the player is ready and whatever
+/// played before was retired in activation `ours`: start a session with
+/// `primary` and feed the player; if that fails and a `fallback` is given,
+/// start again with it, unless another item started meanwhile.
+///
+/// If it fails before any chunk reached the player and its start is still
+/// the active item, the active item is cleared, so a failed listen does not
+/// stay "getting ready". Once a chunk was loaded the item is left: the
+/// player may still be playing it.
+#[allow(clippy::too_many_arguments)]
+fn speak_on(
+    base: &Path,
+    mpv: &Mpv,
+    primary: &mut dyn Synth,
+    fallback: Option<&mut dyn Synth>,
+    paras: &[String],
+    kinds: &[ParaKind],
+    title: &str,
+    source: &str,
+    mut ours: u64,
+) -> Result<()> {
+    let mut loaded = false;
+    let first = match start_session(base, &*primary, paras, kinds, title, source, None) {
+        Ok(started) => {
+            let (m, a) = started.expect("an unconditional start always starts");
+            ours = a;
+            synth_tail_bound(base, mpv, primary, &m, 0, true, a, &mut || loaded = true)
+        }
+        Err(e) => Err(e),
+    };
+    let result = match (first, fallback) {
+        (Ok(()), _) => Ok(()),
+        (Err(e), None) => Err(e),
+        (Err(e), Some(fallback)) => {
+            let first = primary.name();
+            // Fall back only if nothing else was started meanwhile; the
+            // check and the start are one locked update.
+            match start_session(base, &*fallback, paras, kinds, title, source, Some(ours)) {
+                Ok(Some((m, a))) => {
+                    eprintln!("ear-cli: {first} failed ({e}); falling back to {}", fallback.name());
                     ours = a;
-                    synth_tail_bound(base, &mpv, &mut kokoro, &m, 0, true, a, &mut || {})
-                });
-            match tried {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    // Fall back only if nothing else was started meanwhile;
-                    // the check and the start are one locked update.
-                    let mut piper = engine::piper_engine(cfg, None);
-                    match start_session(base, &piper, &paras, &kinds, &title, &source, Some(ours)) {
-                        Ok(Some((m, a))) => {
-                            eprintln!("ear-cli: kokoro failed ({e}); falling back to piper");
-                            synth_tail_bound(base, &mpv, &mut piper, &m, 0, true, a, &mut || {})
-                        }
-                        Ok(None) => {
-                            eprintln!("ear-cli: kokoro failed ({e}); not falling back, another item is playing");
-                            Ok(())
-                        }
-                        Err(e2) => {
-                            eprintln!("ear-cli: kokoro failed ({e}); falling back to piper");
-                            Err(e2)
-                        }
-                    }
+                    synth_tail_bound(base, mpv, fallback, &m, 0, true, a, &mut || loaded = true)
+                }
+                Ok(None) => {
+                    eprintln!("ear-cli: {first} failed ({e}); not falling back, another item is playing");
+                    Ok(())
+                }
+                Err(e2) => {
+                    eprintln!("ear-cli: {first} failed ({e}); falling back to {}", fallback.name());
+                    Err(e2)
                 }
             }
         }
     };
-    let _ = session::prune_sessions(base, cfg.max_sessions);
+    if result.is_err() && !loaded {
+        // The listen's own error is the one to report, not this one's.
+        let _ = session::update_state(base, |st| {
+            if st.activation == ours {
+                session::activate(st, None, None);
+            }
+        });
+    }
     result
 }
 
@@ -775,6 +815,71 @@ mod tests {
         let mut fake = FakeSynth { fail_on: Some(1), ..FakeSynth::new() };
         let paras = vec!["a".to_string(), "b".to_string()];
         assert!(run_session(dir.path(), &mpv, &mut fake, &paras, &[], "T", "t").is_err());
+    }
+
+    /// Retires whatever is active, as `speak` does, returning the activation.
+    fn retire_all(base: &Path) -> u64 {
+        session::update_state(base, |st| {
+            session::activate(st, None, None);
+            st.activation
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_listen_that_fails_before_any_audio_does_not_stay_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let mut kokoro = FakeSynth { fail_on: Some(0), ..FakeSynth::new() };
+        let mut piper = FakeSynth { fail_on: Some(0), ..FakeSynth::new() };
+        let paras = vec!["a".to_string(), "b".to_string()];
+        let ours = retire_all(dir.path());
+        let r = speak_on(dir.path(), &mpv, &mut kokoro, Some(&mut piper), &paras, &[], "T", "t", ours);
+        assert!(r.is_err());
+        assert!(rx.try_recv().is_err(), "nothing reached the player");
+        let st = session::load_state(dir.path());
+        assert_eq!(st.active_session, None, "a start that never made a sound is not left active");
+    }
+
+    #[test]
+    fn a_listen_that_fails_after_audio_was_loaded_stays_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let mut piper = FakeSynth { fail_on: Some(1), ..FakeSynth::new() };
+        let paras = vec!["a".to_string(), "b".to_string()];
+        let ours = retire_all(dir.path());
+        assert!(speak_on(dir.path(), &mpv, &mut piper, None, &paras, &[], "T", "t", ours).is_err());
+        let st = session::load_state(dir.path());
+        assert!(st.active_session.is_some(), "the player may still be playing what was loaded");
+    }
+
+    /// Synth that makes another session active, then fails.
+    struct HijackThenFail { base: std::path::PathBuf }
+    impl Synth for HijackThenFail {
+        fn name(&self) -> &'static str { "piper" }
+        fn voice(&self) -> &str { "v" }
+        fn synth_chunk(&mut self, _t: &str, _out: &Path) -> Result<()> {
+            session::update_state(&self.base, |st| session::activate(st, Some("someone-else".into()), None))?;
+            bail!("no voice")
+        }
+    }
+
+    #[test]
+    fn a_failed_listen_leaves_an_item_started_meanwhile_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let mut eng = HijackThenFail { base: dir.path().into() };
+        let paras = vec!["a".to_string()];
+        let ours = retire_all(dir.path());
+        assert!(speak_on(dir.path(), &mpv, &mut eng, None, &paras, &[], "T", "t", ours).is_err());
+        let st = session::load_state(dir.path());
+        assert_eq!(st.active_session.as_deref(), Some("someone-else"));
     }
 
     /// The reply to a `path` request: the file the player is playing.
