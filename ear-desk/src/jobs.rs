@@ -165,7 +165,11 @@ impl Desk {
                 let _ = tx.send(Report::Opened(id));
                 ctx.request_repaint();
             }
-            let title = ings.first().map(|i| data::notice_title(&i.title)).unwrap_or_default();
+            // Several files are named by their count, not by the first alone.
+            let title = match ings.as_slice() {
+                [one] => data::notice_title(&one.title),
+                many => format!("{} files", many.len()),
+            };
             let r = if to_shelf {
                 ear::shelf::add(&base, ings, &cfg)
             } else {
@@ -292,8 +296,13 @@ impl Desk {
                 // A submission that failed comes back to the box, if the
                 // box is still empty, to be fixed and sent again.
                 if let (Job::Submit { payload, .. }, Some(n)) = (&job, &notice) {
-                    if n.tone == notices::Tone::Error {
-                        self.composer.restore(payload);
+                    // On the front door the caret comes back with it, so
+                    // the next key goes into the box.
+                    if n.tone == notices::Tone::Error
+                        && self.composer.restore(payload)
+                        && self.world.phase == crate::poll::Phase::Nothing
+                    {
+                        self.composer.focus_box();
                     }
                 }
                 if let Some(n) = notice {

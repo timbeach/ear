@@ -465,7 +465,7 @@ impl Desk {
             self.voices_notice_shown = true;
             self.voices_notice = Some(self.notices.push(Notice {
                 action: Some(NoticeAction::DownloadVoices),
-                ..Notice::error("ear needs its voices before it can talk.")
+                ..Notice::error(notices::VOICES_NEEDED)
             }));
         }
         // A restarted render is let go once the shelf shows it running (or

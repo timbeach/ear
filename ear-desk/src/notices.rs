@@ -61,6 +61,10 @@ impl Notice {
     }
 }
 
+/// The one wording for missing voices, wherever it is found missing, so
+/// two notices never queue for one cause.
+pub const VOICES_NEEDED: &str = "ear needs its voices before it can talk.";
+
 pub fn action_label(a: &NoticeAction) -> &'static str {
     match a {
         NoticeAction::Undo => "Undo",
@@ -94,7 +98,7 @@ pub fn plain_error_at(raw: &str, subject: Option<&str>, path: Option<&str>) -> N
         has(&["reading "]) && !has(&["reading mpv", "reading kokoro", "reading x11", "reading stdin"])
     });
     let (text, action) = if has(&["no tts engine", "kokoro venv"]) {
-        ("ear needs its voices first.".to_string(), Some(NoticeAction::DownloadVoices))
+        (VOICES_NEEDED.to_string(), Some(NoticeAction::DownloadVoices))
     } else if has(&["mpv not found"]) {
         ("ear needs mpv to play sound. Install it with: sudo pacman -S mpv".into(), copy("sudo pacman -S mpv"))
     } else if has(&["pdftotext not found"]) {
@@ -412,17 +416,19 @@ fn draw(
     });
     let action_w = action.as_ref().map(|g| g.size().x + 2.0 * ACTION_PAD);
     let icon_part = if error { ICON + GAP } else { 0.0 };
-    let action_part = action_w.map_or(0.0, |w| GAP + w);
     let close_part = if error { GAP + ROW } else { 0.0 };
-    let fixed = 2.0 * PAD_X + icon_part + action_part + close_part;
-    let max_w = (anchor.width() - 32.0).clamp(240.0, MAX_W);
-    let wrap = (max_w - fixed).max(120.0);
+    let fit = fit_notice(anchor.width(), 2.0 * PAD_X + icon_part + close_part, action_w);
     let galley: Arc<Galley> =
-        ctx.fonts_mut(|f| f.layout(n.text.clone(), font.clone(), text_color, wrap));
-    let size = Vec2::new(
-        (fixed + galley.size().x).ceil(),
-        (galley.size().y.max(ROW) + 2.0 * PAD_Y).ceil(),
-    );
+        ctx.fonts_mut(|f| f.layout(n.text.clone(), font.clone(), text_color, fit.wrap));
+    let line_h = galley.size().y.max(ROW);
+    let size = if fit.stacked {
+        Vec2::new(
+            (fit.fixed + galley.size().x).max(2.0 * PAD_X + action_w.unwrap_or(0.0)).ceil(),
+            (line_h + ROW + 2.0 * PAD_Y).ceil(),
+        )
+    } else {
+        Vec2::new((fit.fixed + galley.size().x).ceil(), (line_h + 2.0 * PAD_Y).ceil())
+    };
     let rise = (1.0 - alpha) * RISE;
     let pos = Pos2::new(
         (anchor.center().x - size.x / 2.0).round(),
@@ -442,7 +448,8 @@ fn draw(
             painter.rect_filled(rect, radius, t.raised);
             painter.rect_stroke(rect, radius, Stroke::new(1.0, t.edge), StrokeKind::Inside);
 
-            let cy = rect.center().y;
+            // The words' line; a stacked notice has its action on a line below.
+            let cy = rect.top() + PAD_Y + line_h / 2.0;
             let mut x = rect.left() + PAD_X;
             if error {
                 let r = Rect::from_center_size(Pos2::new(x + ICON / 2.0, cy), Vec2::splat(ICON));
@@ -463,15 +470,18 @@ fn draw(
 
             let mut click = None;
             if let (Some(g), Some(w)) = (action, action_w) {
-                let r = Rect::from_min_size(Pos2::new(x, cy - ROW / 2.0), Vec2::new(w, ROW));
+                let r = if fit.stacked {
+                    Rect::from_min_size(Pos2::new(rect.right() - PAD_X - w, rect.bottom() - PAD_Y - ROW), Vec2::new(w, ROW))
+                } else {
+                    Rect::from_min_size(Pos2::new(x, cy - ROW / 2.0), Vec2::new(w, ROW))
+                };
                 let label = n.action.as_ref().map_or("", action_label);
                 if text_button(ui, r, id.with("action"), g, label, live, t) {
                     click = Some(Click::Action);
                 }
-                x = r.right() + GAP;
             }
             if error {
-                let r = Rect::from_min_size(Pos2::new(x, cy - ROW / 2.0), Vec2::splat(ROW));
+                let r = Rect::from_min_size(Pos2::new(rect.right() - PAD_X - ROW, cy - ROW / 2.0), Vec2::splat(ROW));
                 if close_button(ui, r, id.with("close"), live, t) {
                     click = Some(Click::Close);
                 }
@@ -479,6 +489,36 @@ fn draw(
             click
         })
         .inner
+}
+
+/// How a notice fits above an anchor `anchor_w` points wide.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct NoticeFit {
+    /// The action goes on a line of its own under the words.
+    stacked: bool,
+    /// The width the words wrap at.
+    wrap: f32,
+    /// The width of the words' line apart from the words.
+    fixed: f32,
+    /// The widest the notice may be.
+    max_w: f32,
+}
+
+/// Fewest points the words get beside the action before the action moves
+/// to a line of its own.
+const MIN_TEXT_W: f32 = 120.0;
+
+/// Lays out a notice whose words' line has `line_fixed` points of padding,
+/// icon and close mark, and whose action, if any, is `action_w` wide. When
+/// the action would leave the words too little room, it goes below them, so
+/// the notice never grows wider than the window.
+fn fit_notice(anchor_w: f32, line_fixed: f32, action_w: Option<f32>) -> NoticeFit {
+    let max_w = (anchor_w - 32.0).clamp(240.0, MAX_W).min(anchor_w);
+    let beside = line_fixed + action_w.map_or(0.0, |w| GAP + w);
+    if action_w.is_none() || max_w - beside >= MIN_TEXT_W {
+        return NoticeFit { stacked: false, wrap: (max_w - beside).max(MIN_TEXT_W), fixed: beside, max_w };
+    }
+    NoticeFit { stacked: true, wrap: (max_w - line_fixed).max(40.0), fixed: line_fixed, max_w }
 }
 
 /// The action: its word in the accent, a fill when hovered.
@@ -542,6 +582,8 @@ mod tests {
         assert_eq!(plain_error("fetching https://x.y: timeout", None).action, Some(NoticeAction::TryAgain));
         assert_eq!(plain_error("no TTS engine available, run: ear-cli setup (and install piper)", None).action,
                    Some(NoticeAction::DownloadVoices));
+        // One wording for the one cause, as the desk says it elsewhere.
+        assert_eq!(plain_error("kokoro venv missing at /x", None).text, VOICES_NEEDED);
         assert_eq!(plain_error("mpv error: property unavailable", None).text,
                    "The player had a problem. Try pressing play again.");
         let u = plain_error("the moon fell over", None);
@@ -766,6 +808,23 @@ mod tests {
         assert_eq!(n.current().unwrap().text, "first");
         n.dismiss();
         assert_eq!(n.current().unwrap().text, "second");
+    }
+
+    #[test]
+    fn a_notice_never_grows_wider_than_a_narrow_window() {
+        // An error with "Download voices" at 360 points: the action goes
+        // below the words, and the words wrap within the window.
+        let line_fixed = 2.0 * PAD_X + ICON + GAP + GAP + ROW;
+        let fit = fit_notice(360.0, line_fixed, Some(140.0));
+        assert!(fit.stacked);
+        assert!(fit.fixed + fit.wrap <= 360.0 - 32.0, "{fit:?}");
+        assert!(2.0 * PAD_X + 140.0 <= fit.max_w);
+        // A wide window keeps it on one line, as before.
+        let wide = fit_notice(1100.0, line_fixed, Some(140.0));
+        assert!(!wide.stacked);
+        assert!(wide.fixed + wide.wrap <= MAX_W);
+        // No action: nothing to move.
+        assert!(!fit_notice(360.0, line_fixed, None).stacked);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use super::{details_text, detected_label, enter_does, Composer, ComposerEvent, Detected, EnterDoes, Focus, Setup};
 use crate::icons;
+use crate::notices::VOICES_NEEDED;
 use crate::prefs::{Motion, Prefs};
 use crate::theme::{Tokens, BOLD};
 use eframe::egui::{
@@ -103,7 +104,6 @@ const DISABLED: f32 = 0.38;
 const HINT: &str = "Paste or type here. Text, a link, or a file.";
 const NEEDS_SOMETHING: &str = "Paste or type something first.";
 const NEEDS_VOICES: &str = "Download the voices first.";
-const VOICES_NEEDED: &str = "ear needs its voices before it can talk.";
 const VOICES_RUNNING: &str = "Downloading voices. About 400 MB, so give it a few minutes.";
 const VOICES_FAILED: &str = "The voices didn't install. Check your connection and try again.";
 const VOICES_BY_HAND: &str = "Or run: ear-cli setup";
