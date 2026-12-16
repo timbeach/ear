@@ -622,13 +622,13 @@ fn play_button(
     enabled && resp.clicked()
 }
 
-/// A turning quarter ring around play. Keeps the window drawing while shown.
+/// A turning quarter ring around play. While shown it steps about twenty
+/// times a second.
 fn spinner_ring(ui: &egui::Ui, c: Pos2, t: &Tokens) {
     let painter = ui.painter();
     let radius = PLAY_SIZE / 2.0 + RING_OUT - RING_W / 2.0;
     painter.circle_stroke(c, radius, Stroke::new(RING_W, t.line));
-    let time = ui.input(|i| i.time);
-    let start = (time / RING_TURN_SECS).fract() as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let start = crate::reader::spin_turn(ui, RING_TURN_SECS) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
     let points = (0..=16)
         .map(|i| {
             let a = start + std::f32::consts::FRAC_PI_2 * i as f32 / 16.0;
@@ -636,7 +636,6 @@ fn spinner_ring(ui: &egui::Ui, c: Pos2, t: &Tokens) {
         })
         .collect();
     painter.add(Shape::line(points, Stroke::new(RING_W, t.accent)));
-    ui.ctx().request_repaint();
 }
 
 /// Minus, the speed, plus, in one outlined group.

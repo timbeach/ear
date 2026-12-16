@@ -1070,12 +1070,7 @@ pub(crate) fn spinner(ui: &egui::Ui, rect: Rect, t: &Tokens, motion: Motion) {
     let c = rect.center();
     let r = rect.width() / 2.0 - SPIN_W / 2.0;
     painter.circle_stroke(c, r, Stroke::new(SPIN_W, t.line));
-    let turn = if motion == Motion::Off {
-        0.0
-    } else {
-        ui.ctx().request_repaint();
-        (ui.input(|i| i.time) / SPIN_TURN_SECS).fract() as f32
-    };
+    let turn = if motion == Motion::Off { 0.0 } else { spin_turn(ui, SPIN_TURN_SECS) };
     let start = turn * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
     let points = (0..=12)
         .map(|i| {
@@ -1084,6 +1079,25 @@ pub(crate) fn spinner(ui: &egui::Ui, rect: Rect, t: &Tokens, motion: Motion) {
         })
         .collect();
     painter.add(Shape::line(points, Stroke::new(SPIN_W, t.accent)));
+}
+
+/// How often a spinner moves: often enough to read as turning, seldom
+/// enough that a spinner does not redraw the window at the display rate.
+const SPIN_STEPS_PER_SEC: f64 = 20.0;
+
+/// How far round, from 0 to 1, a spinner turning once in `turn_secs` is at
+/// time `now`, moving in steps; and the seconds until its next step.
+fn spin_step(now: f64, turn_secs: f64) -> (f32, f64) {
+    let step = (now * SPIN_STEPS_PER_SEC).floor();
+    let wait = (step + 1.0) / SPIN_STEPS_PER_SEC - now;
+    (((step / SPIN_STEPS_PER_SEC) / turn_secs).fract() as f32, wait)
+}
+
+/// How far round a spinner is now, asking for the frame of its next step.
+pub(crate) fn spin_turn(ui: &egui::Ui, turn_secs: f64) -> f32 {
+    let (turn, wait) = spin_step(ui.input(|i| i.time), turn_secs);
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.001)));
+    turn
 }
 
 /// Draws the pill; true when it was clicked.
@@ -1352,6 +1366,19 @@ mod tests {
         h.frames_at(3, &d, None, Phase::Preparing);
         assert_eq!(h.st.layout.as_ref().unwrap().head, PREP_H, "the getting-ready line shows, as at a start");
         assert_eq!(h.st.place, None, "the last paragraph is not lit");
+    }
+
+    #[test]
+    fn a_spinner_steps_about_twenty_times_a_second() {
+        // Within one step it does not move, and the next frame is asked for
+        // when the step is due, not at the display rate.
+        let (a, wait) = spin_step(10.001, 0.9);
+        let (b, _) = spin_step(10.049, 0.9);
+        assert_eq!(a, b);
+        assert!(wait > 0.04 && wait <= 0.05, "{wait}");
+        let (c, _) = spin_step(10.051, 0.9);
+        assert_ne!(a, c);
+        assert!((0.0..1.0).contains(&c));
     }
 
     #[test]
