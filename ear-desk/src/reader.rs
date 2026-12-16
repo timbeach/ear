@@ -801,7 +801,7 @@ pub fn show(
                     .inner_margin(Margin::symmetric(END_PAD_X, END_PAD_Y))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        end_card(ui, &doc.title, doc.texts.len(), total_secs(doc), offer.can_save, offer.next, t, prefs)
+                        end_card(ui, &doc.title, doc.texts.len(), total_secs(doc), offer.can_save, offer.next, t)
                     })
             });
             card_h = Some(out.inner.response.rect.height());
@@ -946,7 +946,6 @@ pub fn end_card(
     can_save: bool,
     next: Option<&Row>,
     t: &Tokens,
-    _prefs: &Prefs,
 ) -> Option<EndEvent> {
     let mut event = None;
     ui.spacing_mut().item_spacing = Vec2::ZERO;

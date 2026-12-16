@@ -977,9 +977,11 @@ impl Desk {
                 top: 14,
                 bottom: 14,
             });
+            // Never so wide that the main area drops under 360 points.
+            let widest = (ctx.content_rect().width() - 360.0).clamp(220.0, 520.0);
             let ev = egui::Panel::left("library")
                 .default_size(shelf_panel::WIDTH)
-                .size_range(220.0..=520.0)
+                .size_range(220.0..=widest)
                 .frame(frame)
                 .show(ui, |ui| shelf_panel::show(ui, &mut self.shelf, &groups, playing, &tokens, &self.prefs))
                 .inner;

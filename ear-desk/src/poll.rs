@@ -355,7 +355,7 @@ impl Poller {
         // newer Rust) or `try_update` (newer than the declared 1.89).
         let era = &self.shared.voices.era;
         let mut e = era.load(Ordering::SeqCst);
-        while on == (e % 2 == 0) {
+        while on == e.is_multiple_of(2) {
             match era.compare_exchange_weak(e, e + 1, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => break,
                 Err(now) => e = now,
