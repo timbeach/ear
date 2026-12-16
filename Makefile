@@ -9,9 +9,9 @@ install: build
 
 # Tests build ear-cli with the test-only forbid-real-player feature; the
 # normal build afterwards leaves target/debug with binaries that can play.
+# It runs even when a test fails, and the tests' exit status is kept.
 test:
-	cargo test --workspace
-	cargo build --workspace
+	cargo test --workspace; status=$$?; cargo build --workspace && exit $$status
 
 # Run before a release: fails if a normal build would carry the test-only
 # forbid-real-player feature (and so could not play).
