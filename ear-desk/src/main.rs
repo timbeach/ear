@@ -257,15 +257,18 @@ impl Desk {
             NoticeAction::Undo => {
                 self.removal_notice = None;
                 if let Err(e) = self.removal.undo(&self.base) {
-                    // Still pending, nothing deleted: say so, and offer Undo
-                    // again for a fresh 8 seconds.
+                    // Still pending, nothing deleted: say so in one notice
+                    // that offers Undo again for a fresh 8 seconds.
+                    let pending = self.removal.notice_text().is_some();
                     let n = Notice {
                         detail: Some(format!("{e:#}")),
-                        ..Notice::error("Couldn't bring that back. Nothing was deleted. Try Undo again.")
+                        action: pending.then_some(NoticeAction::Undo),
+                        secs: pending.then_some(8.0),
+                        ..Notice::error("Couldn't bring that back. Nothing was deleted.")
                     };
-                    self.notices.push(n);
-                    if let Some(text) = self.removal.notice_text() {
-                        self.removal_notice = Some(self.notices.push(Notice::with_undo(text)));
+                    let id = self.notices.push(n);
+                    if pending {
+                        self.removal_notice = Some(id);
                     }
                 }
                 self.poller.nudge();

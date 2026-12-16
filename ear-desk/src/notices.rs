@@ -248,6 +248,13 @@ impl<J> Notices<J> {
             // An Undo is never pushed aside: what comes now waits its turn.
             // It goes only when it expires, is acted on or is retired.
             Some((cur, _)) if cur.notice.action == Some(NoticeAction::Undo) => self.queue.push_back(e),
+            // Nor is it hidden behind an error: it shows now, and the error
+            // goes back to the head of the queue, to show again after it.
+            Some((cur, _)) if cur.notice.tone == Tone::Error && e.notice.action == Some(NoticeAction::Undo) => {
+                if let Some((err, _)) = self.shown.replace((e, 0.0)) {
+                    self.queue.push_front(err);
+                }
+            }
             Some((cur, _)) if cur.notice.tone == Tone::Error => {
                 // Plain information would be stale once the error is closed.
                 if e.notice.tone == Tone::Error || e.notice.action.is_some() {
@@ -553,11 +560,11 @@ mod tests {
         assert!(n.current().is_none());
 
         n.push(Notice::error("bad"));
-        n.push(Notice::with_undo("later"));
+        n.push(Notice::error("worse"));
         n.tick(60.0);
         assert_eq!(n.current().unwrap().text, "bad", "errors do not expire");
         n.dismiss();
-        assert_eq!(n.current().unwrap().text, "later");
+        assert_eq!(n.current().unwrap().text, "worse", "and wait their turn");
     }
 
     #[test]
@@ -569,11 +576,11 @@ mod tests {
         assert!(n.contains(u) && n.contains(e), "the error waits behind the Undo");
         n.retire(u);
         let u = n.push(Notice::with_undo("Removed B."));
-        assert!(n.contains(u) && n.contains(e), "waiting behind the error");
-        n.dismiss();
-        assert!(n.contains(u));
+        assert_eq!(n.current().unwrap().text, "Removed B.", "in front of the error");
+        assert!(n.contains(u) && n.contains(e), "the error waits again");
         n.tick(8.5);
         assert!(!n.contains(u), "expired");
+        assert!(n.contains(e));
     }
 
     #[test]
@@ -601,16 +608,18 @@ mod tests {
         n.tick(5.5);
         assert_eq!(n.current().unwrap().text, "bad");
 
-        // an Undo waiting behind an error, then shown: it leaves by its own expiry
+        // an Undo pushed while an error shows goes in front of it, and
+        // leaves by its own expiry
         let u = n.push(Notice::with_undo("Removed C."));
-        n.dismiss();
         assert_eq!(n.current().unwrap().text, "Removed C.");
         n.push(Notice::error("worse"));
         assert_eq!(n.current().unwrap().text, "Removed C.");
         let gone = n.tick(8.5);
         assert_eq!(gone.len(), 1, "it went by its own expiry");
         assert!(!n.contains(u));
-        assert_eq!(n.current().unwrap().text, "worse", "then the error shows");
+        assert_eq!(n.current().unwrap().text, "bad", "then the error it went in front of");
+        n.dismiss();
+        assert_eq!(n.current().unwrap().text, "worse");
     }
 
     #[test]
@@ -732,15 +741,31 @@ mod tests {
     }
 
     #[test]
-    fn plain_info_behind_an_error_is_dropped_but_undo_queues() {
+    fn plain_info_behind_an_error_is_dropped_but_undo_comes_first() {
         let mut n: Notices = Notices::default();
         n.push(Notice::error("bad"));
         n.push(Notice::info("stale"));
         n.push(Notice::with_undo("Removed A."));
-        n.dismiss();
+        // The Undo is never hidden behind an error: it shows at once, and
+        // the error waits at the head of the queue.
         assert_eq!(n.current().unwrap().text, "Removed A.");
+        n.tick(8.0);
+        assert_eq!(n.current().unwrap().text, "bad");
         n.dismiss();
         assert!(n.current().is_none());
+    }
+
+    #[test]
+    fn an_error_waiting_behind_an_undo_stays_waiting_ahead_of_older_ones() {
+        let mut n: Notices = Notices::default();
+        n.push(Notice::error("first"));
+        n.push(Notice::error("second"));
+        n.push(Notice::with_undo("Removed A."));
+        assert_eq!(n.current().unwrap().text, "Removed A.");
+        n.tick(8.0);
+        assert_eq!(n.current().unwrap().text, "first");
+        n.dismiss();
+        assert_eq!(n.current().unwrap().text, "second");
     }
 
     #[test]
