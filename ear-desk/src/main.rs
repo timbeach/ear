@@ -65,13 +65,25 @@ fn main() -> eframe::Result {
             let prefs = saved.unwrap_or_default().sanitized();
             theme::install_fonts(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, &theme::Tokens::of(prefs.look), prefs.motion);
-            Ok(Box::new(Desk::new(prefs, first_run, cc.egui_ctx.clone())))
+            let wayland = on_wayland(cc);
+            Ok(Box::new(Desk::new(prefs, first_run, wayland, cc.egui_ctx.clone())))
         }),
     )
 }
 
+/// Whether the window eframe opened is a Wayland one (as opposed to X11),
+/// read from the display it actually chose rather than guessed from the
+/// environment.
+fn on_wayland(cc: &eframe::CreationContext<'_>) -> bool {
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    matches!(cc.display_handle().map(|h| h.as_raw()), Ok(RawDisplayHandle::Wayland(_)))
+}
+
 struct Desk {
     base: PathBuf,
+    /// The window is a Wayland one: the Paste button asks the window for the
+    /// clipboard, since the X11 clipboard cannot be read there.
+    wayland: bool,
     cfg: Config,
     /// Reads the player and the data folder off the paint thread.
     poller: Poller,
@@ -153,7 +165,7 @@ struct Desk {
 }
 
 impl Desk {
-    fn new(prefs: Prefs, first_run: bool, ctx: egui::Context) -> Self {
+    fn new(prefs: Prefs, first_run: bool, wayland: bool, ctx: egui::Context) -> Self {
         let base = config::data_dir();
         let (bg_tx, bg_rx) = mpsc::channel();
         // A removal left pending by a desk that did not quit cleanly is final now.
@@ -167,6 +179,7 @@ impl Desk {
             notices.push(Notice::error(words));
         }
         Desk {
+            wayland,
             world: poller.world(),
             poller,
             reader: reader::ReaderState::default(),
@@ -744,7 +757,7 @@ impl Desk {
                 self.close_sheet();
                 self.submit(p, to_shelf);
             }
-            ComposerEvent::Paste => self.read_clipboard(),
+            ComposerEvent::Paste => self.paste_button(),
             ComposerEvent::PickFile => self.pick_file(),
             ComposerEvent::Close => self.close_sheet(),
             ComposerEvent::DownloadVoices => self.start_setup(),

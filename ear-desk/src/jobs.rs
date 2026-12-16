@@ -187,6 +187,20 @@ impl Desk {
         });
     }
 
+    /// The Paste button. On Wayland the window itself is asked for the
+    /// clipboard, with the caret in the box: what comes back is the same
+    /// paste Ctrl V makes, and the box takes it. On X11 the clipboard is
+    /// read on a background thread, so an empty one can be told apart.
+    pub(crate) fn paste_button(&mut self) {
+        if self.wayland {
+            self.composer.focus_box();
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            self.ctx.request_repaint();
+        } else {
+            self.read_clipboard();
+        }
+    }
+
     /// Reads the clipboard on a background thread: it can take two seconds
     /// when the program that owns it is slow to answer.
     pub(crate) fn read_clipboard(&mut self) {
