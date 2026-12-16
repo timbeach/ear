@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -120,7 +120,8 @@ pub fn new_session_kinds(
     chunks: &[String],
     kinds: &[ParaKind],
 ) -> Result<Manifest> {
-    let id = format!("{}-{}", now_epoch(), slug(title));
+    let created_at = now_epoch();
+    let id = claim_session_dir(base, &format!("{created_at}-{}", slug(title)))?;
     let m = Manifest {
         id,
         title: title.into(),
@@ -128,14 +129,32 @@ pub fn new_session_kinds(
         engine: engine.into(),
         voice: voice.into(),
         chunks: chunks.to_vec(),
-        created_at: now_epoch(),
+        created_at,
         kinds: kinds.to_vec(),
     };
     let dir = m.dir(base);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let json = serde_json::to_string_pretty(&m)?;
     std::fs::write(dir.join("manifest.json"), json).context("writing manifest")?;
     Ok(m)
+}
+
+/// Creates a new session folder named `id`, or `id-2`, `id-3` and so on
+/// when that name is taken (two sessions started in the same second whose
+/// titles begin alike), and returns the name it got. The folder is claimed
+/// with one create, so two starts can never share it.
+fn claim_session_dir(base: &Path, id: &str) -> Result<String> {
+    let sessions = base.join("sessions");
+    std::fs::create_dir_all(&sessions).with_context(|| format!("creating {}", sessions.display()))?;
+    for n in 1..=1000 {
+        let name = if n == 1 { id.to_string() } else { format!("{id}-{n}") };
+        let dir = sessions.join(&name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    bail!("no free session folder for {id}")
 }
 
 pub fn load_manifest(base: &Path, id: &str) -> Result<Manifest> {
@@ -397,6 +416,27 @@ mod tests {
         let m = load_manifest(dir.path(), "s1").unwrap();
         assert!(m.kinds.is_empty());
         assert_eq!(m.kind(1), ParaKind::Body);
+    }
+
+    #[test]
+    fn two_sessions_started_together_with_like_titles_get_their_own_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            "2026-12-14-desk-redesign-design",
+            "2026-12-14-desk-redesign-3-desk-complete",
+        );
+        // Both in the same second, so their plain ids would be the same.
+        let (ma, mb) = loop {
+            let ma = new_session(dir.path(), a, "a.md", "kokoro", "v", &["one".into()]).unwrap();
+            let mb = new_session(dir.path(), b, "b.md", "kokoro", "v", &["two".into()]).unwrap();
+            if ma.created_at == mb.created_at {
+                break (ma, mb);
+            }
+        };
+        assert_ne!(ma.id, mb.id);
+        assert_eq!(load_manifest(dir.path(), &ma.id).unwrap().title, a);
+        assert_eq!(load_manifest(dir.path(), &mb.id).unwrap().title, b);
+        assert_eq!(load_manifest(dir.path(), &mb.id).unwrap().chunks, vec!["two".to_string()]);
     }
 
     #[test]
