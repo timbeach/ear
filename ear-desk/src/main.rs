@@ -381,6 +381,11 @@ impl Desk {
         let is_loaded = loaded.is_some_and(|d| {
             key.strip_prefix(if d.session { "session:" } else { "shelf:" }) == Some(d.key.as_str())
         });
+        // The item just heard to its end: its row plays it again, as Listen
+        // again does (its saved place went when it ended).
+        if is_loaded && self.world.phase == Phase::Ended {
+            return self.listen_again();
+        }
         if is_loaded && matches!(self.world.phase, Phase::Playing | Phase::Paused | Phase::Preparing) {
             if self.world.phase == Phase::Paused {
                 self.perform(PlayerEvent::Toggle);
@@ -569,6 +574,7 @@ impl Desk {
     /// resumes from its first paragraph, a shelf item plays from its start.
     fn listen_again(&mut self) {
         let Some(d) = self.world.doc.clone() else { return };
+        self.reader.forget_place();
         if d.session {
             self.spawn_resume(d.key.clone(), d.title.clone(), true);
         } else {

@@ -405,6 +405,12 @@ impl ReaderState {
         self.follow.suspended
     }
 
+    /// Forgets the paragraph held as the place: the item starts again from
+    /// its top.
+    pub fn forget_place(&mut self) {
+        self.place = None;
+    }
+
     /// Scrolls by a page, or to the top or the end, and stops following.
     pub fn page(&mut self, p: Page) {
         self.paged = Some(p);
@@ -463,6 +469,11 @@ pub fn show(
     // and nothing in the layout moves.
     if let Some(c) = world.current.filter(|&c| c < n) {
         st.place = Some((doc.key.clone(), c));
+    }
+    // Heard to the end: whatever plays next (Listen again, the row clicked
+    // again) starts from the top, so the last paragraph is no place to hold.
+    if world.phase == Phase::Ended {
+        st.place = None;
     }
     let place = st.place.as_ref().filter(|(k, _)| *k == doc.key).map(|p| p.1);
     let cur = world.current.filter(|&c| c < n).or(place.filter(|_| preparing));
@@ -1327,6 +1338,20 @@ mod tests {
         assert_eq!(h.st.layout.as_ref().unwrap().head, 0.0, "no line above the text mid-document");
         assert_eq!(h.offset(), held, "the view stays where it was");
         assert_eq!(h.st.last_current, Some(20), "paragraph 20 stays the place");
+    }
+
+    #[test]
+    fn listening_again_does_not_light_the_old_place() {
+        let mut d = doc(vec![ParaKind::Body; 10]);
+        d.key = "talk".into();
+        let d = Arc::new(d);
+        let mut h = Harness::new();
+        h.frames(10, &d, 9);
+        h.frames_with(10, &d, None, Phase::Ended, true);
+        // Listen again: getting ready from the top, with nothing lit.
+        h.frames_at(3, &d, None, Phase::Preparing);
+        assert_eq!(h.st.layout.as_ref().unwrap().head, PREP_H, "the getting-ready line shows, as at a start");
+        assert_eq!(h.st.place, None, "the last paragraph is not lit");
     }
 
     #[test]
