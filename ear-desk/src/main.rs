@@ -90,6 +90,10 @@ struct Desk {
     sheet_before_pick: bool,
     /// Listens under way, between their text being ready and their end.
     listens: usize,
+    /// Listen now submissions sent and not yet reported back.
+    listen_submits: usize,
+    /// What the poller was last told about `start_in_flight`.
+    poller_told_starting: bool,
     /// What the desk has to tell the user, shown just above the player.
     /// Each carries the job its Try again runs, if it has one.
     notices: Notices<Job>,
@@ -172,6 +176,8 @@ impl Desk {
             picking: false,
             sheet_before_pick: false,
             listens: 0,
+            listen_submits: 0,
+            poller_told_starting: false,
             notices,
             notice_clock: None,
             shelf: shelf_panel::ShelfState::default(),
@@ -471,6 +477,8 @@ impl Desk {
         // on a background thread.
         if ev == PlayerEvent::Toggle && !player::transport_live(self.world.phase) {
             match self.world.phase {
+                // A start is under way: Play would start another item.
+                Phase::Nothing if self.start_in_flight() => {}
                 Phase::Nothing => {
                     if let Some(row) = self.continue_row() {
                         self.play_row(&row.key);
@@ -746,6 +754,13 @@ impl Desk {
         self.ctx.request_repaint();
     }
 
+    /// A start the desk made is under way: a Listen now, a continue or a
+    /// shelf item, from the press until its job reports back. With nothing
+    /// loaded yet, the player shows it as getting ready.
+    fn start_in_flight(&self) -> bool {
+        self.listen_submits > 0 || self.listens > 0 || !self.starting.is_empty() || !self.resuming.is_empty()
+    }
+
     /// Voices are usable: the poller found them, or a download this desk
     /// started ended with them.
     fn voices_ok(&self) -> bool {
@@ -910,12 +925,19 @@ impl Desk {
             self.shelf_slid_in = false;
         }
         let docked = !narrow && self.prefs.shelf_open;
+        let in_flight = self.start_in_flight();
+        if in_flight != self.poller_told_starting {
+            self.poller_told_starting = in_flight;
+            self.poller.set_start_in_flight(in_flight);
+            self.poller.nudge();
+        }
+        let starting = in_flight && world.phase == Phase::Nothing;
         let player_out = egui::Panel::bottom("player")
             .exact_size(player::HEIGHT)
             .resizable(false)
             .frame(egui::Frame::new().fill(tokens.panel))
             .show(ui, |ui| {
-                player::show(ui, &world, narrow, &tokens, &mut self.prefs, continue_title.as_deref())
+                player::show(ui, &world, starting, narrow, &tokens, &mut self.prefs, continue_title.as_deref())
             });
         let player_rect = player_out.response.rect;
         for ev in player_out.inner {

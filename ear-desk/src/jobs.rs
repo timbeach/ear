@@ -140,6 +140,9 @@ impl Desk {
             Payload::Inputs(inputs) => opening_notice(inputs).map(|n| self.notices.push(n)),
             Payload::Text(_) => None,
         };
+        if !to_shelf {
+            self.listen_submits += 1;
+        }
         let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
         let job = Job::Submit { payload: payload.clone(), to_shelf };
         self.spawn_job_working(job, working, move || {
@@ -246,6 +249,9 @@ impl Desk {
             }
             Report::Done { notice, job } => {
                 match &job {
+                    Job::Submit { to_shelf: false, .. } => {
+                        self.listen_submits = self.listen_submits.saturating_sub(1);
+                    }
                     Job::Resume { sid, .. } => {
                         self.resuming.remove(sid);
                     }

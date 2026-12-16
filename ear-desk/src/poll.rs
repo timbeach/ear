@@ -150,10 +150,13 @@ pub fn renders_finished(prev: &Library, cur: &Library) -> Vec<String> {
         .collect()
 }
 
-/// How long the poller sleeps between looks.
-pub fn interval(phase: Phase) -> Duration {
+/// How long the poller sleeps between looks: briefly while something moves
+/// or while a start the desk made is under way (`starting`), so the reader
+/// takes over promptly once the player has the item.
+pub fn interval(phase: Phase, starting: bool) -> Duration {
     match phase {
         Phase::Playing | Phase::Preparing => Duration::from_millis(250),
+        _ if starting => Duration::from_millis(250),
         _ => Duration::from_millis(1000),
     }
 }
@@ -266,6 +269,8 @@ struct Shared {
     world: Mutex<Arc<World>>,
     /// A listen the desk started is under way.
     listen_in_flight: AtomicBool,
+    /// Any start the desk made (a listen, a continue, a shelf item) is under way.
+    start_in_flight: AtomicBool,
     /// What the desk says about the voices; the looker holds it too.
     voices: Arc<VoicesFlags>,
     /// The desk is closing: write nothing more to the state.
@@ -308,6 +313,7 @@ impl Poller {
         let shared = Arc::new(Shared {
             world: Mutex::new(Arc::new(first)),
             listen_in_flight: AtomicBool::new(false),
+            start_in_flight: AtomicBool::new(false),
             voices,
             writes_off: AtomicBool::new(false),
             wake: Mutex::new(Wake { nudged: false, stop: false }),
@@ -333,6 +339,12 @@ impl Poller {
     /// so an active session with nothing loaded yet reads as getting ready.
     pub fn set_listen_in_flight(&self, on: bool) {
         self.shared.listen_in_flight.store(on, Ordering::Relaxed);
+    }
+
+    /// Tells the poller a start the desk made is under way (or none is), so
+    /// it looks often until the player has the item.
+    pub fn set_start_in_flight(&self, on: bool) {
+        self.shared.start_in_flight.store(on, Ordering::Relaxed);
     }
 
     /// Tells the poller the voices are being downloaded (or no longer are).
@@ -409,7 +421,7 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
             }
         }
         let prev = Arc::clone(&lock(&shared.world));
-        let deadline = looker.next_look(prev.phase);
+        let deadline = looker.next_look(prev.phase, shared.start_in_flight.load(Ordering::Relaxed));
         {
             let mut wake = lock(&shared.wake);
             while !wake.nudged && !wake.stop {
@@ -544,8 +556,8 @@ impl Looker {
 
     /// When to look next: the phase's interval, or sooner when a nudged
     /// library scan becomes allowed.
-    fn next_look(&self, phase: Phase) -> Instant {
-        let tick = Instant::now() + interval(phase);
+    fn next_look(&self, phase: Phase, starting: bool) -> Instant {
+        let tick = Instant::now() + interval(phase, starting);
         match (self.library_due, self.last_library) {
             (true, Some(at)) => tick.min(at + LIBRARY_EVERY),
             _ => tick,
@@ -1159,9 +1171,11 @@ mod tests {
 
     #[test]
     fn polls_fast_only_when_something_is_moving() {
-        assert_eq!(interval(Phase::Playing).as_millis(), 250);
-        assert_eq!(interval(Phase::Preparing).as_millis(), 250);
-        assert_eq!(interval(Phase::Paused).as_millis(), 1000);
-        assert_eq!(interval(Phase::Nothing).as_millis(), 1000);
+        assert_eq!(interval(Phase::Playing, false).as_millis(), 250);
+        assert_eq!(interval(Phase::Preparing, false).as_millis(), 250);
+        assert_eq!(interval(Phase::Paused, false).as_millis(), 1000);
+        assert_eq!(interval(Phase::Nothing, false).as_millis(), 1000);
+        // A start the desk has under way is soon something to show.
+        assert_eq!(interval(Phase::Nothing, true).as_millis(), 250);
     }
 }

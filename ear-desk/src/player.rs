@@ -220,11 +220,19 @@ fn pending(ui: &egui::Ui, id: Id, reported: f32, tol: f32) -> Option<f32> {
     Some(p.value)
 }
 
+/// The phase the player shows: getting ready from the moment the desk
+/// starts something (`starting`) until the player has it.
+pub fn shown_phase(phase: Phase, starting: bool) -> Phase {
+    if starting && phase == Phase::Nothing { Phase::Preparing } else { phase }
+}
+
 /// Draws the player into `ui`, which should be the bottom panel, and returns
-/// what the person asked for this frame.
+/// what the person asked for this frame. `starting` says the desk has a
+/// start under way that the player does not hold yet.
 pub fn show(
     ui: &mut egui::Ui,
     world: &World,
+    starting: bool,
     narrow: bool,
     t: &Tokens,
     prefs: &mut Prefs,
@@ -237,8 +245,8 @@ pub fn show(
         Pos2::new(full.left() + PAD_X, full.top() + PAD_TOP),
         Pos2::new(full.right() - PAD_X, full.bottom()),
     );
-    let phase = world.phase;
-    let doc = world.doc.as_deref().filter(|_| phase != Phase::Nothing);
+    let doc = world.doc.as_deref().filter(|_| world.phase != Phase::Nothing);
+    let phase = shown_phase(world.phase, starting);
     let current = doc.and(world.current);
 
     // Top line: count, progress bar, time left.
@@ -311,7 +319,7 @@ pub fn show(
         title_block(ui, title_rect, phase, doc, continue_title, t);
     }
 
-    transport(ui, mid, mid_gap, world, continue_title, t, prefs.motion, &mut events);
+    transport(ui, mid, mid_gap, world, phase, continue_title, t, prefs.motion, &mut events);
 
     // Right-hand group, laid out from the right edge.
     let cy = row.center().y;
@@ -444,6 +452,7 @@ fn title_block(
             display_title(&d.title),
             Some(source_label(&d.source, !d.session).to_string()),
         ),
+        _ if phase == Phase::Preparing => ("Getting ready".to_string(), None),
         _ => (
             "Nothing playing yet".to_string(),
             continue_title.map(|c| format!("Press play to continue {}", display_title(c))),
@@ -483,6 +492,7 @@ fn transport(
     mid: Rect,
     gap: f32,
     world: &World,
+    phase: Phase,
     continue_title: Option<&str>,
     t: &Tokens,
     motion: Motion,
@@ -502,7 +512,7 @@ fn transport(
     if square_button(ui, prev, "prev", live, t, "Back one paragraph (Left)", "Previous paragraph", icons::prev_para) {
         events.push(PlayerEvent::Prev);
     }
-    if play_button(ui, play, world, continue_title, t, motion) {
+    if play_button(ui, play, world, phase, continue_title, t, motion) {
         events.push(PlayerEvent::Toggle);
     }
     if square_button(ui, next, "next", live, t, "Next paragraph (Right)", "Next paragraph", icons::next_para) {
@@ -560,11 +570,11 @@ fn play_button(
     ui: &mut egui::Ui,
     rect: Rect,
     world: &World,
+    phase: Phase,
     continue_title: Option<&str>,
     t: &Tokens,
     motion: Motion,
 ) -> bool {
-    let phase = world.phase;
     let enabled = play_enabled(phase, continue_title.is_some());
     // Drawn as live from the moment an item is chosen, or while a press
     // would start one, but it only takes a press when `enabled`.
@@ -855,6 +865,15 @@ mod tests {
             texts: (0..n).map(|i| format!("p{i}")).collect::<Vec<_>>().into(),
             kinds: vec![], chars: vec![100; n], durations: vec![None; n], total_secs: total, times,
         }
+    }
+
+    #[test]
+    fn a_start_under_way_shows_as_getting_ready() {
+        assert_eq!(shown_phase(Phase::Nothing, true), Phase::Preparing);
+        assert_eq!(shown_phase(Phase::Nothing, false), Phase::Nothing);
+        // Once the player has it, the player's own phase rules.
+        assert_eq!(shown_phase(Phase::Playing, true), Phase::Playing);
+        assert_eq!(shown_phase(Phase::Ended, true), Phase::Ended);
     }
 
     #[test]
