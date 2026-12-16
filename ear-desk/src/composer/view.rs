@@ -232,16 +232,25 @@ pub(crate) fn button(ui: &mut egui::Ui, rect: Rect, id: Id, b: &Btn, t: &Tokens)
     let k = b.kind;
     let radius = CornerRadius::same(k.radius());
     let (fill, edge, ink, key_ink, key_edge) = match k {
+        // Dim words are kept to the page and the panel: on the raised fill
+        // of a hovered button, key caps take the next token up.
         Kind::Ghost => (
             hot.then_some(t.raised),
             Stroke::new(1.0, t.edge),
             if hot { t.text } else { t.text2 },
-            t.dim,
+            if hot { t.text2 } else { t.dim },
             t.line,
         ),
-        Kind::Outline => (hot.then_some(t.raised), Stroke::new(1.5, t.edge), t.text, t.dim, t.line),
-        // Hovered, its border darkens to `edge`.
-        Kind::Strip => (Some(t.raised), Stroke::new(1.0, if hot { t.edge } else { t.line }), t.text, t.dim, t.line),
+        Kind::Outline => (
+            hot.then_some(t.raised),
+            Stroke::new(1.5, t.edge),
+            t.text,
+            if hot { t.text2 } else { t.dim },
+            t.line,
+        ),
+        // Its raised fill hardly stands off the page, so its border is
+        // `edge`, and darker still when hovered.
+        Kind::Strip => (Some(t.raised), Stroke::new(1.0, if hot { t.text2 } else { t.edge }), t.text, t.text2, t.line),
         Kind::Primary => (
             Some(t.accent),
             Stroke::new(1.5, t.accent),
@@ -769,12 +778,14 @@ fn continue_card(ui: &mut egui::Ui, title: &str, meta: &str, t: &Tokens) -> bool
     let text_left = rect.left() + CARD_PAD_X + ROUND + CARD_GAP;
     let text_w = rect.right() - CARD_PAD_X - text_left;
     let title_g = one_line(ui, title, regular(CARD_TITLE_PT), t.text, text_w);
-    let meta_g = one_line(ui, meta, regular(CARD_META_PT), t.dim, text_w);
+    // Dim is kept to the page and the panel: hovered, the card is raised.
+    let meta_ink = if hot { t.text2 } else { t.dim };
+    let meta_g = one_line(ui, meta, regular(CARD_META_PT), meta_ink, text_w);
     let gap = 2.0;
     let top = (rect.center().y - (title_g.size().y + gap + meta_g.size().y) / 2.0).round();
     let painter = ui.painter();
     painter.galley(Pos2::new(text_left, top), title_g.clone(), t.text);
-    painter.galley(Pos2::new(text_left, top + title_g.size().y + gap), meta_g, t.dim);
+    painter.galley(Pos2::new(text_left, top + title_g.size().y + gap), meta_g, meta_ink);
     if resp.has_focus() {
         painter.rect_stroke(rect, radius, Stroke::new(2.0, t.accent), StrokeKind::Outside);
     }

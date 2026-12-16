@@ -324,6 +324,12 @@ mod tests {
             at_least(t.danger, t.page, 4.5, "danger on page");
             at_least(t.edge, t.page, 3.0, "edge on page");
             at_least(t.edge, t.panel, 3.0, "edge on panel");
+            // The strip's Shelf button: a raised fill on the page, which
+            // hardly shows, so its `edge` border is what marks it.
+            at_least(t.edge, t.page, 3.0, "strip Shelf border on page");
+            // Dim words take the next token up on a hovered (raised)
+            // surface: the Continue card's second line, key caps.
+            at_least(t.text2, t.raised, 4.5, "hovered dim words on raised");
         }
     }
 
