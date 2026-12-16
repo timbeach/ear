@@ -77,7 +77,8 @@ fn still_current(base: &Path, id: &str, activation: u64) -> bool {
 /// quietly as soon as the activation it started under is over (another item,
 /// a stop, or a new start of this same session), so a replaced loop neither
 /// keeps synthesising nor appends to the playlist of what replaced it.
-pub fn synth_tail(
+#[cfg(test)]
+fn synth_tail(
     base: &Path,
     mpv: &Mpv,
     engine: &mut dyn Synth,
@@ -196,7 +197,8 @@ fn after_toggle(base: &Path, mpv: &Mpv, paused: bool) -> Result<()> {
 /// The active item played to its end: forget its place and the active ids,
 /// whatever the active item is. Prefer `mark_finished_if`, which checks that
 /// the item that ended is still the active one.
-pub fn mark_finished(base: &Path) -> Result<()> {
+#[cfg(test)]
+fn mark_finished(base: &Path) -> Result<()> {
     session::update_state(base, finish_active)
 }
 
@@ -639,7 +641,8 @@ pub fn seek_to_paragraph(
             bail!("chunk audio missing — session was cleaned up");
         }
     }
-    let _ = mpv.stop();
+    // No stop first: `replace` swaps the playlist without passing through
+    // idle, which on the last paragraph would read as the item ending.
     for i in idx..m.chunks.len() {
         mpv.loadfile(&m.chunk_path(base, i), if i == idx { "replace" } else { "append" })?;
     }
@@ -978,8 +981,11 @@ mod tests {
         st.active_offset = 3;
         session::save_state(dir.path(), &st).unwrap();
         seek_to_paragraph(dir.path(), &mpv, &m, 1).unwrap();
-        let first = rx.recv().unwrap();
-        assert!(first.contains("stop"));
+        let sent: Vec<String> = rx.try_iter().collect();
+        // Straight to the new playlist: a stop first would pass through
+        // idle, which on the last paragraph reads as the item ending.
+        assert!(sent[0].contains("loadfile") && sent[0].contains("replace"), "{sent:?}");
+        assert!(!sent.iter().any(|c| c.contains("\"stop\"")), "{sent:?}");
         assert_eq!(session::load_state(dir.path()).active_offset, 1);
     }
 
@@ -1523,7 +1529,7 @@ mod tests {
         .unwrap();
         let sock = dir.path().join("mpv.sock");
         let (base, id) = (dir.path().to_path_buf(), m.id.clone());
-        fake_mpv_on(&sock, "\"stop\"", move || {
+        fake_mpv_on(&sock, "replace", move || {
             // The same session started again from the top: a new activation.
             session::update_state(&base, |st| {
                 session::activate(st, Some(id), None);
