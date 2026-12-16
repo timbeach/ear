@@ -338,9 +338,16 @@ impl Poller {
     /// Call `nudge` after it ends, so the voices are looked for at once.
     /// A look that overlapped a start or an end is not believed.
     pub fn set_setup_running(&self, on: bool) {
-        let _ = self.shared.voices.era.try_update(Ordering::SeqCst, Ordering::SeqCst, |e| {
-            (on == (e % 2 == 0)).then_some(e + 1)
-        });
+        // A compare-exchange loop rather than `fetch_update` (deprecated in
+        // newer Rust) or `try_update` (newer than the declared 1.89).
+        let era = &self.shared.voices.era;
+        let mut e = era.load(Ordering::SeqCst);
+        while on == (e % 2 == 0) {
+            match era.compare_exchange_weak(e, e + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(now) => e = now,
+            }
+        }
     }
 
     /// The engine said it has no voices: look for them again at the next
