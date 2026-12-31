@@ -107,6 +107,19 @@ pub fn step_speed(cur: f64, steps: i32) -> f64 {
     v.clamp(0.5, 3.0)
 }
 
+/// The paragraph number the count shows, from 1: the current one, or the last
+/// once the item is finished and the player holds nothing. None shows no
+/// count: nothing has been heard yet, or the item has no paragraph text.
+fn count_shown(phase: Phase, current: Option<usize>, paragraphs: usize) -> Option<usize> {
+    if paragraphs == 0 {
+        None
+    } else if phase == Phase::Ended {
+        Some(paragraphs)
+    } else {
+        current.map(|c| c + 1)
+    }
+}
+
 /// How far through the item playback is, from 0.0 to 1.0: by time for an item
 /// whose length is known, otherwise by paragraph.
 pub fn progress(doc: &ReaderDoc, current: Option<usize>, time_pos: f64) -> f32 {
@@ -259,13 +272,12 @@ pub fn show(
         COUNT_MIN_W.max(w.ceil() + 2.0)
     });
     let count_rect = Rect::from_min_size(top.min, Vec2::new(count_w, TOP_H));
-    if let (Some(d), Some(c)) = (doc, current) {
-        if !d.texts.is_empty() {
-            let text = format!("¶ {} / {}", c + 1, d.texts.len());
-            in_rect(ui, count_rect, Layout::left_to_right(Align::Center), |ui| {
-                theme::tabular(ui, &text, count_font.clone(), t.text);
-            });
-        }
+    let paragraphs = doc.map_or(0, |d| d.texts.len());
+    if let Some(n) = count_shown(phase, current, paragraphs) {
+        let text = format!("¶ {n} / {paragraphs}");
+        in_rect(ui, count_rect, Layout::left_to_right(Align::Center), |ui| {
+            theme::tabular(ui, &text, count_font.clone(), t.text);
+        });
     }
     let left_text = match phase {
         Phase::Nothing => String::new(),
@@ -873,6 +885,15 @@ mod tests {
         // Once the player has it, the player's own phase rules.
         assert_eq!(shown_phase(Phase::Playing, true), Phase::Playing);
         assert_eq!(shown_phase(Phase::Ended, true), Phase::Ended);
+    }
+
+    #[test]
+    fn a_finished_item_counts_all_its_paragraphs() {
+        assert_eq!(count_shown(Phase::Playing, Some(4), 9), Some(5));
+        assert_eq!(count_shown(Phase::Preparing, None, 9), None, "not started yet");
+        assert_eq!(count_shown(Phase::Ended, None, 9), Some(9));
+        assert_eq!(count_shown(Phase::Ended, None, 0), None, "no paragraph text");
+        assert_eq!(count_shown(Phase::Playing, Some(0), 0), None, "no paragraph text");
     }
 
     #[test]
