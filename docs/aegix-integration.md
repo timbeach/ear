@@ -23,7 +23,7 @@ speaking. MOD+Shift+e pauses/resumes.
 
 ## ear (the desk GUI)
 
-Launch from dmenu (`ear`) — no .desktop file needed on Aegix. If you
+Launch from dmenu (`ear`); no .desktop file is needed on Aegix. If you
 want it floating or on a fixed tag, add a dwm rule for class "ear".
 
 ## dwmblocks
