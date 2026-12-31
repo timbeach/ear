@@ -1,32 +1,58 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
-/// Duration of a PCM wav from its RIFF chunks (we author these files, but
-/// walk chunks properly so soundfile/piper extras like LIST don't break us).
-pub fn wav_duration_secs(path: &Path) -> Result<f64> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+/// Where a wav's audio is and how it is stored.
+pub(crate) struct Layout {
+    /// 1 is plain PCM.
+    pub format: u16,
+    pub channels: u16,
+    pub rate: u32,
+    byte_rate: u32,
+    pub bits: u16,
+    /// The audio's place in the file, no further than the file goes.
+    pub data: std::ops::Range<usize>,
+    /// The audio's length as the header states it.
+    data_len: u32,
+}
+
+/// Reads a wav's RIFF chunks (we author these files, but walk the chunks
+/// properly so soundfile/piper extras like LIST don't break us).
+pub(crate) fn layout(bytes: &[u8]) -> Result<Layout> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        bail!("not a wav: {}", path.display());
+        bail!("not a wav");
     }
+    let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
     let mut i = 12usize;
-    let mut byte_rate: Option<u32> = None;
-    let mut data_len: Option<u32> = None;
+    let mut fmt = None;
+    let mut data = None;
     while i + 8 <= bytes.len() {
-        let id = &bytes[i..i + 4];
-        let sz = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
-        match id {
-            b"fmt " if i + 20 <= bytes.len() => {
-                byte_rate = Some(u32::from_le_bytes(bytes[i + 16..i + 20].try_into().unwrap()));
+        let sz = u32_at(i + 4);
+        match &bytes[i..i + 4] {
+            b"fmt " if i + 24 <= bytes.len() => {
+                fmt = Some((u16_at(i + 8), u16_at(i + 10), u32_at(i + 12), u32_at(i + 16), u16_at(i + 22)));
             }
-            b"data" => data_len = Some(sz as u32),
+            b"data" => data = Some((i + 8..(i + 8 + sz as usize).min(bytes.len()), sz)),
             _ => {}
         }
-        i += 8 + sz + (sz & 1); // chunks are word-aligned
+        i += 8 + sz as usize + (sz as usize & 1); // chunks are word-aligned
     }
-    match (byte_rate, data_len) {
-        (Some(br), Some(dl)) if br > 0 => Ok(dl as f64 / br as f64),
-        _ => bail!("missing fmt/data chunk in {}", path.display()),
+    match (fmt, data) {
+        (Some((format, channels, rate, byte_rate, bits)), Some((data, data_len))) => {
+            Ok(Layout { format, channels, rate, byte_rate, bits, data, data_len })
+        }
+        _ => bail!("missing fmt/data chunk"),
     }
+}
+
+/// Duration of a PCM wav.
+pub fn wav_duration_secs(path: &Path) -> Result<f64> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let w = layout(&bytes).with_context(|| format!("reading {}", path.display()))?;
+    if w.byte_rate == 0 {
+        bail!("missing fmt/data chunk in {}", path.display());
+    }
+    Ok(w.data_len as f64 / w.byte_rate as f64)
 }
 
 #[cfg(test)]

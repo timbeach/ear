@@ -4,6 +4,7 @@ pub mod config;
 pub mod doctor;
 pub mod engine;
 pub mod ingest;
+pub mod level;
 pub mod mpv;
 pub mod play;
 pub mod session;

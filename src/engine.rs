@@ -1,4 +1,5 @@
 use crate::config::{self, Config};
+use crate::level;
 use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,42 @@ pub fn pick_tier(total_chars: usize, threshold: usize, force: Option<Tier>) -> T
 pub trait Synth {
     fn name(&self) -> &'static str;
     fn voice(&self) -> &str;
+    /// Speaks `text` into `out_wav`, at the engine's own level. Chunks of a
+    /// session go through `synth_into_place`, which brings them to the
+    /// standard one.
     fn synth_chunk(&mut self, text: &str, out_wav: &Path) -> Result<()>;
+    /// The decibels that bring its speech to the level asked for.
+    fn gain_db(&self) -> f64 {
+        0.0
+    }
+}
+
+/// Synthesise `text` into a file in the session's `.partial` folder, bring it
+/// to the standard level, and move it to `wav` only once all of that is done,
+/// so a chunk cut short by a kill never sits at `wav` looking finished. Every
+/// chunk anyone hears is made here, for the player and for the shelf alike.
+///
+/// The temporary file keeps its `.wav` name because the kokoro helper picks
+/// the audio format from the extension; being in a subfolder is what keeps it
+/// from counting as a chunk. Its name is this call's own, so a loop that was
+/// replaced and the one that replaced it never write into one file.
+pub fn synth_into_place(engine: &mut dyn Synth, text: &str, wav: &Path) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (Some(dir), Some(name)) = (wav.parent(), wav.file_name().and_then(|n| n.to_str())) else {
+        bail!("bad chunk path {}", wav.display());
+    };
+    let partial_dir = dir.join(".partial");
+    std::fs::create_dir_all(&partial_dir)?;
+    let partial = partial_dir.join(format!("{}-{}-{name}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let made = engine
+        .synth_chunk(text, &partial)
+        .and_then(|()| level::level_wav(&partial, engine.gain_db()));
+    if let Err(e) = made {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    std::fs::rename(&partial, wav).with_context(|| format!("moving {}", partial.display()))
 }
 
 /// pipx installs the binary as `piper`; the AUR piper-tts-bin package
@@ -102,6 +138,8 @@ pub fn voice_for<'a>(wanted: Tier, effective: Tier, voice: Option<&'a str>) -> O
 pub struct Piper {
     pub model: PathBuf,
     pub voice_name: String,
+    /// See `Synth::gain_db`.
+    pub gain_db: f64,
 }
 
 pub fn piper_engine(cfg: &Config, voice_override: Option<&str>) -> Piper {
@@ -109,6 +147,7 @@ pub fn piper_engine(cfg: &Config, voice_override: Option<&str>) -> Piper {
     Piper {
         model: config::data_dir().join("piper").join(format!("{voice}.onnx")),
         voice_name: voice,
+        gain_db: level::PIPER_GAIN_DB + cfg.speech_gain_db,
     }
 }
 
@@ -118,6 +157,9 @@ impl Synth for Piper {
     }
     fn voice(&self) -> &str {
         &self.voice_name
+    }
+    fn gain_db(&self) -> f64 {
+        self.gain_db
     }
     fn synth_chunk(&mut self, text: &str, out_wav: &Path) -> Result<()> {
         let mut child = Command::new(piper_program())
@@ -214,6 +256,8 @@ pub struct Kokoro {
     pub helper: PathBuf,
     pub model_dir: PathBuf,
     pub voice_name: String,
+    /// See `Synth::gain_db`.
+    pub gain_db: f64,
     child: Option<std::process::Child>,
     child_in: Option<std::process::ChildStdin>,
     child_out: Option<std::io::BufReader<std::process::ChildStdout>>,
@@ -226,6 +270,7 @@ pub fn kokoro_engine(cfg: &Config, voice_override: Option<&str>) -> Kokoro {
         helper: base.join("ear-kokoro.py"),
         model_dir: base.join("models"),
         voice_name: voice_override.unwrap_or(&cfg.kokoro_voice).to_string(),
+        gain_db: level::KOKORO_GAIN_DB + cfg.speech_gain_db,
         child: None,
         child_in: None,
         child_out: None,
@@ -240,6 +285,7 @@ impl Kokoro {
             helper,
             model_dir,
             voice_name: voice.into(),
+            gain_db: 0.0,
             child: None,
             child_in: None,
             child_out: None,
@@ -291,6 +337,9 @@ impl Synth for Kokoro {
     }
     fn voice(&self) -> &str {
         &self.voice_name
+    }
+    fn gain_db(&self) -> f64 {
+        self.gain_db
     }
     fn synth_chunk(&mut self, text: &str, out_wav: &Path) -> Result<()> {
         use std::io::BufRead;
@@ -394,6 +443,38 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         assert_eq!(&bytes[..4], b"RIFF");
         assert!(bytes.len() > 44);
+    }
+
+    /// Speaks a steady tone, a tenth of full scale.
+    struct Tone(f64);
+    impl Synth for Tone {
+        fn name(&self) -> &'static str { "tone" }
+        fn voice(&self) -> &str { "v" }
+        fn gain_db(&self) -> f64 { self.0 }
+        fn synth_chunk(&mut self, _t: &str, out: &Path) -> Result<()> {
+            write_silence_wav(out, 0.1)?;
+            let mut b = std::fs::read(out)?;
+            b[44..].chunks_exact_mut(2).for_each(|s| s.copy_from_slice(&3277i16.to_le_bytes()));
+            Ok(std::fs::write(out, b)?)
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_at_the_standard_level_before_it_is_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("chunk-0000.wav");
+        synth_into_place(&mut Tone(6.0), "hello", &p).unwrap();
+        let b = std::fs::read(&p).unwrap();
+        assert_eq!(i16::from_le_bytes([b[2000], b[2001]]), 6538, "3277 raised by 6 dB");
+        assert_eq!(std::fs::read_dir(dir.path().join(".partial")).unwrap().count(), 0, "nothing left behind");
+    }
+
+    #[test]
+    fn the_configured_gain_is_added_to_each_engines_own() {
+        let cfg = Config { speech_gain_db: -3.0, ..Config::default() };
+        assert_eq!(kokoro_engine(&cfg, None).gain_db(), level::KOKORO_GAIN_DB - 3.0);
+        assert_eq!(piper_engine(&cfg, None).gain_db(), level::PIPER_GAIN_DB - 3.0);
+        assert_eq!(kokoro_engine(&Config::default(), None).gain_db(), level::KOKORO_GAIN_DB);
     }
 
     #[test]

@@ -165,17 +165,20 @@ pub fn build_sidecar(base: &Path, m: &session::Manifest) -> Result<serde_json::V
     }))
 }
 
+/// Synthesise the chunks `which` of `m`.
+fn render_chunks(base: &Path, m: &session::Manifest, which: &[usize], eng: &mut dyn Synth) -> Result<()> {
+    for &i in which {
+        engine::synth_into_place(eng, &m.chunks[i], &m.chunk_path(base, i))?;
+    }
+    Ok(())
+}
+
 pub fn render_shelf(base: &Path, id: &str, slug: &str, cfg: &Config) -> Result<()> {
     let m = session::load_manifest(base, id)?;
     let missing: Vec<usize> =
         (0..m.chunks.len()).filter(|i| !m.chunk_path(base, *i).exists()).collect();
     if !missing.is_empty() {
-        let render = |eng: &mut dyn Synth| -> Result<()> {
-            for i in &missing {
-                eng.synth_chunk(&m.chunks[*i], &m.chunk_path(base, *i))?;
-            }
-            Ok(())
-        };
+        let render = |eng: &mut dyn Synth| render_chunks(base, &m, &missing, eng);
         let mut kokoro = engine::kokoro_engine(cfg, Some(&m.voice));
         if let Err(e) = render(&mut kokoro) {
             eprintln!("ear-cli: kokoro failed ({e}); shelf-rendering with piper");
@@ -631,6 +634,31 @@ mod tests {
         assert!((paras[1]["start"].as_f64().unwrap() - 0.5).abs() < 0.02);
         assert!((sc["duration"].as_f64().unwrap() - 1.5).abs() < 0.05);
         assert_eq!(paras[2]["text"], "three");
+    }
+
+    /// Speaks at a constant 1000 and asks for 6 dB on top.
+    struct Steady;
+    impl Synth for Steady {
+        fn name(&self) -> &'static str { "steady" }
+        fn voice(&self) -> &str { "v" }
+        fn gain_db(&self) -> f64 { 6.0 }
+        fn synth_chunk(&mut self, _t: &str, out: &Path) -> Result<()> {
+            crate::engine::write_silence_wav(out, 0.05)?;
+            let mut b = std::fs::read(out)?;
+            b[44..].chunks_exact_mut(2).for_each(|s| s.copy_from_slice(&1000i16.to_le_bytes()));
+            Ok(std::fs::write(out, b)?)
+        }
+    }
+
+    #[test]
+    fn a_shelf_render_brings_its_speech_to_the_standard_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = session::new_session(base, "T", "s", "kokoro", "v", &["a".into(), "b".into()]).unwrap();
+        render_chunks(base, &m, &[1], &mut Steady).unwrap();
+        assert!(!m.chunk_path(base, 0).exists(), "only what was missing");
+        let b = std::fs::read(m.chunk_path(base, 1)).unwrap();
+        assert_eq!(i16::from_le_bytes([b[500], b[501]]), 1995);
     }
 
     #[test]

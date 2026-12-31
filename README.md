@@ -74,6 +74,7 @@ piper_voice = "en_GB-alan-medium"
 kokoro_voice = "bm_lewis"
 default_speed = 1.0
 max_sessions = 20
+speech_gain_db = 0.0   # added to the standard speech level (-16 LUFS); above 0 is louder
 ```
 
 See `docs/aegix-integration.md` for dwm keybindings and a dwmblocks block.

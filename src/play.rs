@@ -109,7 +109,7 @@ fn synth_tail_bound(
         }
         let wav = m.chunk_path(base, i);
         if !wav.exists() {
-            synth_into_place(engine, &m.chunks[i], &wav)?;
+            engine::synth_into_place(engine, &m.chunks[i], &wav)?;
         }
         // Durations are a convenience for time-left; never stop speaking over them.
         if let Ok(secs) = crate::wav::wav_duration_secs(&wav) {
@@ -122,26 +122,6 @@ fn synth_tail_bound(
         mpv.loadfile(&wav, mode)?;
         loaded();
     }
-    Ok(())
-}
-
-/// Synthesise `text` into a file in the session's `.partial` folder and move
-/// it to `wav` only once the engine succeeds, so a chunk cut short by a kill
-/// never sits at `wav` looking finished. The temporary file keeps its `.wav`
-/// name because the kokoro helper picks the audio format from the extension;
-/// being in a subfolder is what keeps it from counting as a chunk.
-fn synth_into_place(engine: &mut dyn Synth, text: &str, wav: &Path) -> Result<()> {
-    let (Some(dir), Some(name)) = (wav.parent(), wav.file_name()) else {
-        bail!("bad chunk path {}", wav.display());
-    };
-    let partial_dir = dir.join(".partial");
-    std::fs::create_dir_all(&partial_dir)?;
-    let partial = partial_dir.join(name);
-    if let Err(e) = engine.synth_chunk(text, &partial) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(e);
-    }
-    std::fs::rename(&partial, wav)?;
     Ok(())
 }
 

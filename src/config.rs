@@ -10,6 +10,8 @@ pub struct Config {
     pub kokoro_voice: String,
     pub default_speed: f64,
     pub max_sessions: usize,
+    /// Decibels added to the standard speech level: above 0 is louder.
+    pub speech_gain_db: f64,
     /// rsync destination for `ear-cli ship` (e.g. "vultr:/var/www/ear-shelf")
     pub ship_remote: String,
     /// public base URL the shipped shelf is served from
@@ -28,6 +30,7 @@ impl Default for Config {
             kokoro_voice: "bm_lewis".into(),
             default_speed: 1.0,
             max_sessions: 20,
+            speech_gain_db: 0.0,
             ship_remote: String::new(),
             ship_url: String::new(),
             ship_auth: String::new(),
@@ -78,6 +81,7 @@ mod tests {
         assert_eq!(c.piper_voice, "en_GB-alan-medium");
         assert_eq!(c.kokoro_voice, "bm_lewis");
         assert_eq!(c.max_sessions, 20);
+        assert_eq!(c.speech_gain_db, 0.0);
     }
 
     #[test]
