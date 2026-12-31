@@ -96,6 +96,53 @@ mod tests {
         assert!((d - 0.5).abs() < 0.01, "got {d}");
     }
 
+    /// A 0.1 s wav at 22050 Hz with every sample `v`.
+    fn steady(v: i16) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.wav");
+        write_silence_wav(&p, 0.1).unwrap();
+        let mut b = std::fs::read(&p).unwrap();
+        b[44..].chunks_exact_mut(2).for_each(|s| s.copy_from_slice(&v.to_le_bytes()));
+        b
+    }
+
+    /// `wav` with a LIST chunk of 5 bytes and its padding before the audio.
+    fn with_list_chunk(wav: &[u8]) -> Vec<u8> {
+        let mut b = wav[..36].to_vec();
+        b.extend_from_slice(b"LIST\x05\0\0\0hello\0");
+        b.extend_from_slice(&wav[36..]);
+        let riff = (b.len() - 8) as u32;
+        b[4..8].copy_from_slice(&riff.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn join_refuses_pieces_in_another_format() {
+        let one = steady(1);
+        // Where the header keeps the channels, the rate and the bits.
+        for (at, value) in [(22, 2u8), (24, 0), (34, 8)] {
+            let mut other = one.clone();
+            other[at] = value;
+            let e = join(&one, &[Some(one.clone()), Some(other)], 0.4).unwrap_err();
+            assert!(e.to_string().contains("different formats"), "{e}");
+        }
+    }
+
+    #[test]
+    fn join_keeps_an_extra_header_chunk_out_of_the_audio() {
+        let (plain, listed) = (steady(1), with_list_chunk(&steady(2)));
+        // As the sample whose header is used, and as one of the pieces.
+        for sample in [&plain, &listed] {
+            let out = join(sample, &[Some(listed.clone()), None, Some(plain.clone())], 0.1).unwrap();
+            assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize, out.len() - 8);
+            let w = layout(&out).unwrap();
+            assert_eq!(w.data_len as usize, w.data.len());
+            assert_eq!(w.data.end, out.len());
+            let audio: Vec<i16> = out[w.data].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
+            assert_eq!(audio, [vec![2; 2205], vec![0; 2205], vec![1; 2205]].concat());
+        }
+    }
+
     #[test]
     fn rejects_non_wav() {
         let dir = tempfile::tempdir().unwrap();

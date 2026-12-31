@@ -94,7 +94,9 @@ const LONG_WORD_CHARS: usize = 40;
 ///
 /// First the voice has to speak a word it surely can. If that fails too, the
 /// voice is at fault and not the text, and the error stands: a broken voice
-/// must not turn a whole item into silence. Any other error stands as well.
+/// must not turn a whole item into silence. For the same reason it is asked
+/// once more at the end if any piece was left silent, in case it broke
+/// between the pieces. Any other error stands as well.
 fn speak_what_it_can(engine: &mut dyn Synth, text: &str, out: &Path) -> Result<()> {
     let Err(e) = engine.synth_chunk(text, out) else { return Ok(()) };
     if !e.is::<CannotSpeak>() || engine.synth_chunk(KNOWN_GOOD, out).is_err() {
@@ -105,6 +107,9 @@ fn speak_what_it_can(engine: &mut dyn Synth, text: &str, out: &Path) -> Result<(
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut pieces = Vec::new();
     speak_pieces(engine, &words, out, &mut pieces)?;
+    if pieces.iter().any(Option::is_none) {
+        engine.synth_chunk(KNOWN_GOOD, out)?;
+    }
     pieces.dedup_by(|a, b| a.is_none() && b.is_none());
     let joined = wav::join(&sample, &pieces, SILENCE_SECS)?;
     std::fs::write(out, joined).with_context(|| format!("writing {}", out.display()))
@@ -112,7 +117,9 @@ fn speak_what_it_can(engine: &mut dyn Synth, text: &str, out: &Path) -> Result<(
 
 /// Speak `words` as one piece, or split them and try each part. Each piece is
 /// a whole wav, or `None` where the voice could not speak. `out` is where the
-/// engine writes each in turn.
+/// engine writes each in turn. Words without a letter or digit among them are
+/// not split: the parts of a row of symbols are no easier to speak, and each
+/// try can cost the start of a process.
 fn speak_pieces(engine: &mut dyn Synth, words: &[&str], out: &Path, pieces: &mut Vec<Option<Vec<u8>>>) -> Result<()> {
     if words.is_empty() {
         return Ok(());
@@ -122,7 +129,7 @@ fn speak_pieces(engine: &mut dyn Synth, words: &[&str], out: &Path, pieces: &mut
     match engine.synth_chunk(&words.join(" "), out) {
         Ok(()) => pieces.push(Some(std::fs::read(out)?)),
         Err(e) if !e.is::<CannotSpeak>() => return Err(e),
-        Err(_) if words.len() == 1 => pieces.push(None),
+        Err(_) if words.len() == 1 || !words.iter().any(|w| w.contains(char::is_alphanumeric)) => pieces.push(None),
         Err(_) => {
             for part in split_words(words) {
                 speak_pieces(engine, part, out, pieces)?;
@@ -650,7 +657,7 @@ mod tests {
         let token = "f".repeat(60);
         let mut eng = Picky { budget: 50, refuses: "\0", spoke: vec![] };
         synth_into_place(&mut eng, &format!("the key it used was {token} and nobody knew it"), &p).unwrap();
-        assert_eq!(eng.spoke[1..], ["the key it used was", "and nobody knew it"]);
+        assert_eq!(eng.spoke[1..], ["the key it used was", "and nobody knew it", KNOWN_GOOD]);
         assert_runs(&p, &[(1995, 0.05), (0, 0.4), (1995, 0.05)]);
     }
 
@@ -672,6 +679,44 @@ mod tests {
         assert_eq!(e.to_string(), "index 510 is out of bounds");
         assert!(!p.exists());
         assert_eq!(std::fs::read_dir(dir.path().join(".partial")).unwrap().count(), 0);
+    }
+
+    /// Counts its calls, and those for the known word. Only the known word
+    /// can be spoken, and only the first `hellos` times.
+    struct OnlyHello { calls: usize, asked: usize, hellos: usize }
+    impl Synth for OnlyHello {
+        fn name(&self) -> &'static str { "piper" }
+        fn voice(&self) -> &str { "v" }
+        fn synth_chunk(&mut self, t: &str, out: &Path) -> Result<()> {
+            self.calls += 1;
+            if t == KNOWN_GOOD {
+                self.asked += 1;
+                if self.asked <= self.hellos {
+                    return write_silence_wav(out, 0.05);
+                }
+            }
+            Err(CannotSpeak("no".into()).into())
+        }
+    }
+
+    #[test]
+    fn text_with_no_letters_or_digits_is_not_tried_symbol_by_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("chunk-0000.wav");
+        let mut eng = OnlyHello { calls: 0, asked: 0, hellos: 9 };
+        synth_into_place(&mut eng, &["*"; 250].join(" "), &p).unwrap();
+        assert!(eng.calls <= 4, "{} calls", eng.calls);
+        assert_runs(&p, &[(0, 0.4)]);
+    }
+
+    #[test]
+    fn a_voice_that_fails_after_its_check_is_an_error_and_not_a_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("chunk-0000.wav");
+        let mut eng = OnlyHello { calls: 0, asked: 0, hellos: 1 };
+        assert!(synth_into_place(&mut eng, "one two three four", &p).is_err());
+        assert!(!p.exists(), "no silence was saved");
+        assert_eq!(eng.asked, 2, "one check before the pieces and one after");
     }
 
     /// Cannot speak the first text, and is gone by the third.
