@@ -44,6 +44,22 @@ SBX_ENV=(
 # Run a command in the foreground with the sandbox environment.
 sbx() { env "${SBX_ENV[@]}" "$@"; }
 
+# The voices in the sandbox's data folder can be links into the real one.
+voice_links() {
+  local f
+  for f in kokoro piper; do
+    [ ! -L "$SB/data/ear/$f" ] || echo "$SB/data/ear/$f"
+  done
+}
+
+# Remove those links: the link itself, never its target (no trailing slash, no -r).
+drop_voice_links() {
+  local l
+  while IFS= read -r l; do
+    [ -z "$l" ] || rm -- "$l"
+  done < <(voice_links)
+}
+
 # Start time (clock ticks since boot, field 22 of /proc/PID/stat) of a pid.
 # Empty if the pid does not exist. Strips "pid (comm) " first, since comm may hold spaces.
 starttime() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -d" " -f20 || true; }
@@ -102,6 +118,9 @@ cmd_start() {
     fi
   fi
   mkdir -p "$SB/data/ear" "$SB/run/ear" "$SB/config" "$SB/shots"
+  # Voice links left by an earlier start go first (only the link is removed,
+  # never what it points to); a start that wants them makes them again below.
+  drop_voice_links
   chmod 700 "$SB/run"
 
   if [ "$empty" = 0 ]; then
@@ -143,7 +162,14 @@ for r in json.load(open(sys.argv[1])).get("resume", []):
     done
     if [ "$voices" = 1 ]; then
       for f in kokoro piper; do
-        [ -e "$REAL_DATA/$f" ] && ln -sfn "$REAL_DATA/$f" "$SB/data/ear/$f"
+        [ -e "$REAL_DATA/$f" ] || continue
+        # A real folder here is the sandbox's own (an --empty setup made it):
+        # keep it. A link would land inside it.
+        if [ -e "$SB/data/ear/$f" ]; then
+          echo "desk-sandbox: keeping the sandbox's own $f folder (start --empty clears it)" >&2
+        else
+          ln -s "$REAL_DATA/$f" "$SB/data/ear/$f"
+        fi
       done
     fi
   fi
@@ -258,6 +284,15 @@ focus_desk() {
 }
 
 cmd_cli() {
+  # setup writes into the voice folders. Any argument counts, since options
+  # may come before the subcommand.
+  local a links
+  links="$(voice_links)"
+  for a in "$@"; do
+    if [ "$a" = setup ] && [ -n "$links" ]; then
+      die "refusing setup: it would write into the real voices through" $links "(use start --empty, then setup)"
+    fi
+  done
   # A cargo test since start may have left a test build here, which cannot
   # play; a normal build puts the real one back (a no-op when fresh).
   (cd "$ROOT" && cargo build --quiet --workspace)
