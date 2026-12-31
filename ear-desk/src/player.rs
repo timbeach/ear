@@ -177,8 +177,12 @@ pub fn neighbour_start(times: &[(f64, f64)], current: Option<usize>, dir: i32) -
 }
 
 /// About how long is left at the current speed, in words; empty with no
-/// current paragraph.
+/// current paragraph. An item with no paragraph text goes by its length.
 pub fn time_left(doc: &ReaderDoc, current: Option<usize>, snap: &Snapshot) -> String {
+    if let (true, Some(total)) = (doc.texts.is_empty(), doc.total_secs) {
+        let speed = if snap.speed > 0.0 { snap.speed } else { 1.0 };
+        return ear::timeleft::label((total - snap.time_pos).max(0.0) / speed);
+    }
     let Some(c) = current else { return String::new() };
     let pos = if doc.session {
         snap.time_pos
@@ -991,6 +995,15 @@ mod tests {
         d.times = vec![(0.0, 600.0), (600.0, 1200.0), (1200.0, 1800.0)];
         d.durations = vec![Some(600.0); 3];
         assert_eq!(time_left(&d, Some(1), &snap_at(900.0)), "about 15 min left");
+    }
+
+    #[test]
+    fn time_left_without_paragraph_text_comes_from_the_length() {
+        let mut fast = snap_at(300.0);
+        fast.speed = 2.0;
+        assert_eq!(time_left(&doc(0, Some(1500.0)), None, &snap_at(300.0)), "about 20 min left");
+        assert_eq!(time_left(&doc(0, Some(1500.0)), None, &fast), "about 10 min left");
+        assert_eq!(time_left(&doc(0, None), None, &fast), "", "length unknown");
     }
 
     #[test]
