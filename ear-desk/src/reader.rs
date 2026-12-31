@@ -935,6 +935,16 @@ fn end_line(title: &str, paragraphs: usize, total_secs: Option<f64>) -> String {
     }
 }
 
+/// What is up next, as its title and what follows it: ", 6 h 20 min left". A
+/// title that ends in a comma or the like loses it, so there is only one.
+fn next_parts(title: &str, meta: &str) -> (String, String) {
+    if meta.is_empty() {
+        (title.to_string(), String::new())
+    } else {
+        (notice_title(title), format!(", {meta}"))
+    }
+}
+
 /// The end card's contents: "The end.", what was heard, Listen again, Save
 /// to shelf for a session, and what is up next. Returns what was pressed.
 #[allow(clippy::too_many_arguments)]
@@ -1012,10 +1022,9 @@ pub fn end_card(
         let font = FontId::proportional(END_NEXT_PT);
         let mut job = LayoutJob::default();
         job.append("Up next: ", 0.0, TextFormat::simple(font.clone(), t.text2));
-        job.append(&row.title, 0.0, TextFormat::simple(font.clone(), t.text));
-        if !row.meta.is_empty() {
-            job.append(&format!(", {}", row.meta), 0.0, TextFormat::simple(font, t.text2));
-        }
+        let (title, meta) = next_parts(&row.title, &row.meta);
+        job.append(&title, 0.0, TextFormat::simple(font.clone(), t.text));
+        job.append(&meta, 0.0, TextFormat::simple(font, t.text2));
         job.wrap.max_width = (w - gw - 14.0).max(80.0);
         let g = ui.painter().layout_job(job);
         let h = g.size().y.max(END_GHOST_H);
@@ -1309,6 +1318,13 @@ mod tests {
         assert_eq!(total_secs(&d), None, "not every length known yet");
         d.durations = vec![Some(30.0), Some(40.0)];
         assert_eq!(total_secs(&d), Some(70.0));
+    }
+
+    #[test]
+    fn what_is_up_next_joins_title_and_place_with_one_comma() {
+        assert_eq!(next_parts("Agents’ behavior,", "¶ 9 of 711"), ("Agents’ behavior".to_string(), ", ¶ 9 of 711".to_string()));
+        assert_eq!(next_parts("What now?", "24 min"), ("What now?".to_string(), ", 24 min".to_string()));
+        assert_eq!(next_parts("Notes", ""), ("Notes".to_string(), String::new()));
     }
 
     #[test]
