@@ -60,6 +60,25 @@ drop_voice_links() {
   done < <(voice_links)
 }
 
+# --no-voices means none: voice folders the sandbox made for itself (an
+# --empty setup) are renamed out of the way, within its own data folder.
+# `start --empty` clears them.
+set_voices_aside() {
+  local f n d="$SB/data/ear"
+  case "$d" in
+    "$ROOT/target/desk-sandbox/"*) ;;
+    *) die "refusing to move voices in $d: not under $ROOT/target/desk-sandbox/" ;;
+  esac
+  [ ! -L "$SB" ] && [ ! -L "$SB/data" ] && [ ! -L "$d" ] || die "refusing to move voices in $d: it is reached through a link"
+  for f in kokoro piper; do
+    [ -e "$d/$f" ] && [ ! -L "$d/$f" ] || continue
+    n=1
+    while [ -e "$d/$f.aside-$n" ] || [ -L "$d/$f.aside-$n" ]; do n=$((n + 1)); done
+    mv -T -- "$d/$f" "$d/$f.aside-$n"
+    echo "desk-sandbox: set the sandbox's own $f folder aside as $f.aside-$n" >&2
+  done
+}
+
 # Start time (clock ticks since boot, field 22 of /proc/PID/stat) of a pid.
 # Empty if the pid does not exist. Strips "pid (comm) " first, since comm may hold spaces.
 starttime() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -d" " -f20 || true; }
@@ -121,6 +140,7 @@ cmd_start() {
   # Voice links left by an earlier start go first (only the link is removed,
   # never what it points to); a start that wants them makes them again below.
   drop_voice_links
+  [ "$voices" = 1 ] || set_voices_aside
   chmod 700 "$SB/run"
 
   if [ "$empty" = 0 ]; then
