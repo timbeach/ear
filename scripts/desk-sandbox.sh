@@ -329,7 +329,10 @@ case "$cmd" in
     need_running; [ $# -eq 1 ] || die "shot NAME"
     [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad shot name"
     mkdir -p "$SB/shots"
-    sbx maim "$SB/shots/$1.png"
+    # The desk's own window, not the root: Xvfb 26 calls its monitor 1280x1024
+    # whatever the screen size, and maim leaves the root blank beyond it.
+    win="$(desk_window || true)"
+    if [ -n "$win" ]; then sbx maim -i "$win" "$SB/shots/$1.png"; else sbx maim "$SB/shots/$1.png"; fi
     echo "$SB/shots/$1.png" ;;
   click)
     need_running; [ $# -eq 2 ] || die "click X Y"
