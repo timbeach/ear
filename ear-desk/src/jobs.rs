@@ -197,6 +197,14 @@ impl Desk {
     /// read on a background thread, so an empty one can be told apart.
     pub(crate) fn paste_button(&mut self) {
         if self.wayland {
+            // Pressed from the keyboard the button still has the focus when
+            // the paste arrives, and a paste goes to whatever has it: with
+            // nothing focused the desk takes it and puts it in the box.
+            self.ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
             self.composer.focus_box();
             self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             self.ctx.request_repaint();

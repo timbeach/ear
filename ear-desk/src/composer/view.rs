@@ -87,7 +87,8 @@ const SHEET_TEXT_MIN: f32 = 44.0;
 /// The sheet leaves this much of the main area showing, side to side.
 const SHEET_MARGIN: f32 = 32.0;
 const SHEET_PAD: i8 = 18;
-const SHEET_PAD_BOTTOM: i8 = 16;
+/// With `RING_ROOM` above it, 16 points below the buttons.
+const SHEET_PAD_BOTTOM: i8 = 11;
 const SHEET_RADIUS: u8 = 14;
 const SHEET_TITLE_PT: f32 = 19.0;
 const HEAD_H: f32 = 36.0;
@@ -97,6 +98,9 @@ const SHEET_RISE: f32 = 10.0;
 
 /// Space between a focused button and its focus ring.
 const FOCUS_GAP: f32 = 3.0;
+/// Room under the sheet's buttons for a focus ring (its gap and its line),
+/// inside the scrolled body, which cuts off what is drawn past its edge.
+const RING_ROOM: f32 = FOCUS_GAP + 2.0;
 
 /// How strongly a disabled button is drawn.
 const DISABLED: f32 = 0.38;
@@ -862,7 +866,9 @@ pub fn show_sheet(
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                                     ui.set_width(inner_w);
-                                    body(ui, c, fit.text_h, "Audio keeps playing.", voices_ok, t)
+                                    let ev = body(ui, c, fit.text_h, "Audio keeps playing.", voices_ok, t);
+                                    ui.add_space(RING_ROOM);
+                                    ev
                                 })
                                 .inner;
                             if let Some(e) = body_ev {
@@ -895,7 +901,7 @@ struct SheetFit {
 fn sheet_fixed_h() -> f32 {
     let box_chrome = 2.0 * BOX_PAD + FOOT_TOP + GHOST_H + FOOT_BOTTOM;
     let actions = ACTIONS_TOP + HINT_ROW + 8.0 + BTN_H;
-    sheet_chrome_h() + box_chrome + actions
+    sheet_chrome_h() + box_chrome + actions + RING_ROOM
 }
 
 /// The sheet's padding and heading: what does not scroll.
