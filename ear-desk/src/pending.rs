@@ -85,7 +85,7 @@ pub fn trash(base: &Path, slug: &str) -> anyhow::Result<Pending> {
 
 /// Takes a session's saved place out of Continue.
 pub fn forget(base: &Path, point: ResumePoint) -> anyhow::Result<Pending> {
-    ear::play::clear_resume(base, &point.session)?;
+    ear::continued::remove(base, &ear::continued::Item::Session(point.session.clone()), None)?;
     Ok(Pending::Session { point })
 }
 

@@ -95,27 +95,44 @@ fn spawn_render_worker(base: &Path, id: &str, slug: &str) -> Result<()> {
 }
 
 pub fn add(base: &Path, ings: Vec<Ingested>, cfg: &Config) -> Result<()> {
+    need_an_engine(base)?;
+    for ing in ings {
+        queue(base, &ing, cfg, &|id, slug| spawn_render_worker(base, id, slug))?;
+    }
+    Ok(())
+}
+
+fn need_an_engine(base: &Path) -> Result<()> {
     if !engine::engine_available(base) {
         bail!("no TTS engine available, run: ear-cli setup (and install piper)");
     }
-    std::fs::create_dir_all(shelf_dir(base))?;
-    for ing in ings {
-        // shelf renders are always rich quality (kokoro, piper fallback at render time)
-        let m = session::new_session_kinds(
-            base,
-            &ing.title,
-            &ing.source_desc,
-            "kokoro",
-            &cfg.kokoro_voice,
-            &ing.paragraphs,
-            &ing.kinds,
-        )?;
-        let slug = unique_slug(base, &ing.title);
-        std::fs::write(shelf_dir(base).join(format!("{slug}.rendering")), &m.id)?;
-        spawn_render_worker(base, &m.id, &slug)?;
-        println!("rendering to shelf: {} ({slug})", ing.title);
-    }
     Ok(())
+}
+
+/// Queue one item for the shelf and return its slug. `spawn` starts the
+/// worker for a session and slug; if it cannot, nothing is left queued.
+fn queue(base: &Path, ing: &Ingested, cfg: &Config, spawn: &dyn Fn(&str, &str) -> Result<()>) -> Result<String> {
+    std::fs::create_dir_all(shelf_dir(base))?;
+    // shelf renders are always rich quality (kokoro, piper fallback at render time)
+    let m = session::new_session_kinds(
+        base,
+        &ing.title,
+        &ing.source_desc,
+        "kokoro",
+        &cfg.kokoro_voice,
+        &ing.paragraphs,
+        &ing.kinds,
+    )?;
+    let slug = unique_slug(base, &ing.title);
+    let marker = shelf_dir(base).join(format!("{slug}.rendering"));
+    std::fs::write(&marker, &m.id)?;
+    if let Err(e) = spawn(&m.id, &slug) {
+        let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_dir_all(m.dir(base));
+        return Err(e);
+    }
+    println!("rendering to shelf: {} ({slug})", ing.title);
+    Ok(slug)
 }
 
 /// Build the shelf input for a saved session: its text and paragraph kinds.
@@ -131,9 +148,82 @@ pub fn ingested_from_session(base: &Path, session_id: &str) -> Result<Ingested> 
     })
 }
 
-/// Put an existing session on the shelf (renders in the background).
-pub fn add_from_session(base: &Path, cfg: &Config, session_id: &str) -> Result<()> {
-    add(base, vec![ingested_from_session(base, session_id)?], cfg)
+/// What came of saving a session to the shelf.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Saved {
+    /// It is being made now.
+    Started,
+    /// It was saved before and is on the shelf: nothing was done.
+    AlreadyThere,
+    /// It was saved before and is still being made: nothing was done.
+    AlreadyBeingMade,
+}
+
+impl Saved {
+    /// Why nothing was done, in plain words.
+    pub fn refusal(self) -> Option<&'static str> {
+        match self {
+            Saved::Started => None,
+            Saved::AlreadyThere => Some("That's already on your shelf."),
+            Saved::AlreadyBeingMade => Some("That's already being saved to your shelf."),
+        }
+    }
+}
+
+/// Put an existing session on the shelf (renders in the background), once.
+/// The shelf item opens at the place the session had reached, and the
+/// session leaves Continue: at once, or, while it is `loaded`, when it is
+/// let go (see `session::activate`), taking its place then to the item.
+pub fn add_from_session(base: &Path, cfg: &Config, session_id: &str, loaded: bool) -> Result<Saved> {
+    need_an_engine(base)?;
+    let player = || Mpv::connect().ok();
+    add_from_session_with(base, cfg, session_id, loaded, player, &|id, slug| spawn_render_worker(base, id, slug))
+}
+
+/// `add_from_session` with the player (asked for only when the session is
+/// loaded) and the worker's start given.
+fn add_from_session_with(
+    base: &Path,
+    cfg: &Config,
+    session_id: &str,
+    loaded: bool,
+    player: impl FnOnce() -> Option<Mpv>,
+    spawn: &dyn Fn(&str, &str) -> Result<()>,
+) -> Result<Saved> {
+    let m = session::load_manifest(base, session_id)?;
+    let st = session::load_state(base);
+    if let Some(copy) = st.on_shelf.get(session_id).filter(|c| !c.in_trash) {
+        let has = |ext: &str| shelf_dir(base).join(format!("{}.{ext}", copy.slug)).exists();
+        // While the audio is being joined both files are there.
+        if has("rendering") {
+            return Ok(Saved::AlreadyBeingMade);
+        }
+        if has("ogg") {
+            return Ok(Saved::AlreadyThere);
+        }
+    }
+    let live = if loaded && st.active_session.as_deref() == Some(session_id) {
+        player().and_then(|mpv| crate::play::session_position(base, &mpv, &st, &m))
+    } else {
+        None
+    };
+    let saved = st.resume.iter().find(|r| r.session == session_id).map(|r| (r.chunk_idx, r.secs));
+    let place = live.or(saved).filter(|(idx, secs)| *idx > 0 || *secs > 1.0);
+
+    let slug = queue(base, &ingested_from_session(base, session_id)?, cfg, spawn)?;
+    let same_voice = m.engine == "kokoro" && m.voice == cfg.kokoro_voice;
+    let copy = session::ShelfCopy { slug: slug.clone(), same_voice, in_trash: false };
+    session::update_state(base, |st| {
+        session::forget_shelf_item(st, &slug); // an older item's of that name
+        if let Some((idx, secs)) = place {
+            st.shelf_start.insert(slug, copy.start_at(idx, secs));
+        }
+        st.on_shelf.insert(session_id.to_string(), copy);
+        if !loaded {
+            st.resume.retain(|r| r.session != session_id);
+        }
+    })?;
+    Ok(Saved::Started)
 }
 
 /// Relaunch a render whose worker died (marker still present, no process).
@@ -148,7 +238,8 @@ pub fn respawn_render(base: &Path, slug: &str) -> Result<()> {
 /// out via normal pruning).
 pub fn dismiss_render(base: &Path, slug: &str) -> Result<()> {
     let marker = shelf_dir(base).join(format!("{slug}.rendering"));
-    std::fs::remove_file(&marker).with_context(|| format!("no render marker for '{slug}'"))
+    std::fs::remove_file(&marker).with_context(|| format!("no render marker for '{slug}'"))?;
+    session::update_state(base, |st| session::forget_shelf_item(st, slug))
 }
 
 pub fn build_sidecar(base: &Path, m: &session::Manifest) -> Result<serde_json::Value> {
@@ -274,14 +365,27 @@ pub fn play_item(base: &Path, slug: &str) -> Result<()> {
     if !ogg.exists() {
         bail!("no shelf item '{slug}'");
     }
-    let mpv = Mpv::connect_or_spawn()?;
-    let _ = crate::play::save_interrupt_resume(base, &mpv);
-    let duration = std::fs::read_to_string(ogg.with_extension("json"))
+    play_item_with(base, slug, &Mpv::connect_or_spawn()?)
+}
+
+/// `play_item` with the player given.
+fn play_item_with(base: &Path, slug: &str, mpv: &Mpv) -> Result<()> {
+    let ogg = shelf_dir(base).join(format!("{slug}.ogg"));
+    let _ = crate::play::save_interrupt_resume(base, mpv);
+    let sidecar = std::fs::read_to_string(ogg.with_extension("json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v["duration"].as_f64());
+        .unwrap_or_default();
+    let duration = sidecar["duration"].as_f64();
     let start = session::update_state(base, |st| {
         session::activate(st, None, Some(slug.to_string()));
+        // The first time, it opens where the session it was saved from was.
+        // From here on that is its own saved place, like any other.
+        let first = st.shelf_start.remove(slug).and_then(|s| start_secs(&s, &sidecar["paragraphs"]));
+        if let (Some(secs), false) = (first, st.shelf_resume.contains_key(slug)) {
+            st.shelf_resume.insert(slug.to_string(), secs);
+            st.shelf_resume_at.insert(slug.to_string(), session::now_epoch());
+        }
         let saved = st.shelf_resume.get(slug).copied();
         let start = start_position(saved, duration);
         if saved.is_some() && start.is_none() {
@@ -296,6 +400,14 @@ pub fn play_item(base: &Path, slug: &str) -> Result<()> {
         let _ = mpv.seek_absolute(secs);
     }
     Ok(())
+}
+
+/// A place in paragraphs as a time in the item, by the item's own timings:
+/// the start of the paragraph, plus the seconds into it while they fit.
+fn start_secs(at: &session::StartAt, paragraphs: &serde_json::Value) -> Option<f64> {
+    let p = paragraphs.get(at.chunk_idx)?;
+    let (start, end) = (p["start"].as_f64()?, p["end"].as_f64()?);
+    Some(if at.secs < end - start { start + at.secs } else { start })
 }
 
 /// Where to start a shelf item: the saved seconds, unless they sit at or
@@ -334,8 +446,7 @@ fn remove_item_with(base: &Path, slug: &str, player: impl FnOnce() -> Option<Mpv
             let s = st.active_session.clone();
             session::activate(st, s, None);
         }
-        st.shelf_resume.remove(slug);
-        st.shelf_resume_at.remove(slug);
+        session::forget_shelf_item(st, slug);
         playing
     })?;
     if was_playing {
@@ -350,10 +461,7 @@ fn remove_item_with(base: &Path, slug: &str, player: impl FnOnce() -> Option<Mpv
 
 /// Change only the title in an item's sidecar.
 pub fn rename_item(base: &Path, slug: &str, new_title: &str) -> Result<()> {
-    let title = new_title.trim();
-    if title.is_empty() {
-        bail!("a title can't be empty");
-    }
+    let title = session::checked_title(new_title)?;
     let path = shelf_dir(base).join(format!("{slug}.json"));
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("no shelf item '{slug}'"))?;
@@ -396,6 +504,7 @@ fn trash_item_with(base: &Path, slug: &str, player: impl FnOnce() -> Option<Mpv>
             let s = st.active_session.clone();
             session::activate(st, s, None);
         }
+        st.on_shelf.values_mut().filter(|c| c.slug == slug).for_each(|c| c.in_trash = true);
         playing
     });
     match was_playing {
@@ -457,16 +566,27 @@ pub fn restore_item(base: &Path, slug: &str) -> Result<String> {
         slug.to_string()
     };
     move_item_as(&trash, slug, &shelf, &to)?;
-    if to != slug {
-        session::update_state(base, |st| {
+    let linked = session::load_state(base).on_shelf.values().any(|c| c.in_trash && c.slug == slug);
+    if to == slug && !linked {
+        return Ok(to);
+    }
+    session::update_state(base, |st| {
+        for c in st.on_shelf.values_mut().filter(|c| c.in_trash && c.slug == slug) {
+            c.slug = to.clone();
+            c.in_trash = false;
+        }
+        if to != slug {
+            if let Some(v) = st.shelf_start.remove(slug) {
+                st.shelf_start.insert(to.clone(), v);
+            }
             if let Some(v) = st.shelf_resume.remove(slug) {
                 st.shelf_resume.insert(to.clone(), v);
             }
             if let Some(v) = st.shelf_resume_at.remove(slug) {
                 st.shelf_resume_at.insert(to.clone(), v);
             }
-        })?;
-    }
+        }
+    })?;
     Ok(to)
 }
 
@@ -482,6 +602,10 @@ pub fn purge_trash(base: &Path) -> Result<()> {
     session::update_state(base, |st| {
         st.shelf_resume.retain(|k, _| !gone(k));
         st.shelf_resume_at.retain(|k, _| !gone(k));
+        // These are kept from the moment an item is queued.
+        let coming = |slug: &String| shelf_dir(base).join(format!("{slug}.rendering")).exists();
+        st.shelf_start.retain(|k, _| !gone(k) || coming(k));
+        st.on_shelf.retain(|_, c| !c.in_trash && (!gone(&c.slug) || coming(&c.slug)));
     })
 }
 
@@ -780,6 +904,147 @@ mod tests {
         assert_eq!(ing.title, "Talk");
         assert_eq!(ing.paragraphs, vec!["H", "body"]);
         assert_eq!(ing.kinds, vec![session::ParaKind::Heading, session::ParaKind::Body]);
+    }
+
+    /// Session "Talk" of five paragraphs with a place saved at paragraph 3.
+    fn talk(base: &Path, voice: &str) -> session::Manifest {
+        let chunks: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+        let m = session::new_session(base, "Talk", "s", "kokoro", voice, &chunks).unwrap();
+        session::update_state(base, |st| {
+            st.resume.push(session::ResumePoint {
+                session: m.id.clone(), chunk_idx: 3, secs: 1.5, title: "Talk".into(), saved_at: 9,
+            });
+        })
+        .unwrap();
+        m
+    }
+
+    fn save(base: &Path, id: &str, loaded: bool, player: Option<Mpv>) -> Result<Saved> {
+        add_from_session_with(base, &Config::default(), id, loaded, || player, &|_, _| Ok(()))
+    }
+
+    /// What the worker leaves behind for `slug`: five paragraphs of 10 s.
+    fn finish_render(base: &Path, slug: &str) {
+        let paras: Vec<_> = (0..5).map(|i| serde_json::json!({"start": i * 10, "end": (i + 1) * 10, "text": "p"})).collect();
+        std::fs::write(shelf_dir(base).join(format!("{slug}.ogg")), b"x").unwrap();
+        std::fs::write(shelf_dir(base).join(format!("{slug}.json")),
+            serde_json::json!({"title": "Talk", "duration": 50.0, "paragraphs": paras}).to_string()).unwrap();
+        std::fs::remove_file(shelf_dir(base).join(format!("{slug}.rendering"))).unwrap();
+    }
+
+    #[test]
+    fn saving_a_session_moves_it_and_its_place_to_the_shelf_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = talk(base, &Config::default().kokoro_voice);
+        assert_eq!(save(base, &m.id, false, None).unwrap(), Saved::Started);
+        assert!(shelf_dir(base).join("talk.rendering").exists());
+        let st = session::load_state(base);
+        assert!(st.resume.is_empty(), "it left Continue");
+        assert_eq!(st.shelf_start["talk"], session::StartAt { chunk_idx: 3, secs: 1.5 });
+        assert!(st.shelf_resume.is_empty(), "not listened to on the shelf yet, so not under Continue");
+
+        assert_eq!(save(base, &m.id, false, None).unwrap(), Saved::AlreadyBeingMade);
+        finish_render(base, "talk");
+        assert_eq!(save(base, &m.id, false, None).unwrap(), Saved::AlreadyThere);
+        assert_eq!(std::fs::read_dir(shelf_dir(base)).unwrap().count(), 2, "one item");
+        purge_trash(base).unwrap(); // as every desk start does
+        assert_eq!(save(base, &m.id, false, None).unwrap(), Saved::AlreadyThere);
+
+        // Gone from the shelf, it can be saved again.
+        trash_item(base, "talk").unwrap();
+        restore_item(base, "talk").unwrap();
+        assert_eq!(save(base, &m.id, false, None).unwrap(), Saved::AlreadyThere, "put back");
+        trash_item(base, "talk").unwrap();
+        purge_trash(base).unwrap();
+        assert!(session::load_state(base).shelf_start.is_empty());
+        assert_eq!(save(base, &m.id, false, None).unwrap(), Saved::Started);
+    }
+
+    #[test]
+    fn a_save_whose_worker_cannot_start_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = talk(base, "v");
+        let before = session::load_state(base);
+        let r = add_from_session_with(base, &Config::default(), &m.id, false, || None, &|_, _| bail!("no setsid"));
+        assert!(r.is_err());
+        assert_eq!(session::load_state(base), before);
+        assert_eq!(std::fs::read_dir(shelf_dir(base)).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(base.join("sessions")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_place_carried_by_another_voice_opens_at_the_start_of_the_paragraph() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = talk(dir.path(), "some_other_voice");
+        save(dir.path(), &m.id, false, None).unwrap();
+        assert_eq!(session::load_state(dir.path()).shelf_start["talk"], session::StartAt { chunk_idx: 3, secs: 0.0 });
+        let paras = serde_json::json!([{"start": 0.0, "end": 4.0}, {"start": 4.0, "end": 9.0}]);
+        let at = |chunk_idx, secs| start_secs(&session::StartAt { chunk_idx, secs }, &paras);
+        assert_eq!(at(1, 2.0), Some(6.0));
+        assert_eq!(at(1, 5.5), Some(4.0), "past the paragraph's end: its start");
+        assert_eq!(at(7, 0.0), None);
+    }
+
+    #[test]
+    fn a_loaded_session_stays_in_continue_until_it_is_let_go_and_takes_its_place_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = talk(base, &Config::default().kokoro_voice);
+        session::update_state(base, |st| session::activate(st, Some(m.id.clone()), None)).unwrap();
+        // The player is further on than the saved place says.
+        let sock = base.join("mpv.sock");
+        let _rx = crate::play::tests::fake_mpv_with_props(&sock, &m.chunk_path(base, 2));
+        save(base, &m.id, true, Some(Mpv::at(sock.clone()))).unwrap();
+        let st = session::load_state(base);
+        assert_eq!(st.shelf_start["talk"], session::StartAt { chunk_idx: 2, secs: 3.5 });
+        assert_eq!(st.resume.len(), 1, "still where it was");
+        finish_render(base, "talk");
+        // It plays on, its place is saved, and then something else starts.
+        session::update_state(base, |st| {
+            st.resume[0].chunk_idx = 4;
+            st.resume[0].secs = 2.0;
+            session::activate(st, None, Some("other".into()));
+        })
+        .unwrap();
+        let st = session::load_state(base);
+        assert!(st.resume.is_empty(), "moved, not set aside");
+        assert_eq!(st.shelf_start["talk"], session::StartAt { chunk_idx: 4, secs: 2.0 });
+    }
+
+    #[test]
+    fn a_saved_session_heard_to_the_end_leaves_the_shelf_item_at_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = talk(base, "v");
+        let activation = session::update_state(base, |st| {
+            session::activate(st, Some(m.id.clone()), None);
+            st.activation
+        })
+        .unwrap();
+        save(base, &m.id, true, None).unwrap();
+        assert!(session::load_state(base).shelf_start.contains_key("talk"));
+        crate::play::mark_finished_if(base, activation, Some(&m.id), None).unwrap();
+        let st = session::load_state(base);
+        assert!(st.shelf_start.is_empty() && st.resume.is_empty());
+    }
+
+    #[test]
+    fn a_shelf_item_opens_at_the_place_it_was_given_and_then_keeps_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = talk(base, &Config::default().kokoro_voice);
+        save(base, &m.id, false, None).unwrap();
+        finish_render(base, "talk");
+        let sock = base.join("mpv.sock");
+        let rx = crate::mpv::tests::fake_mpv(&sock);
+        play_item_with(base, "talk", &Mpv::at(sock)).unwrap();
+        let sent: Vec<String> = rx.try_iter().collect();
+        assert!(sent.iter().any(|c| c.contains("\"seek\"") && c.contains("31.5")), "{sent:?}");
+        let st = session::load_state(base);
+        assert!(st.shelf_start.is_empty(), "used up");
+        assert_eq!(st.shelf_resume["talk"], 31.5, "and kept, should it be stopped at once");
     }
 
     #[test]

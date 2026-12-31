@@ -203,7 +203,9 @@ pub fn mark_finished_if(
     })
 }
 
-/// Forget the active item's place and the active ids.
+/// Forget the active item's place and the active ids. A session heard to
+/// its end leaves nothing to pick up in the shelf item it was saved as, so
+/// that opens from the top.
 fn finish_active(st: &mut session::State) {
     if let Some(slug) = st.active_shelf.clone() {
         st.shelf_resume.remove(&slug);
@@ -211,12 +213,15 @@ fn finish_active(st: &mut session::State) {
     }
     if let Some(id) = st.active_session.clone() {
         st.resume.retain(|r| r.session != id);
+        if let Some(copy) = st.on_shelf.get(&id) {
+            st.shelf_start.remove(&copy.slug);
+        }
     }
     session::activate(st, None, None);
 }
 
-/// Put a removed resume point back, replacing any point for the same
-/// session. Used by the desk's Undo.
+/// Give a session a resume point, replacing any it has: the desk's Listen
+/// again starts one from the top this way.
 pub fn restore_resume(base: &Path, rp: ResumePoint) -> Result<()> {
     session::update_state(base, |st| {
         st.resume.retain(|r| r.session != rp.session);
@@ -248,17 +253,10 @@ pub fn save_interrupt_resume(base: &Path, mpv: &Mpv) -> Result<()> {
 /// moment they can disagree), or if that file cannot be read.
 pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
     let seen = session::load_state(base);
-    let secs = |mpv: &Mpv| mpv.get_prop("time-pos").ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
-    // Read before the position, so a switch in between shows as a mismatch.
-    let playing = mpv.get_prop("path").ok().and_then(|v| v.as_str().map(real_path));
     if let Some(slug) = seen.active_shelf.clone() {
-        if playing != Some(real_path(crate::shelf::shelf_dir(base).join(format!("{slug}.ogg")))) {
+        let Some(secs) = shelf_position(base, mpv, &slug).filter(|s| *s > 1.0) else {
             return Ok(());
-        }
-        let secs = secs(mpv);
-        if secs <= 1.0 {
-            return Ok(());
-        }
+        };
         return session::update_state(base, |st| {
             if same_item(&seen, st) {
                 st.shelf_resume.insert(slug.clone(), secs);
@@ -276,31 +274,53 @@ pub fn save_position(base: &Path, mpv: &Mpv) -> Result<()> {
             }
         });
     };
-    if m.engine != "kokoro" || playing.as_deref().and_then(Path::parent) != Some(real_path(m.dir(base)).as_path()) {
+    if m.engine != "kokoro" {
         return Ok(());
     }
-    let pos = mpv
-        .get_prop("playlist-pos")
-        .ok()
-        .and_then(|v| v.as_i64())
-        .unwrap_or(-1);
-    if pos < 0 {
+    let Some((chunk_idx, secs)) = session_position(base, mpv, &seen, &m) else {
         return Ok(());
-    }
-    let secs = secs(mpv);
+    };
     session::update_state(base, |st| {
         if !same_item(&seen, st) {
             return;
         }
-        st.resume.retain(|r| r.session != active);
+        // A place already there has the title a rename may just have given.
+        let old = st.resume.iter().position(|r| r.session == active).map(|i| st.resume.remove(i));
         st.resume.push(ResumePoint {
             session: active,
-            chunk_idx: st.active_offset + pos as usize,
+            chunk_idx,
             secs,
-            title: m.title.clone(),
+            title: old.map_or(m.title, |r| r.title),
             saved_at: session::now_epoch(),
         });
     })
+}
+
+/// The paragraph of session `m`, and the seconds into it, that the player
+/// is at; `None` when what it plays is not this session. `st` is the state
+/// in which the session is active.
+pub(crate) fn session_position(base: &Path, mpv: &Mpv, st: &session::State, m: &session::Manifest) -> Option<(usize, f64)> {
+    // The file is read before the position, so a switch in between shows as
+    // a mismatch.
+    if playing_file(mpv)?.parent() != Some(real_path(m.dir(base)).as_path()) {
+        return None;
+    }
+    let pos = mpv.get_prop("playlist-pos").ok().and_then(|v| v.as_i64()).filter(|p| *p >= 0)?;
+    Some((st.active_offset + pos as usize, time_pos(mpv)))
+}
+
+/// The seconds the player is into shelf item `slug`, if that is what it plays.
+pub(crate) fn shelf_position(base: &Path, mpv: &Mpv, slug: &str) -> Option<f64> {
+    let ogg = real_path(crate::shelf::shelf_dir(base).join(format!("{slug}.ogg")));
+    (playing_file(mpv)? == ogg).then(|| time_pos(mpv))
+}
+
+fn playing_file(mpv: &Mpv) -> Option<std::path::PathBuf> {
+    mpv.get_prop("path").ok().and_then(|v| v.as_str().map(real_path))
+}
+
+fn time_pos(mpv: &Mpv) -> f64 {
+    mpv.get_prop("time-pos").ok().and_then(|v| v.as_f64()).unwrap_or(0.0)
 }
 
 /// `p` as the real file it names where it (or its folder) exists, so two
@@ -588,20 +608,6 @@ fn continue_session_at(
     })
 }
 
-/// Drop a saved resume point. The session it pointed at becomes eligible for
-/// normal pruning again.
-pub fn clear_resume(base: &Path, session_id: &str) -> Result<()> {
-    let found = session::update_state(base, |st| {
-        let before = st.resume.len();
-        st.resume.retain(|r| r.session != session_id);
-        st.resume.len() != before
-    })?;
-    if !found {
-        bail!("no resume point for that session");
-    }
-    Ok(())
-}
-
 /// Jump playback to an absolute paragraph of the active session. Fast path:
 /// the paragraph is in mpv's current playlist tail. Slow path (before the
 /// resume offset): rebuild the playlist from that chunk.
@@ -642,7 +648,7 @@ pub fn seek_to_paragraph(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::FakeSynth;
     use std::io::{BufRead, BufReader, Write};
@@ -896,8 +902,10 @@ mod tests {
     }
 
     /// Fake mpv that answers get_property with data (playlist-pos=2,
-    /// time-pos=3.5, path=`path`) and success for everything else.
-    fn fake_mpv_with_props(sock: &Path, path: &Path) {
+    /// time-pos=3.5, path=`path`) and success for everything else. Returns
+    /// the commands it was sent, in order.
+    pub(crate) fn fake_mpv_with_props(sock: &Path, path: &Path) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
         let path = path_reply(path);
         let listener = UnixListener::bind(sock).unwrap();
         std::thread::spawn(move || {
@@ -915,24 +923,29 @@ mod tests {
                     } else {
                         "{\"error\":\"success\",\"data\":null}\n"
                     };
+                    let _ = tx.send(line.trim().to_string());
                     let mut s = stream;
                     s.write_all(reply.as_bytes()).unwrap();
                 }
             }
         });
+        rx
     }
 
     #[test]
-    fn clear_resume_drops_point() {
+    fn a_save_keeps_the_title_a_rename_just_gave() {
         let dir = tempfile::tempdir().unwrap();
-        let mut st = session::load_state(dir.path());
-        st.resume.push(ResumePoint {
-            session: "s1".into(), chunk_idx: 3, secs: 1.0, title: "T".into(), saved_at: 0,
-        });
-        session::save_state(dir.path(), &st).unwrap();
-        clear_resume(dir.path(), "s1").unwrap();
-        assert!(session::load_state(dir.path()).resume.is_empty());
-        assert!(clear_resume(dir.path(), "s1").is_err());
+        let m = session::new_session(dir.path(), "Old", "s", "kokoro", "v", &["a".into(), "b".into(), "c".into()]).unwrap();
+        let sock = dir.path().join("mpv.sock");
+        fake_mpv_with_props(&sock, &m.chunk_path(dir.path(), 2));
+        session::update_state(dir.path(), |st| {
+            session::activate(st, Some(m.id.clone()), None);
+            st.resume.push(ResumePoint { session: m.id.clone(), chunk_idx: 0, secs: 0.0, title: "New".into(), saved_at: 1 });
+        })
+        .unwrap();
+        save_position(dir.path(), &Mpv::at(sock)).unwrap();
+        let st = session::load_state(dir.path());
+        assert_eq!((st.resume.len(), st.resume[0].title.as_str(), st.resume[0].chunk_idx), (1, "New", 2));
     }
 
     #[test]

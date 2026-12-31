@@ -110,8 +110,11 @@ impl Desk {
         self.saving_from_end = Some(sid.clone());
         let (base, cfg) = (self.base.clone(), self.cfg.clone());
         let job = Job::SaveSession { sid: sid.clone(), title: title.clone() };
-        self.spawn_job(job, move || match ear::shelf::add_from_session(&base, &cfg, &sid) {
-            Ok(()) => Some(saving_notice(&data::notice_title(&title))),
+        self.spawn_job(job, move || match ear::shelf::add_from_session(&base, &cfg, &sid, true) {
+            Ok(saved) => Some(match saved.refusal() {
+                Some(why) => Notice::info(why),
+                None => saving_notice(&data::notice_title(&title)),
+            }),
             Err(e) => Some(plain_error(&format!("{e:#}"), None)),
         });
     }

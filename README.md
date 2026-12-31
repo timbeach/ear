@@ -74,6 +74,7 @@ piper_voice = "en_GB-alan-medium"
 kokoro_voice = "bm_lewis"
 default_speed = 1.0
 max_sessions = 20
+continue_days = 7      # untouched items leave Continue after this many days; 0 is never
 speech_gain_db = 0.0   # added to the standard speech level (-16 LUFS); above 0 is louder
 ```
 

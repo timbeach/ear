@@ -10,6 +10,8 @@ pub struct Config {
     pub kokoro_voice: String,
     pub default_speed: f64,
     pub max_sessions: usize,
+    /// Days after which an untouched item leaves Continue; 0 is never.
+    pub continue_days: u64,
     /// Decibels added to the standard speech level: above 0 is louder.
     pub speech_gain_db: f64,
     /// rsync destination for `ear-cli ship` (e.g. "vultr:/var/www/ear-shelf")
@@ -30,6 +32,7 @@ impl Default for Config {
             kokoro_voice: "bm_lewis".into(),
             default_speed: 1.0,
             max_sessions: 20,
+            continue_days: 7,
             speech_gain_db: 0.0,
             ship_remote: String::new(),
             ship_url: String::new(),
@@ -81,13 +84,15 @@ mod tests {
         assert_eq!(c.piper_voice, "en_GB-alan-medium");
         assert_eq!(c.kokoro_voice, "bm_lewis");
         assert_eq!(c.max_sessions, 20);
+        assert_eq!(c.continue_days, 7);
         assert_eq!(c.speech_gain_db, 0.0);
     }
 
     #[test]
     fn partial_toml_keeps_defaults() {
-        let c: Config = toml::from_str("threshold_chars = 900").unwrap();
+        let c: Config = toml::from_str("threshold_chars = 900\ncontinue_days = 0\nspeech_gain_db = -2").unwrap();
         assert_eq!(c.threshold_chars, 900);
+        assert_eq!((c.continue_days, c.speech_gain_db), (0, -2.0));
         assert_eq!(c.kokoro_voice, "bm_lewis");
     }
 

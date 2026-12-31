@@ -51,6 +51,34 @@ pub struct ResumePoint {
     pub saved_at: u64,
 }
 
+/// Where a shelf item opens the first time it is played: a paragraph and
+/// the seconds into it. The item's own timings turn it into a time then.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartAt {
+    pub chunk_idx: usize,
+    pub secs: f64,
+}
+
+/// The shelf item a session was saved as.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShelfCopy {
+    pub slug: String,
+    /// Both are spoken by the same voice, so seconds into a paragraph mean
+    /// the same in either.
+    pub same_voice: bool,
+    /// The item is in the shelf's trash, waiting for its Undo to go.
+    #[serde(default)]
+    pub in_trash: bool,
+}
+
+impl ShelfCopy {
+    /// Where the copy opens for a place in the session: the same spot when
+    /// that can be exact, else the start of the same paragraph.
+    pub fn start_at(&self, chunk_idx: usize, secs: f64) -> StartAt {
+        StartAt { chunk_idx, secs: if self.same_voice { secs } else { 0.0 } }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub active_session: Option<String>,
@@ -76,14 +104,80 @@ pub struct State {
     /// even by a new start of the same session.
     #[serde(default)]
     pub activation: u64,
+    /// Where shelf items not played yet open, per slug: the place reached in
+    /// the session each was saved from. Playing the item uses it up.
+    #[serde(default)]
+    pub shelf_start: std::collections::BTreeMap<String, StartAt>,
+    /// The shelf item each session was saved as, by session id.
+    #[serde(default)]
+    pub on_shelf: std::collections::BTreeMap<String, ShelfCopy>,
+    /// Sessions taken out of Continue that can still be put back; pruning
+    /// leaves their files.
+    #[serde(default)]
+    pub undoable: Vec<String>,
+    /// Epoch seconds expiry first met a place saved before timestamps
+    /// existed; 0 when it has not. Such places count as touched then.
+    #[serde(default)]
+    pub untimed_since: u64,
 }
 
 /// Make `session` / `shelf` the active item (both `None` clears it) and
 /// count a new activation. Every change of the active item goes through here.
+/// A session that was saved to the shelf while it was loaded hands its place
+/// to the shelf item as it is let go, and so leaves Continue.
 pub fn activate(st: &mut State, session: Option<String>, shelf: Option<String>) {
+    if let Some(old) = st.active_session.take().filter(|old| session.as_ref() != Some(old)) {
+        hand_over_place(st, &old);
+    }
     st.active_session = session;
     st.active_shelf = shelf;
     st.activation = st.activation.wrapping_add(1);
+}
+
+/// Moves the saved place of session `id` to the shelf item it was saved as.
+/// Nothing happens unless there is such an item and it has no place of its own.
+fn hand_over_place(st: &mut State, id: &str) {
+    let Some(copy) = st.on_shelf.get(id).filter(|c| !c.in_trash).cloned() else { return };
+    if st.shelf_resume.contains_key(&copy.slug) {
+        return;
+    }
+    if let Some(i) = st.resume.iter().position(|r| r.session == id) {
+        let r = st.resume.remove(i);
+        st.shelf_start.insert(copy.slug.clone(), copy.start_at(r.chunk_idx, r.secs));
+    }
+}
+
+/// Forgets what the state holds about shelf item `slug`: it is gone.
+pub(crate) fn forget_shelf_item(st: &mut State, slug: &str) {
+    st.shelf_resume.remove(slug);
+    st.shelf_resume_at.remove(slug);
+    st.shelf_start.remove(slug);
+    st.on_shelf.retain(|_, c| c.slug != slug);
+}
+
+/// Gives a session a new title, kept from then on: in its manifest, and in
+/// its saved place if it has one. Its id and folder stay.
+pub fn rename_session(base: &Path, id: &str, new_title: &str) -> Result<()> {
+    let title = checked_title(new_title)?;
+    let path = base.join("sessions").join(id).join("manifest.json");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut m: serde_json::Value = serde_json::from_str(&text).context("parsing manifest")?;
+    m["title"] = title.into();
+    write_replacing(&path, serde_json::to_string_pretty(&m)?.as_bytes())?;
+    update_state(base, |st| {
+        for r in st.resume.iter_mut().filter(|r| r.session == id) {
+            r.title = title.to_string();
+        }
+    })
+}
+
+/// A new title without the space around it; an empty one is refused.
+pub(crate) fn checked_title(title: &str) -> Result<&str> {
+    let title = title.trim();
+    if title.is_empty() {
+        bail!("a title can't be empty");
+    }
+    Ok(title)
 }
 
 pub(crate) fn now_epoch() -> u64 {
@@ -384,6 +478,7 @@ pub fn prune_sessions(base: &Path, keep: usize) -> Result<()> {
     if let Some(a) = &st.active_session {
         protected.push(a.clone());
     }
+    protected.extend(st.undoable.iter().cloned());
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&sessions_dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -498,6 +593,10 @@ mod tests {
             shelf_resume: Default::default(),
             shelf_resume_at: Default::default(),
             activation: 0,
+            shelf_start: Default::default(),
+            on_shelf: Default::default(),
+            undoable: Vec::new(),
+            untimed_since: 0,
             resume: vec![ResumePoint {
                 session: "x".into(),
                 chunk_idx: 2,
@@ -549,6 +648,23 @@ mod tests {
     }
 
     #[test]
+    fn renaming_a_session_changes_its_title_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = new_session_kinds(base, "Old", "s", "kokoro", "v", &["a".into()], &[ParaKind::Heading]).unwrap();
+        let point = |title: &str| ResumePoint { session: m.id.clone(), chunk_idx: 0, secs: 2.0, title: title.into(), saved_at: 9 };
+        update_state(base, |st| st.resume.push(point("Old"))).unwrap();
+        rename_session(base, &m.id, "  A better name ").unwrap();
+        let back = load_manifest(base, &m.id).unwrap();
+        assert_eq!((back.title.as_str(), &back.id, &back.chunks, back.kind(0)), ("A better name", &m.id, &m.chunks, ParaKind::Heading));
+        assert_eq!(load_state(base).resume, vec![point("A better name")], "its place keeps its time");
+        assert_eq!(crate::shelf::ingested_from_session(base, &m.id).unwrap().title, "A better name", "saved to the shelf under it");
+        assert!(rename_session(base, &m.id, "   ").is_err());
+        assert!(rename_session(base, "missing", "X").is_err());
+        assert_eq!(load_manifest(base, &m.id).unwrap().title, "A better name");
+    }
+
+    #[test]
     fn prune_keeps_protected_and_newest() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
@@ -562,6 +678,10 @@ mod tests {
             shelf_resume: Default::default(),
             shelf_resume_at: Default::default(),
             activation: 0,
+            shelf_start: Default::default(),
+            on_shelf: Default::default(),
+            undoable: Vec::new(),
+            untimed_since: 0,
             resume: vec![ResumePoint {
                 session: "0000000000-s".into(),
                 chunk_idx: 0,
