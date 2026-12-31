@@ -87,7 +87,9 @@ paragraph to jump there. Scroll away and a button offers the way back.
   Remove.
 
 A shelf item you stopped part way is listed under Continue as well. The x there
-only takes it out of Continue; it stays on the shelf. Removing or clearing
+only takes it out of Continue; it stays on the shelf. Its menu there is shorter,
+with no Save to shelf, and the last line reads **Remove from shelf**, which
+removes the item itself. Removing or clearing
 anything shows an Undo for 8 seconds.
 
 **The player** at the bottom has the paragraph count, a progress bar to click or
@@ -117,7 +119,9 @@ shelf carries on without it.
 | Ctrl Shift Enter | Save to shelf |
 | Ctrl plus, minus, zero | Make the whole desk bigger, smaller, or normal size |
 
-The keys without Ctrl act only while no text field or button has the keyboard.
+Space, the arrows, the brackets and the scrolling keys act only while no text
+field or button has the keyboard. The four Enter keys act inside the box, and
+Escape acts anywhere.
 
 ### Size on screen
 
