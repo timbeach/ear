@@ -516,6 +516,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
     ui.add_space(SCROLL_TOP);
     ScrollArea::vertical()
         .id_salt("shelf_rows")
+        .animated(prefs.motion.scrolls())
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, ROW_GAP);
@@ -1092,7 +1093,7 @@ fn rename_field(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, rect: Rect, t
         .font(regular(TITLE_PT))
         .text_color(t.text)
         .margin(Margin::symmetric(6, 4))
-        .vertical_align(egui::Align::Center)
+        .align(egui::Align2::LEFT_CENTER)
         .min_size(rect.size())
         .desired_width(rect.width());
     // A child that takes no room in `ui`: the row's rect is already taken.
@@ -1260,6 +1261,47 @@ mod tests {
         assert!(top.top() >= 50.0, "back up to the first row, below New: {top:?}");
         let clear = shown_at(Id::unique("ear_shelf_clear"));
         assert!(clear.top() >= 50.0, "and Clear with it: {clear:?}");
+    }
+
+    #[test]
+    fn the_shelf_glides_to_a_row_only_in_full_motion() {
+        use crate::prefs::Motion;
+        let t = Tokens::of(theme::Look::Night);
+        let row = |i: usize| Row {
+            key: format!("session:{i}"), title: format!("Row {i}"), meta: String::new(), progress: None, now: false,
+            kind: RowKind::Session,
+        };
+        let g = Groups { cont: (0..20).map(row).collect(), ..Default::default() };
+        let last = row_id("session:19");
+        for motion in [Motion::Full, Motion::Reduced, Motion::Off] {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let prefs = Prefs { motion, ..Prefs::default() };
+            let mut st = ShelfState::default();
+            // Where the last row is drawn in each frame; the keyboard
+            // reaches it in frame 2.
+            let tops: Vec<f32> = (0..60)
+                .map(|n| {
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 400.0))),
+                        time: Some(n as f64 / 60.0),
+                        ..Default::default()
+                    };
+                    ctx.run_ui(input, |ui| {
+                        if n == 2 {
+                            ui.memory_mut(|m| m.request_focus(last));
+                        }
+                        show(ui, &mut st, &g, false, &t, &prefs);
+                    })
+                    .textures_delta
+                    .clear();
+                    ctx.read_response(last).map_or(f32::INFINITY, |r| r.rect.top())
+                })
+                .collect();
+            assert!(tops[59] < 400.0, "{motion:?}: the row came into view");
+            let between = tops.iter().any(|y| *y != tops[2] && *y != tops[59]);
+            assert_eq!(between, motion.scrolls(), "{motion:?}: {tops:?}");
+        }
     }
 
     #[test]

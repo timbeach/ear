@@ -43,7 +43,7 @@ impl Motion {
         }
     }
 
-    /// Whether the reader may scroll smoothly.
+    /// Whether the reader, the shelf and the New box may scroll smoothly.
     pub fn scrolls(self) -> bool {
         self == Motion::Full
     }

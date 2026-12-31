@@ -353,6 +353,7 @@ fn body(
     idle_hint: &str,
     voices_ok: bool,
     t: &Tokens,
+    motion: Motion,
 ) -> Option<ComposerEvent> {
     let home = home();
     let mut event = None;
@@ -379,6 +380,7 @@ fn body(
     let mut inside = ui.new_child(UiBuilder::new().max_rect(text_rect));
     let edit = ScrollArea::vertical()
         .id_salt("composer_scroll")
+        .animated(motion.scrolls())
         .max_height(text_h)
         .auto_shrink([false, false])
         .show(&mut inside, |ui| {
@@ -591,6 +593,7 @@ pub fn show_front_door(
 ) -> Option<ComposerEvent> {
     ScrollArea::vertical()
         .id_salt("front_door")
+        .animated(prefs.motion.scrolls())
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let avail = ui.available_width();
@@ -611,7 +614,7 @@ pub fn show_front_door(
                     .wrap(),
                 );
                 ui.add_space(HEADING_GAP);
-                let mut event = body(ui, c, DOOR_TEXT_H, "Or drop a file here.", voices_ok, t);
+                let mut event = body(ui, c, DOOR_TEXT_H, "Or drop a file here.", voices_ok, t, prefs.motion);
                 if let Some((title, meta)) = last {
                     ui.add_space(CONT_TOP);
                     let (line, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
@@ -864,12 +867,13 @@ pub fn show_sheet(
                             let inner_w = ui.available_width();
                             let body_ev = ScrollArea::vertical()
                                 .id_salt("composer_sheet_scroll")
+                                .animated(prefs.motion.scrolls())
                                 .max_height(body_max)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                                     ui.set_width(inner_w);
-                                    let ev = body(ui, c, fit.text_h, "Audio keeps playing.", voices_ok, t);
+                                    let ev = body(ui, c, fit.text_h, "Audio keeps playing.", voices_ok, t, prefs.motion);
                                     ui.add_space(RING_ROOM);
                                     ev
                                 })
@@ -985,6 +989,45 @@ mod tests {
             .clear();
         }
         assert_eq!(ctx.memory(|m| m.focused()), Some(box_id().with("listen")));
+    }
+
+    #[test]
+    fn the_sheet_glides_to_a_button_only_in_full_motion() {
+        let t = Tokens::of(crate::theme::Look::Night);
+        let listen = box_id().with("listen");
+        for motion in [Motion::Full, Motion::Reduced, Motion::Off] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let prefs = Prefs { motion, ..Prefs::default() };
+            let mut c = Composer::default();
+            c.text = "A quiet fox walked home.".into();
+            c.open_sheet();
+            // Where Listen now is drawn in each frame, in a window too short
+            // for the sheet. The keyboard reaches it in frame 60, long after
+            // the sheet has faded in.
+            let tops: Vec<f32> = (0..120)
+                .map(|n| {
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 200.0))),
+                        time: Some(n as f64 / 60.0),
+                        ..Default::default()
+                    };
+                    ctx.run_ui(input, |ui| {
+                        if n == 60 {
+                            ui.memory_mut(|m| m.request_focus(listen));
+                        }
+                        let area = ui.max_rect();
+                        show_sheet(ui.ctx(), area, &mut c, true, &t, &prefs);
+                    })
+                    .textures_delta
+                    .clear();
+                    ctx.read_response(listen).map_or(f32::INFINITY, |r| r.rect.top())
+                })
+                .collect();
+            assert!(tops[119] < tops[60], "{motion:?}: the button came into view: {tops:?}");
+            let between = tops[60..].iter().any(|y| *y != tops[60] && *y != tops[119]);
+            assert_eq!(between, motion.scrolls(), "{motion:?}: {tops:?}");
+        }
     }
 
     #[test]
