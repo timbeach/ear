@@ -111,7 +111,7 @@ cmd_start() {
   [[ "$size" =~ ^[0-9]+x[0-9]+$ ]] || die "bad --size: $size"
   [ ! -s "$PIDS" ] || die "sandbox already started (run stop first)"
   local tool
-  for tool in Xvfb xdotool maim socat mpv python3 cargo; do
+  for tool in Xvfb xrandr xdotool maim socat mpv python3 cargo; do
     command -v "$tool" >/dev/null || die "need $tool"
   done
 
@@ -200,10 +200,17 @@ for r in json.load(open(sys.argv[1])).get("resume", []):
 
   : >"$PIDS"
   # 1. Virtual display
-  Xvfb "$SANDBOX_DISPLAY" -screen 0 "${size}x24" >"$SB/xvfb.log" 2>&1 &
+  Xvfb "$SANDBOX_DISPLAY" -noreset -screen 0 "${size}x24" >"$SB/xvfb.log" 2>&1 &
   record_pid xvfb $!
   sleep 1
   kill -0 "$(awk '$1=="xvfb"{print $2}' "$PIDS")" 2>/dev/null || { rm -f "$PIDS"; die "Xvfb failed, see $SB/xvfb.log"; }
+  # Xvfb 26 calls its monitor 1280x1024 whatever the screen size. Beyond that
+  # the pointer cannot go and screenshots are blank, so give the monitor the
+  # screen's own size (-noreset keeps it when xrandr disconnects).
+  local mw="${size%x*}" mh="${size#*x}"
+  sbx xrandr --newmode sandbox 100 "$mw" "$mw" "$mw" "$mw" "$mh" "$mh" "$mh" "$mh" &&
+    sbx xrandr --addmode screen sandbox && sbx xrandr --output screen --mode sandbox ||
+    echo "desk-sandbox: could not size the virtual monitor; clicks and shots may stop at 1280x1024" >&2
 
   # 2. Silent player, before the desk, so nothing else can spawn one
   rm -f "$SOCK"
@@ -329,10 +336,7 @@ case "$cmd" in
     need_running; [ $# -eq 1 ] || die "shot NAME"
     [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad shot name"
     mkdir -p "$SB/shots"
-    # The desk's own window, not the root: Xvfb 26 calls its monitor 1280x1024
-    # whatever the screen size, and maim leaves the root blank beyond it.
-    win="$(desk_window || true)"
-    if [ -n "$win" ]; then sbx maim -i "$win" "$SB/shots/$1.png"; else sbx maim "$SB/shots/$1.png"; fi
+    sbx maim "$SB/shots/$1.png"
     echo "$SB/shots/$1.png" ;;
   click)
     need_running; [ $# -eq 2 ] || die "click X Y"
