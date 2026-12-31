@@ -301,11 +301,11 @@ impl Desk {
         self.ctx.request_repaint();
     }
 
-    /// Ages the notices by the time since the last frame.
+    /// Ages the notices by the time since the last frame. They neither age
+    /// nor show while the picker covers the window.
     fn age_notices(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
-        let dt = self.notice_clock.map_or(0.0, |then| (now - then).max(0.0)) as f32;
-        self.notice_clock = Some(now);
+        let covered = picker::is_open(&self.file_dialog);
+        let Some(dt) = notice_step(&mut self.notice_clock, ctx.input(|i| i.time), covered) else { return };
         self.notices.tick(dt);
         // The Undo notice has gone (expired, or pushed aside by another
         // notice): its removal is final.
@@ -815,6 +815,18 @@ impl Desk {
     }
 }
 
+/// How much older the notices are at frame time `now`, in seconds; `clock`
+/// is the time they were last aged at. While the picker covers them they do
+/// not age at all, and that time is never made up for once it closes.
+fn notice_step(clock: &mut Option<f64>, now: f64, covered: bool) -> Option<f32> {
+    if covered {
+        *clock = None;
+        return None;
+    }
+    let then = clock.replace(now).unwrap_or(now);
+    Some((now - then).max(0.0) as f32)
+}
+
 /// How long closing the desk waits for the player to save the place and stop.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
@@ -906,10 +918,7 @@ impl Desk {
     /// One frame of the whole window.
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
-        // Notices neither age nor show while the picker covers the window.
-        if !picker::is_open(&self.file_dialog) {
-            self.age_notices(ctx);
-        }
+        self.age_notices(ctx);
         self.refresh();
         self.apply_first_run_zoom(ctx);
         // egui's own zoom keys reach 0.2 and 5.0; the desk supports 0.5 to 3.0.
@@ -1166,6 +1175,17 @@ mod tests {
                 "This build was made for tests and cannot play. Rebuild it to listen.",
             ))
         );
+    }
+
+    #[test]
+    fn time_under_the_picker_does_not_age_a_notice() {
+        let mut clock = None;
+        assert_eq!(notice_step(&mut clock, 10.0, false), Some(0.0), "the first frame ages nothing");
+        assert_eq!(notice_step(&mut clock, 12.0, false), Some(2.0));
+        assert_eq!(notice_step(&mut clock, 12.5, true), None, "the picker opens");
+        assert_eq!(notice_step(&mut clock, 40.0, true), None);
+        assert_eq!(notice_step(&mut clock, 60.0, false), Some(0.0), "closed: the wait does not count");
+        assert_eq!(notice_step(&mut clock, 61.0, false), Some(1.0));
     }
 
     #[test]
