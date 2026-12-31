@@ -397,7 +397,10 @@ fn body(
     if edit.changed() {
         c.typed();
     }
-    let focus = c.focus_wanted.take();
+    // The first time the sheet shows, egui draws it once unseen to measure it,
+    // with every control disabled. Focus given then does not last, so it waits
+    // for the frame that is really drawn.
+    let focus = if ui.is_sizing_pass() { None } else { c.focus_wanted.take() };
     if focus == Some(Focus::Box) {
         edit.request_focus();
         caret_to_end(ui.ctx(), id, &c.text);
@@ -954,6 +957,35 @@ fn sheet_head(ui: &mut egui::Ui, t: &Tokens) -> Option<ComposerEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_file_puts_the_keyboard_on_listen_now_the_first_time_the_sheet_shows() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let t = Tokens::of(crate::theme::Look::Night);
+        let prefs = Prefs::default();
+        let mut c = Composer::default();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "A quiet fox walked home.").unwrap();
+        c.stage(vec![file]);
+        c.open_sheet();
+        c.focus_listen();
+        for n in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 700.0))),
+                time: Some(n as f64),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let area = ui.max_rect();
+                show_sheet(ui.ctx(), area, &mut c, true, &t, &prefs);
+            })
+            .textures_delta
+            .clear();
+        }
+        assert_eq!(ctx.memory(|m| m.focused()), Some(box_id().with("listen")));
+    }
 
     #[test]
     fn the_sheet_fits_a_short_window() {
