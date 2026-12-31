@@ -124,6 +124,13 @@ pub fn effective_tier(wanted: Tier, piper_ok: bool, kokoro_ok: bool) -> Tier {
     }
 }
 
+/// Whether a listen on `tier` has another engine to fall back to. A fallback
+/// that cannot speak would only start an item that never makes a sound, and
+/// hide the error that matters.
+pub fn falls_back(tier: Tier, piper_ok: bool) -> bool {
+    tier == Tier::Rich && piper_ok
+}
+
 /// A voice override belongs to the engine of the tier that was asked for.
 /// When a fallback switched engines, it is dropped so the substituted engine
 /// uses its configured default voice.
@@ -388,6 +395,13 @@ mod tests {
         assert_eq!(effective_tier(Rich, true, false), Fast);
         assert_eq!(effective_tier(Rich, true, true), Rich);
         assert_eq!(effective_tier(Fast, false, false), Fast); // nothing usable: let the caller's error stand
+    }
+
+    #[test]
+    fn only_kokoro_falls_back_and_only_to_a_piper_that_can_speak() {
+        assert!(falls_back(Tier::Rich, true));
+        assert!(!falls_back(Tier::Rich, false));
+        assert!(!falls_back(Tier::Fast, true) && !falls_back(Tier::Fast, false));
     }
 
     #[test]

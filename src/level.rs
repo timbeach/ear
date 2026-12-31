@@ -9,8 +9,10 @@ use std::f64::consts::PI;
 use std::path::Path;
 
 /// No peak goes above this, in dBFS: neither a sample nor the curve between
-/// two samples, which is what a resampler or a sound card makes of them.
-pub const CEILING_DB: f64 = -1.0;
+/// two samples, which is what a resampler or a sound card makes of them. It
+/// leaves room for the shelf's opus files, whose peaks come out higher: by
+/// about a decibel in the ones measured.
+pub const CEILING_DB: f64 = -1.5;
 
 /// The gains that bring each engine's ordinary prose to -16 LUFS, limiter
 /// included. Measured over two texts of 75 to 82 seconds with the default

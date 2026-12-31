@@ -13,6 +13,8 @@ pub struct Config {
     /// Days after which an untouched item leaves Continue; 0 is never.
     pub continue_days: u64,
     /// Decibels added to the standard speech level: above 0 is louder.
+    /// Kept within 20 either way: past that is only hiss or silence.
+    #[serde(deserialize_with = "gain_in_reach")]
     pub speech_gain_db: f64,
     /// rsync destination for `ear-cli ship` (e.g. "vultr:/var/www/ear-shelf")
     pub ship_remote: String,
@@ -22,6 +24,11 @@ pub struct Config {
     /// so podcast apps can stream them (the feed itself is behind the same
     /// auth, so the credentials never travel in the clear beyond it)
     pub ship_auth: String,
+}
+
+fn gain_in_reach<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
+    let db = f64::deserialize(d)?;
+    Ok(if db.is_nan() { 0.0 } else { db.clamp(-20.0, 20.0) })
 }
 
 impl Default for Config {
@@ -94,6 +101,14 @@ mod tests {
         assert_eq!(c.threshold_chars, 900);
         assert_eq!((c.continue_days, c.speech_gain_db), (0, -2.0));
         assert_eq!(c.kokoro_voice, "bm_lewis");
+    }
+
+    #[test]
+    fn the_speech_gain_stays_in_reach() {
+        for (written, read) in [("3", 3.0), ("-4.5", -4.5), ("90", 20.0), ("-7000.0", -20.0), ("inf", 20.0), ("nan", 0.0)] {
+            let c: Config = toml::from_str(&format!("speech_gain_db = {written}")).unwrap();
+            assert_eq!(c.speech_gain_db, read, "{written}");
+        }
     }
 
     #[test]

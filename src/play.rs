@@ -386,9 +386,7 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
         Tier::Rich => {
             let mut kokoro = engine::kokoro_engine(cfg, voice);
             let mut piper = engine::piper_engine(cfg, None);
-            // A fallback that cannot speak would only start an item that never
-            // makes a sound, and hide the error that matters.
-            let fallback = if piper_ok { Some(&mut piper as &mut dyn Synth) } else { None };
+            let fallback = if engine::falls_back(tier, piper_ok) { Some(&mut piper as &mut dyn Synth) } else { None };
             speak_on(base, &mpv, &mut kokoro, fallback, &paras, &kinds, &title, &source, ours)
         }
     };
