@@ -122,12 +122,20 @@ pub enum Step {
     Settle(Pending),
 }
 
+/// A removal that was made.
+#[derive(Debug)]
+pub struct Made {
+    pub pending: Pending,
+    /// The player did not take the stop, and why: it may still be heard.
+    pub not_stopped: Option<String>,
+}
+
 /// How a step ended; errors in the engine's own words.
 #[derive(Debug)]
 pub enum Ended {
     Quietly(Result<(), String>),
     /// `None`: there was nothing left to remove.
-    Removed(Result<Option<Pending>, String>),
+    Removed(Result<Option<Made>, String>),
     Undone(Pending, Result<(), String>),
 }
 
@@ -162,20 +170,21 @@ impl Step {
     }
 }
 
-fn remove(base: &Path, ask: Ask) -> anyhow::Result<Option<Pending>> {
+fn remove(base: &Path, ask: Ask) -> anyhow::Result<Option<Made>> {
+    let made = |pending| Made { pending, not_stopped: None };
     Ok(match ask {
         Ask::Trash { slug } => {
             let title = ear::shelf::trash_item(base, &slug)?;
-            Some(Pending::Shelf { slug, title })
+            Some(made(Pending::Shelf { slug, title }))
         }
         Ask::Leave { item, title, seen } => {
-            let place = continued::remove(base, &item, seen)?;
+            let continued::Removed { place, not_stopped } = continued::remove(base, &item, seen)?;
             let title = if let Place::Session(p) = &place { p.title.clone() } else { title };
-            Some(Pending::Left { place, title, at: crate::jobs::now_epoch() })
+            Some(Made { pending: Pending::Left { place, title, at: crate::jobs::now_epoch() }, not_stopped })
         }
         Ask::Clear { items, activation } => {
             let places = continued::clear(base, &items, activation)?;
-            (!places.is_empty()).then(|| Pending::Cleared { places, at: crate::jobs::now_epoch() })
+            (!places.is_empty()).then(|| made(Pending::Cleared { places, at: crate::jobs::now_epoch() }))
         }
     })
 }
@@ -186,6 +195,8 @@ pub enum Say {
     Nothing,
     /// Offer Undo for the removal now pending, in these words.
     Offer(String),
+    /// As `Offer`, but the player did not stop, for this reason.
+    OfferNotStopped(String, String),
     /// Undo failed; it is still pending and can be tried again.
     UndoFailed(String),
     Failed(String),
@@ -202,6 +213,8 @@ pub struct Removal {
     pending: Option<Pending>,
     /// A step runs on a background thread. For a removal, what it is about.
     running: Option<String>,
+    /// That step is an Undo.
+    undoing: bool,
     waiting: VecDeque<Ask>,
     /// Rows gone for good that the last look at the library may still have.
     lately: Vec<(Gone, Instant)>,
@@ -238,13 +251,26 @@ impl Removal {
     /// as after a double click.
     pub fn has(&self, ask: &Ask) -> bool {
         let about = ask.about();
-        self.running.as_ref() == Some(&about) || self.waiting.iter().any(|a| a.about() == about)
+        // What waits with nothing under way was held back by an Undo that
+        // failed: asking again gets it going.
+        self.running.as_ref().is_some_and(|r| *r == about || self.waits(&about))
+    }
+
+    fn waits(&self, about: &str) -> bool {
+        self.waiting.iter().any(|a| a.about() == about)
+    }
+
+    /// Whether an Undo is under way.
+    pub fn undoing(&self) -> bool {
+        self.undoing
     }
 
     /// Asks for a removal, which makes the pending one final. The step to
     /// run now, or `None` when it waits for the one under way.
     pub fn ask(&mut self, ask: Ask) -> Option<Step> {
-        self.waiting.push_back(ask);
+        if !self.waits(&ask.about()) {
+            self.waiting.push_back(ask);
+        }
         self.next()
     }
 
@@ -265,6 +291,7 @@ impl Removal {
     pub fn undo(&mut self) -> Option<Step> {
         let p = self.pending.take()?;
         self.running.get_or_insert_default();
+        self.undoing = true;
         Some(Step::Undo(p))
     }
 
@@ -277,27 +304,33 @@ impl Removal {
     }
 
     /// Takes in how the step under way ended: what to say, and the step to
-    /// run next if something waited.
+    /// run next if something waited. After an Undo that failed nothing is
+    /// next: that would make final what the person asked to have back. What
+    /// waits goes on once this one is settled either way.
     pub fn ended(&mut self, e: Ended) -> (Say, Option<Step>) {
         self.running = None;
+        self.undoing = false;
         let say = match e {
             Ended::Quietly(Ok(())) | Ended::Removed(Ok(None)) | Ended::Undone(_, Ok(())) => Say::Nothing,
             Ended::Quietly(Err(raw)) | Ended::Removed(Err(raw)) => Say::Failed(raw),
-            Ended::Removed(Ok(Some(p))) => {
-                let text = p.notice_text();
-                self.pending = Some(p);
-                Say::Offer(text)
+            Ended::Removed(Ok(Some(Made { pending, not_stopped }))) => {
+                let text = pending.notice_text();
+                self.pending = Some(pending);
+                match not_stopped {
+                    Some(why) => Say::OfferNotStopped(text, why),
+                    None => Say::Offer(text),
+                }
             }
             Ended::Undone(p, Err(raw)) => {
                 self.pending = Some(p);
-                Say::UndoFailed(raw)
+                return (Say::UndoFailed(raw), None);
             }
         };
         let next = self.next();
         // The next removal makes this one final: its Undo is never offered.
-        match (say, &next) {
-            (Say::Offer(_) | Say::UndoFailed(_), Some(_)) => (Say::Nothing, next),
-            (say, _) => (say, next),
+        match say {
+            Say::Offer(_) if next.is_some() => (Say::Nothing, next),
+            say => (say, next),
         }
     }
 }
@@ -481,6 +514,62 @@ mod tests {
         let step = r.undo();
         assert_eq!(run(&mut r, base, step), Say::Nothing, "Undo again works");
         assert!(on_shelf(base, "a"));
+    }
+
+    #[test]
+    fn an_undo_that_fails_is_not_made_final_by_what_waited() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        put(base, "a", "Book A");
+        put(base, "b", "Book B");
+        let mut r = Removal::default();
+        remove(&mut r, base, trash("a"));
+        std::fs::rename(base.join("shelf/.trash/a.ogg"), base.join("aside.ogg")).unwrap();
+        let undo = r.undo().unwrap();
+        assert!(r.undoing());
+        assert!(r.ask(trash("b")).is_none(), "asked for while the Undo runs");
+        let (say, next) = r.ended(undo.run(base));
+        assert!(matches!(say, Say::UndoFailed(_)) && next.is_none() && !r.undoing());
+        assert_eq!(r.gone().trashed, ["shelf:a"], "still pending");
+        assert!(base.join("shelf/.trash/a.json").exists() && on_shelf(base, "b"));
+        // Undo again works, and then B has its turn.
+        std::fs::rename(base.join("aside.ogg"), base.join("shelf/.trash/a.ogg")).unwrap();
+        let step = r.undo();
+        assert_eq!(run(&mut r, base, step), Say::Offer("Removed Book B.".into()));
+        assert!(on_shelf(base, "a") && in_trash(base, "b"));
+    }
+
+    #[test]
+    fn pressing_a_held_back_removal_again_makes_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        put(base, "a", "Book A");
+        put(base, "b", "Book B");
+        let mut r = Removal::default();
+        remove(&mut r, base, trash("a"));
+        let undo = r.undo().unwrap();
+        assert!(r.ask(trash("b")).is_none() && r.has(&trash("b")));
+        assert!(r.ended(undo.cut_short()).1.is_none());
+        assert!(!r.has(&trash("b")));
+        assert_eq!(remove(&mut r, base, trash("b")), Say::Offer("Removed Book B.".into()));
+        assert!(r.waiting.is_empty());
+    }
+
+    #[test]
+    fn a_player_that_did_not_stop_is_said_even_when_more_waits() {
+        let mut r = Removal::default();
+        let made = || Ended::Removed(Ok(Some(Made {
+            pending: Pending::Left { place: Place::Session(point("s1")), title: "Talk s1".into(), at: 9 },
+            not_stopped: Some("timed out".into()),
+        })));
+        r.ask(leave("s1")).unwrap();
+        let said = Say::OfferNotStopped("Removed Talk s1.".into(), "timed out".into());
+        assert_eq!(r.ended(made()).0, said);
+        r.ask(leave("s1")).unwrap();
+        r.ask(leave("s2"));
+        let (say, next) = r.ended(made());
+        assert_eq!(say, said);
+        assert!(next.is_some());
     }
 
     #[test]

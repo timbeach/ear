@@ -186,6 +186,11 @@ impl Mpv {
         bail!("mpv started but its IPC socket never appeared at {}", p.display());
     }
 
+    /// Whether a player listens on this socket now.
+    pub fn is_up(&self) -> bool {
+        !(real_player_forbidden() && is_real_socket(&self.sock_path)) && UnixStream::connect(&self.sock_path).is_ok()
+    }
+
     pub fn cmd(&self, args: Vec<Value>) -> Result<Value> {
         // A handle made with `Mpv::at` on the real socket path is refused
         // too, so nothing a test does can send the real player a command.

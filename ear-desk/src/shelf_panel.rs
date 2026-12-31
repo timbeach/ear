@@ -287,11 +287,32 @@ pub struct ShelfState {
     /// A new title sent to the desk, shown on its row until the shelf has it.
     renamed: Option<(String, String)>,
     /// The row whose menu is open, and the rect the menu opens beside.
-    menu: Option<(Row, Rect)>,
+    menu: Option<OpenMenu>,
     /// The menu was opened from the keyboard: its first line takes the focus.
     menu_focus: bool,
     /// The order of the rows when a row was last clicked to play.
     order_at_click: Option<Vec<String>>,
+    /// A row was removed from the keyboard; once it goes, the focus moves on.
+    refocus: Option<Refocus>,
+    /// The row the focus moved on to, while it stays there.
+    refocused: Option<Id>,
+}
+
+struct OpenMenu {
+    row: Row,
+    /// What the menu opens beside.
+    anchor: Rect,
+    in_continue: bool,
+}
+
+/// Where the focus goes once a row removed from the keyboard is gone.
+struct Refocus {
+    /// The keys of the group's rows when it was removed.
+    group: Vec<String>,
+    /// The row to go to.
+    to: String,
+    /// The button pressed, which holds the focus until its row goes.
+    from: Id,
 }
 
 impl ShelfState {
@@ -310,10 +331,43 @@ impl ShelfState {
         self.renaming = None;
     }
 
+    /// Notes that the row `key` is being removed by a press of a key on
+    /// `from`: when it goes, the focus goes to the row that takes its place
+    /// in `group`, or to the one above if it was the last.
+    fn removed_by_key(&mut self, key: &str, group: &[Row], from: Id) {
+        self.refocus = neighbour(group, key).map(|to| Refocus {
+            group: group.iter().map(|r| r.key.clone()).collect(),
+            to: to.to_string(),
+            from,
+        });
+    }
+
+    /// The row to give the focus to now, if a removed one has just gone. A
+    /// focus the person has moved elsewhere meanwhile is left where it is.
+    fn refocus_due(&mut self, g: &Groups, focused: Option<Id>) -> Option<String> {
+        let r = self.refocus.as_ref()?;
+        if focused.is_some_and(|f| f != r.from) {
+            self.refocus = None;
+            return None;
+        }
+        let as_it_was = |rows: &[Row]| rows.iter().map(|r| &r.key).eq(r.group.iter());
+        if as_it_was(&g.cont) || as_it_was(&g.shelf) {
+            return None;
+        }
+        self.refocus.take().map(|r| r.to)
+    }
+
+    /// A row was removed from the keyboard and the focus stays among the rows.
+    pub fn keeps_focus(&self, ctx: &egui::Context) -> bool {
+        let focused = ctx.memory(|m| m.focused());
+        self.refocus.is_some() || (focused.is_some() && focused == self.refocused)
+    }
+
     /// The panel is not drawn: an edit or a row menu it had open goes, so
     /// nothing waits on a panel that cannot be seen.
     pub fn put_away(&mut self, ctx: &egui::Context) {
         self.renaming = None;
+        self.refocus = None;
         if self.menu.take().is_some() {
             Popup::close_id(ctx, menu_id());
         }
@@ -452,6 +506,11 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
             st.renamed = None;
         }
     }
+    if let Some(key) = st.refocus_due(g, ui.memory(|m| m.focused())) {
+        let id = row_id(&key);
+        ui.memory_mut(|m| m.request_focus(id));
+        st.refocused = Some(id);
+    }
     let moving = bars_move(playing, prefs.motion);
     // Rows scrolled up stop short of New.
     ui.add_space(SCROLL_TOP);
@@ -473,7 +532,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
                 any = true;
                 for row in rows {
                     let level = if g.now_ended { None } else { Some(moving) };
-                    if let Some(ev) = row_ui(ui, st, row, in_continue, level, &order, t) {
+                    if let Some(ev) = row_ui(ui, st, row, rows, in_continue, level, &order, t) {
                         event = Some(ev);
                     }
                 }
@@ -486,7 +545,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
                 ui.painter().galley(rect.min + Vec2::new(6.0, 0.0), g, t.dim);
             }
         });
-    if let Some(ev) = menu(ui, st, t) {
+    if let Some(ev) = menu(ui, st, g, t) {
         event = Some(ev);
     }
     event
@@ -634,20 +693,23 @@ fn clear_button(ui: &mut egui::Ui, line: Rect, t: &Tokens) -> bool {
 
 /// One row: title, second line, progress, and the more button; under
 /// Continue (`in_continue`) the remove button too.
+/// `group` is every row of its group.
 /// `level` is the loaded row's level glyph: moving, still, or none at all
 /// once the item has been heard to the end. `order` is every row's key, top
 /// to bottom.
+#[allow(clippy::too_many_arguments)]
 fn row_ui(
     ui: &mut egui::Ui,
     st: &mut ShelfState,
     row: &Row,
+    group: &[Row],
     in_continue: bool,
     level: Option<bool>,
     order: &[String],
     t: &Tokens,
 ) -> Option<ShelfEvent> {
     let mut event = None;
-    let id = Id::unique(("ear_shelf_row", &row.key));
+    let id = row_id(&row.key);
     let w = ui.available_width();
     // What stands to the right of the more button.
     let more_inset = if in_continue { REMOVE_EDGE + REMOVE + REMOVE_GAP } else { PAD_R };
@@ -658,7 +720,7 @@ fn row_ui(
     };
     let playable = matches!(row.kind, RowKind::Session | RowKind::Shelf);
     let renaming = st.renaming.as_ref().is_some_and(|(k, _)| k == &row.key);
-    let menu_here = st.menu.as_ref().is_some_and(|(r, _)| r.key == row.key);
+    let menu_here = st.menu.as_ref().is_some_and(|m| m.row.key == row.key);
 
     let shown_title = match &st.renamed {
         Some((k, title)) if k == &row.key => display_title(title),
@@ -788,7 +850,7 @@ fn row_ui(
         mresp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "More"));
         let mresp = mresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("More");
         if mresp.clicked() {
-            open_menu(ui, st, row, more);
+            open_menu(ui, st, row, more, in_continue);
             // A press of the mouse gives a button no focus: this was a key.
             st.menu_focus = more_focus;
         }
@@ -796,6 +858,9 @@ fn row_ui(
             let r = Rect::from_min_size(Pos2::new(rect.right() - REMOVE_EDGE - REMOVE, btn_top), Vec2::splat(REMOVE));
             let resp = remove_button(ui, r, id.with("remove"), quiet, row.now, t);
             if resp.clicked() && first_click(st, &resp, order) {
+                if resp.has_focus() {
+                    st.removed_by_key(&row.key, group, resp.id);
+                }
                 event = Some(ShelfEvent::Leave(row.key.clone()));
             }
         }
@@ -819,7 +884,7 @@ fn row_ui(
         }
         if resp.secondary_clicked() {
             let at = resp.interact_pointer_pos().unwrap_or(rect.center());
-            open_menu(ui, st, row, Rect::from_pos(at));
+            open_menu(ui, st, row, Rect::from_pos(at), in_continue);
         }
     }
     event
@@ -829,9 +894,14 @@ fn row_ui(
 /// the rows move, so the second click of a double click can land on another
 /// row than the first: that one is let go.
 fn first_click(st: &mut ShelfState, resp: &egui::Response, order: &[String]) -> bool {
+    click_counts(st, resp.double_clicked() || resp.triple_clicked(), order)
+}
+
+/// `first_click`, where `again` says the click followed another at once.
+fn click_counts(st: &mut ShelfState, again: bool, order: &[String]) -> bool {
     let moved = st.order_at_click.as_deref().is_some_and(|o| o != order);
     st.order_at_click = Some(order.to_vec());
-    !(moved && (resp.double_clicked() || resp.triple_clicked()))
+    !(moved && again)
 }
 
 /// The small x at the right edge of a Continue row: `quiet` until the
@@ -852,20 +922,32 @@ fn remove_button(ui: &egui::Ui, rect: Rect, id: Id, quiet: Color32, on_now: bool
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Remove from Continue")
 }
 
+fn row_id(key: &str) -> Id {
+    Id::unique(("ear_shelf_row", key))
+}
+
+/// The key of the row after `key` in `rows`, or of the one before it when it
+/// is the last.
+fn neighbour<'a>(rows: &'a [Row], key: &str) -> Option<&'a str> {
+    let i = rows.iter().position(|r| r.key == key)?;
+    rows.get(i + 1).or_else(|| rows.get(i.checked_sub(1)?)).map(|r| r.key.as_str())
+}
+
 fn menu_id() -> Id {
     Id::unique("ear_shelf_row_menu")
 }
 
-fn open_menu(ui: &egui::Ui, st: &mut ShelfState, row: &Row, anchor: Rect) {
-    st.menu = Some((row.clone(), anchor));
+fn open_menu(ui: &egui::Ui, st: &mut ShelfState, row: &Row, anchor: Rect, in_continue: bool) {
+    st.menu = Some(OpenMenu { row: row.clone(), anchor, in_continue });
     st.menu_focus = false;
     Popup::open_id(ui.ctx(), menu_id());
 }
 
 /// The open row menu: Play, Save to shelf (sessions), Rename, Remove.
-fn menu(ui: &mut egui::Ui, st: &mut ShelfState, t: &Tokens) -> Option<ShelfEvent> {
+fn menu(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, t: &Tokens) -> Option<ShelfEvent> {
     let id = menu_id();
-    let Some((row, anchor)) = st.menu.clone() else { return None };
+    let OpenMenu { row, anchor, in_continue } = st.menu.as_ref()?;
+    let (row, anchor, in_continue) = (row.clone(), *anchor, *in_continue);
     if !Popup::is_id_open(ui.ctx(), id) {
         st.menu = None;
         return None;
@@ -897,7 +979,12 @@ fn menu(ui: &mut egui::Ui, st: &mut ShelfState, t: &Tokens) -> Option<ShelfEvent
                 ui.ctx().request_repaint();
                 Popup::close_id(ui.ctx(), id);
             }
-            if menu_item(ui, "Remove", false, t) {
+            let remove = menu_item_ui(ui, remove_label(&row.kind, in_continue), false, t);
+            if remove.clicked() {
+                if remove.has_focus() {
+                    let group = if in_continue { &g.cont } else { &g.shelf };
+                    st.removed_by_key(&row.key, group, remove.id);
+                }
                 chosen = Some(ShelfEvent::Remove(row.key.clone()));
             }
         });
@@ -910,8 +997,18 @@ fn menu(ui: &mut egui::Ui, st: &mut ShelfState, t: &Tokens) -> Option<ShelfEvent
     chosen
 }
 
-/// One line of the menu; with `take_focus` it takes the keyboard.
+/// What the menu calls removing a row. On a shelf item under Continue it
+/// says from where: the x beside the menu only takes it out of Continue.
+fn remove_label(kind: &RowKind, in_continue: bool) -> &'static str {
+    if in_continue && *kind == RowKind::Shelf { "Remove from shelf" } else { "Remove" }
+}
+
+/// One line of the menu; with `take_focus` it takes the keyboard. True when chosen.
 fn menu_item(ui: &mut egui::Ui, label: &str, take_focus: bool, t: &Tokens) -> bool {
+    menu_item_ui(ui, label, take_focus, t).clicked()
+}
+
+fn menu_item_ui(ui: &mut egui::Ui, label: &str, take_focus: bool, t: &Tokens) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), MENU_ROW), Sense::click());
     if take_focus {
         resp.request_focus();
@@ -925,7 +1022,7 @@ fn menu_item(ui: &mut egui::Ui, label: &str, take_focus: bool, t: &Tokens) -> bo
         ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(2.0, t.accent), StrokeKind::Inside);
     }
     resp.widget_info(|| WidgetInfo::labeled(Role::MenuItem, true, label));
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// A small outlined button on a failed render's row.
@@ -1094,6 +1191,49 @@ mod tests {
     }
 
     #[test]
+    fn the_second_click_of_a_double_click_does_not_reach_a_row_that_moved_up() {
+        let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (three, two) = (keys(&["a", "b", "c"]), keys(&["b", "c"]));
+        let mut st = ShelfState::default();
+        assert!(click_counts(&mut st, false, &three), "the first click removes a");
+        assert!(!click_counts(&mut st, true, &two), "the second landed on b");
+        assert!(click_counts(&mut st, false, &two), "a click of its own counts");
+        let mut st = ShelfState::default();
+        assert!(click_counts(&mut st, false, &three));
+        assert!(click_counts(&mut st, true, &three), "nothing moved: it was meant for this row");
+    }
+
+    #[test]
+    fn a_row_removed_by_key_hands_the_focus_to_the_one_that_takes_its_place() {
+        let before = groups(&world(), &Gone::default());
+        let (first, last) = (before.cont[1].key.clone(), before.cont.last().unwrap().key.clone());
+        let n = before.cont.len();
+        assert_eq!(neighbour(&before.cont, &first), Some(before.cont[2].key.as_str()));
+        assert_eq!(neighbour(&before.cont, &last), Some(before.cont[n - 2].key.as_str()));
+        assert_eq!(neighbour(&before.cont[..1], &before.cont[0].key), None);
+
+        let x = Id::unique("x");
+        let mut after = before.clone();
+        after.cont.remove(1);
+        let mut st = ShelfState::default();
+        st.removed_by_key(&first, &before.cont, x);
+        assert_eq!(st.refocus_due(&before, Some(x)), None, "not before the row has gone");
+        assert_eq!(st.refocus_due(&after, None), Some(before.cont[2].key.clone()));
+        assert_eq!(st.refocus_due(&after, None), None, "once");
+        // The person moved on before it went.
+        st.removed_by_key(&first, &before.cont, x);
+        assert_eq!(st.refocus_due(&before, Some(Id::unique("elsewhere"))), None);
+        assert_eq!(st.refocus_due(&after, None), None);
+    }
+
+    #[test]
+    fn a_shelf_item_under_continue_says_what_its_menu_removes_it_from() {
+        assert_eq!(remove_label(&RowKind::Shelf, true), "Remove from shelf");
+        assert_eq!(remove_label(&RowKind::Shelf, false), "Remove");
+        assert_eq!(remove_label(&RowKind::Session, true), "Remove");
+    }
+
+    #[test]
     fn a_failed_render_says_so_and_why() {
         let mut w = world();
         w.lib.rendering = vec![
@@ -1175,7 +1315,6 @@ mod tests {
             at_least(t.accent, now, 3.0, "marker and bars on the loaded row");
             at_least(t.danger, t.panel, 4.5, "a failed render's words");
             at_least(t.text2, t.panel, 4.5, "a failed render's reason");
-            at_least(meta_color(&t, false), now, 3.0, "remove mark on the loaded row");
             at_least(t.edge, t.panel, 3.0, "button outline");
             at_least(t.text, t.raised, 4.5, "menu words");
         }

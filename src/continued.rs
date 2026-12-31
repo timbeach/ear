@@ -25,6 +25,15 @@ pub enum Place {
     Shelf { slug: String, secs: f64, saved_at: u64 },
 }
 
+/// What `remove` did.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Removed {
+    pub place: Place,
+    /// It was the loaded item, and the player did not take the stop: why. It
+    /// may still be heard.
+    pub not_stopped: Option<String>,
+}
+
 fn is_active(st: &State, item: &Item) -> bool {
     match item {
         Item::Session(id) => st.active_session.as_ref() == Some(id),
@@ -60,7 +69,7 @@ fn keep_files(st: &mut State, place: &Place) {
 /// stopped too, and its place is the one the player had reached. `seen` is
 /// the place to go by when neither the player nor the state has one, as for
 /// an item just heard to its end.
-pub fn remove(base: &Path, item: &Item, seen: Option<Place>) -> Result<Place> {
+pub fn remove(base: &Path, item: &Item, seen: Option<Place>) -> Result<Removed> {
     remove_with(base, item, seen, || Mpv::connect().ok())
 }
 
@@ -72,7 +81,7 @@ pub fn remove(base: &Path, item: &Item, seen: Option<Place>) -> Result<Place> {
 /// state goes before the stop, as in `stop_at`: a synthesis loop still
 /// running then has nothing to feed, and nothing takes the sudden silence
 /// for the item having ended.
-fn remove_with(base: &Path, item: &Item, seen: Option<Place>, player: impl FnOnce() -> Option<Mpv>) -> Result<Place> {
+fn remove_with(base: &Path, item: &Item, seen: Option<Place>, player: impl Fn() -> Option<Mpv>) -> Result<Removed> {
     let before = session::load_state(base);
     let mpv = if is_active(&before, item) { player() } else { None };
     let live = mpv.as_ref().and_then(|m| live_place(base, m, &before, item));
@@ -87,10 +96,11 @@ fn remove_with(base: &Path, item: &Item, seen: Option<Place>, player: impl FnOnc
         Some((place, active))
     })?;
     let Some((place, active)) = removed else { bail!("no resume point for that session") };
-    if let Some(mpv) = mpv.filter(|_| active) {
-        let _ = mpv.stop();
-    }
-    Ok(place)
+    // It may have become the active one only after the first look.
+    let mpv = if active { mpv.or_else(player) } else { None };
+    // A player that has gone since plays nothing, which is what was wanted.
+    let failed = mpv.and_then(|m| m.stop().err().filter(|_| m.is_up()));
+    Ok(Removed { place, not_stopped: failed.map(|e| format!("{e:#}")) })
 }
 
 /// Where the player is in the active item, if it holds it.
@@ -209,7 +219,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         session::update_state(base, |st| st.resume = vec![point("a", 3, 50), point("b", 1, 60)]).unwrap();
-        let place = remove_with(base, &Item::Session("a".into()), None, no_player).unwrap();
+        let place = remove_with(base, &Item::Session("a".into()), None, no_player).unwrap().place;
         assert_eq!(place, Place::Session(point("a", 3, 50)));
         assert_eq!(session::load_state(base).resume, vec![point("b", 1, 60)]);
         restore(base, &[place]).unwrap();
@@ -228,7 +238,7 @@ mod tests {
             st.shelf_resume_at.insert("book".into(), 9);
         })
         .unwrap();
-        let place = remove_with(base, &Item::Shelf("book".into()), None, no_player).unwrap();
+        let place = remove_with(base, &Item::Shelf("book".into()), None, no_player).unwrap().place;
         let st = session::load_state(base);
         assert!(st.shelf_resume.is_empty() && st.shelf_resume_at.is_empty());
         assert!(base.join("shelf/book.ogg").exists());
@@ -254,7 +264,7 @@ mod tests {
                 st.resume = vec![point(&m.id, 0, 7)];
             })
             .unwrap();
-            let place = remove_with(base, &Item::Session(m.id.clone()), None, || Some(Mpv::at(sock.clone()))).unwrap();
+            let place = remove_with(base, &Item::Session(m.id.clone()), None, || Some(Mpv::at(sock.clone()))).unwrap().place;
             let Place::Session(p) = &place else { panic!("{place:?}") };
             assert_eq!((p.chunk_idx, p.secs, p.title.as_str()), (3, 3.5, "Talk"), "{engine}");
             let st = session::load_state(base);
@@ -268,6 +278,43 @@ mod tests {
         }
     }
 
+    /// A player that answers every stop with an error.
+    fn deaf_mpv(sock: &Path) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let mut line = String::new();
+                let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+                let e = if line.contains("stop") { "failed" } else { "success" };
+                let _ = writeln!(s, r#"{{"error":"{e}","data":null}}"#);
+            }
+        });
+    }
+
+    #[test]
+    fn a_player_that_does_not_stop_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let item = Item::Session("a".into());
+        let load = || {
+            session::update_state(base, |st| {
+                st.resume = vec![point("a", 3, 50)];
+                session::activate(st, Some("a".into()), None);
+            })
+            .unwrap()
+        };
+        load();
+        let sock = base.join("mpv.sock");
+        deaf_mpv(&sock);
+        let r = remove_with(base, &item, None, || Some(Mpv::at(sock.clone()))).unwrap();
+        assert!(r.not_stopped.is_some(), "it may still be heard");
+        assert_eq!(r.place, Place::Session(point("a", 3, 50)), "removed all the same");
+        load();
+        let gone = remove_with(base, &item, None, || Some(Mpv::at(base.join("gone.sock")))).unwrap();
+        assert_eq!(gone.not_stopped, None, "no player, nothing to hear");
+    }
+
     #[test]
     fn removing_the_loaded_shelf_item_stops_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -275,7 +322,7 @@ mod tests {
         let sock = base.join("mpv.sock");
         let rx = fake_mpv_with_props(&sock, &base.join("shelf/book.ogg"));
         session::update_state(base, |st| session::activate(st, None, Some("book".into()))).unwrap();
-        let place = remove_with(base, &Item::Shelf("book".into()), None, || Some(Mpv::at(sock))).unwrap();
+        let place = remove_with(base, &Item::Shelf("book".into()), None, || Some(Mpv::at(sock.clone()))).unwrap().place;
         assert!(matches!(place, Place::Shelf { secs, .. } if secs == 3.5));
         assert!(session::load_state(base).active_shelf.is_none());
         assert!(rx.try_iter().any(|c| c.contains("\"stop\"")));
@@ -286,7 +333,7 @@ mod tests {
         // Heard to its end: neither the state nor the player has it now.
         let dir = tempfile::tempdir().unwrap();
         let seen = Place::Session(point("s", 4, 70));
-        let got = remove_with(dir.path(), &Item::Session("s".into()), Some(seen.clone()), no_player).unwrap();
+        let got = remove_with(dir.path(), &Item::Session("s".into()), Some(seen.clone()), no_player).unwrap().place;
         assert_eq!(got, seen);
         restore(dir.path(), &[got]).unwrap();
         assert_eq!(session::load_state(dir.path()).resume, vec![point("s", 4, 70)]);

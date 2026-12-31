@@ -7,8 +7,9 @@ use crate::pending::{Ended, Say, Step};
 use crate::{data, shelf_panel, Desk};
 use ear::continued::Item;
 use eframe::egui;
+use std::collections::HashSet;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 impl Desk {
     /// Renames the item of a row on a background thread: its sidecar or
@@ -102,10 +103,9 @@ impl Desk {
     /// resume of the same session is ignored, so it cannot start twice, and
     /// the session reads as getting ready until its audio plays.
     pub(crate) fn spawn_resume(&mut self, sid: String, title: String, from_top: bool) {
-        if !self.resuming.insert(sid.clone()) {
+        if !self.starts.resume(&sid) {
             return;
         }
-        self.starts_abandoned = false;
         let (base, cfg) = (self.base.clone(), self.cfg.clone());
         let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
         let job = Job::Resume { sid: sid.clone(), title: title.clone(), from_top };
@@ -159,10 +159,9 @@ impl Desk {
     /// Starts a shelf item on a background thread: the player may first
     /// have to be started, which can take seconds.
     pub(crate) fn play_shelf(&mut self, slug: String) {
-        if !self.starting.insert(slug.clone()) {
+        if !self.starts.shelf_item(&slug) {
             return;
         }
-        self.starts_abandoned = false;
         let base = self.base.clone();
         let job = Job::PlayShelf { slug: slug.clone() };
         self.spawn_job(job, move || {
@@ -182,8 +181,7 @@ impl Desk {
             Payload::Text(_) => None,
         };
         if !to_shelf {
-            self.listen_submits += 1;
-            self.starts_abandoned = false;
+            self.starts.submitted();
         }
         let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
         let job = Job::Submit { payload: payload.clone(), to_shelf };
@@ -315,13 +313,13 @@ impl Desk {
             Report::Done { notice, job } => {
                 match &job {
                     Job::Submit { to_shelf: false, .. } => {
-                        self.listen_submits = self.listen_submits.saturating_sub(1);
+                        self.starts.submit_ended();
                     }
                     Job::Resume { sid, .. } => {
-                        self.resuming.remove(sid);
+                        self.starts.resuming.remove(sid);
                     }
                     Job::PlayShelf { slug } => {
-                        self.starting.remove(slug);
+                        self.starts.starting.remove(slug);
                     }
                     Job::SaveSession { sid, .. } => {
                         self.saving.remove(sid);
@@ -330,6 +328,9 @@ impl Desk {
                         }
                     }
                     Job::Rename { .. } if notice.is_some() => self.shelf.rename_failed(),
+                    // It may be back under Continue, to be saved again. The
+                    // engine still refuses a second save of the others.
+                    Job::DismissRender { .. } => self.saved.clear(),
                     Job::Respawn { slug } if notice.is_some() => {
                         self.respawning.remove(slug);
                     }
@@ -356,11 +357,8 @@ impl Desk {
             }
             Report::Opened(id) => self.notices.retire(id),
             Report::Listening(on) => {
-                self.listens = if on { self.listens + 1 } else { self.listens.saturating_sub(1) };
-                if on {
-                    self.starts_abandoned = false;
-                }
-                self.poller.set_listen_in_flight(self.listens > 0);
+                self.starts.listening(on);
+                self.poller.set_listen_in_flight(self.starts.listens > 0);
             }
             Report::Clipboard(Ok(text)) if text.trim().is_empty() => {
                 self.notices.push(Notice::info("Nothing copied yet. Copy some text first."));
@@ -374,13 +372,9 @@ impl Desk {
     /// Takes in how a step of a removal ended: says it, and runs the next
     /// step if something was asked for meanwhile.
     fn removal_ended(&mut self, ended: Ended) {
-        if let (Ended::Removed(Ok(Some(p))), Some(key)) = (&ended, self.loaded_key()) {
-            if p.removed(&key) {
-                // It was the loaded item: nothing is loaded now, whatever a
-                // job still making its next paragraph has yet to report.
-                self.starts_abandoned = true;
-                self.resuming.clear();
-                self.starting.clear();
+        if let (Ended::Removed(Ok(Some(m))), Some(key)) = (&ended, self.loaded_key()) {
+            if m.pending.removed(&key) {
+                self.starts.let_go(&key);
                 self.poller.let_go(key);
             }
         }
@@ -388,6 +382,17 @@ impl Desk {
         match say {
             Say::Nothing => {}
             Say::Offer(text) => self.removal_notice = Some(self.notices.push(Notice::with_undo(text))),
+            // One notice, since a second would wait behind the Undo while
+            // the sound goes on unexplained. It stays until it is closed.
+            Say::OfferNotStopped(text, why) => {
+                let n = Notice {
+                    detail: Some(why),
+                    action: next.is_none().then_some(NoticeAction::Undo),
+                    ..Notice::error(format!("{text} The player didn't stop, so you may still hear it."))
+                };
+                let id = self.notices.push(n);
+                self.removal_notice = next.is_none().then_some(id);
+            }
             // Still pending, nothing deleted: one notice that offers Undo
             // again for a fresh 8 seconds.
             Say::UndoFailed(raw) => {
@@ -403,6 +408,89 @@ impl Desk {
         }
         if let Some(step) = next {
             self.run_step(step);
+        }
+    }
+}
+
+/// The starts the desk has under way, by which it knows that something is
+/// getting ready before the player has it.
+#[derive(Default)]
+pub(crate) struct Starts {
+    /// Listens under way, between their text being ready and their end.
+    pub listens: usize,
+    /// Listen now submissions sent and not yet reported back.
+    submits: usize,
+    /// Sessions being resumed on a background thread: another Play for one
+    /// of them is ignored until it reports back.
+    pub resuming: HashSet<String>,
+    /// Shelf items being started on a background thread: another Play for
+    /// one of them is ignored until it reports back, so a second press while
+    /// the player starts up cannot start it twice.
+    pub starting: HashSet<String>,
+    /// The item they were for was removed: what they have yet to report no
+    /// longer counts as something getting ready.
+    abandoned: bool,
+}
+
+impl Starts {
+    /// A resume of session `id` begins; false when one is under way.
+    fn resume(&mut self, id: &str) -> bool {
+        let new = self.resuming.insert(id.to_string());
+        self.abandoned &= !new;
+        new
+    }
+
+    /// Shelf item `slug` is being started; false when it already is.
+    fn shelf_item(&mut self, slug: &str) -> bool {
+        let new = self.starting.insert(slug.to_string());
+        self.abandoned &= !new;
+        new
+    }
+
+    fn submitted(&mut self) {
+        self.submits += 1;
+        self.abandoned = false;
+    }
+
+    fn submit_ended(&mut self) {
+        self.submits = self.submits.saturating_sub(1);
+    }
+
+    fn listening(&mut self, on: bool) {
+        self.listens = if on { self.listens + 1 } else { self.listens.saturating_sub(1) };
+        self.abandoned &= !on;
+    }
+
+    /// The loaded item, with the row key `key`, was removed. Nothing is
+    /// loaded now, whatever a job still making its next paragraph has yet to
+    /// report; but another item whose Play was pressed meanwhile is still on
+    /// its way.
+    fn let_go(&mut self, key: &str) {
+        match shelf_panel::item_of(key) {
+            Some(Item::Session(id)) => self.resuming.remove(&id),
+            Some(Item::Shelf(slug)) => self.starting.remove(&slug),
+            None => false,
+        };
+        self.abandoned = self.resuming.is_empty() && self.starting.is_empty();
+    }
+
+    /// Whether a start is under way: a Listen now, a continue or a shelf
+    /// item, from the press until its job reports back.
+    pub fn in_flight(&self) -> bool {
+        let any = self.submits > 0 || self.listens > 0 || !self.starting.is_empty() || !self.resuming.is_empty();
+        any && !self.abandoned
+    }
+}
+
+/// Waits up to `wait` for the removal step under way to report, letting
+/// other reports go by. For closing the desk, when no frame takes them in.
+pub(crate) fn await_step(rx: &mpsc::Receiver<Report>, wait: Duration) -> Option<Ended> {
+    let until = Instant::now() + wait;
+    loop {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Report::Removal(ended)) => return Some(ended),
+            Ok(_) => {}
+            Err(_) => return None,
         }
     }
 }
@@ -500,6 +588,58 @@ fn opening_notice(inputs: &[String]) -> Option<Notice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_the_loaded_item_leaves_nothing_getting_ready() {
+        // A continue whose loop is still making a paragraph.
+        let mut s = Starts::default();
+        assert!(s.resume("a") && !s.resume("a"));
+        s.listening(true);
+        assert!(s.in_flight());
+        s.let_go("session:a");
+        assert!(!s.in_flight(), "at once, not when the paragraph is done");
+        // Played again meanwhile, it is getting ready again.
+        assert!(s.resume("a") && s.in_flight());
+
+        // The same for a Listen now, which no set names.
+        let mut s = Starts::default();
+        s.submitted();
+        s.listening(true);
+        s.let_go("session:new");
+        assert!(!s.in_flight());
+        s.listening(false);
+        s.submit_ended();
+        assert!(s.shelf_item("book") && s.in_flight(), "the next start counts");
+    }
+
+    #[test]
+    fn a_play_pressed_just_as_the_loaded_item_is_removed_still_counts() {
+        let mut s = Starts::default();
+        s.resume("a");
+        s.listening(true);
+        assert!(s.shelf_item("b"));
+        s.let_go("session:a");
+        assert!(s.in_flight(), "b is on its way");
+        assert!(!s.shelf_item("b"), "and a second press does not start it twice");
+        let mut s = Starts::default();
+        s.resume("b");
+        s.let_go("session:a");
+        assert!(s.in_flight() && !s.resume("b"));
+    }
+
+    #[test]
+    fn closing_waits_for_an_undo_but_not_for_ever() {
+        let (tx, rx) = mpsc::channel();
+        assert!(await_step(&rx, Duration::from_millis(20)).is_none());
+        let sender = std::thread::spawn(move || {
+            let _ = tx.send(Report::Listening(false));
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = tx.send(Report::Removal(Ended::Quietly(Ok(()))));
+        });
+        assert!(matches!(await_step(&rx, Duration::from_secs(10)), Some(Ended::Quietly(Ok(())))));
+        sender.join().unwrap();
+        assert!(await_step(&rx, Duration::from_secs(10)).is_none(), "nobody left to report");
+    }
 
     #[test]
     fn a_job_that_panics_still_says_how_it_ended() {

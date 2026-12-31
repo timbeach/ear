@@ -102,10 +102,8 @@ struct Desk {
     picking: bool,
     /// The sheet was open when the picker took over; it comes back after.
     sheet_before_pick: bool,
-    /// Listens under way, between their text being ready and their end.
-    listens: usize,
-    /// Listen now submissions sent and not yet reported back.
-    listen_submits: usize,
+    /// The starts under way, from the press until each reports back.
+    starts: jobs::Starts,
     /// What the poller was last told about `start_in_flight`.
     poller_told_starting: bool,
     /// What the desk has to tell the user, shown just above the player.
@@ -123,16 +121,6 @@ struct Desk {
     removal: pending::Removal,
     /// The notice offering that Undo.
     removal_notice: Option<NoticeId>,
-    /// Sessions being resumed on a background thread: another Play for
-    /// one of them is ignored until it reports back.
-    resuming: HashSet<String>,
-    /// Shelf items being started on a background thread: another Play for
-    /// one of them is ignored until it reports back, so a second press while
-    /// the player starts up cannot start it twice.
-    starting: HashSet<String>,
-    /// The item those starts were for was removed: what they have yet to
-    /// report no longer counts as something getting ready.
-    starts_abandoned: bool,
     /// Sessions saved to the shelf: the end card does not offer it again.
     saved: HashSet<String>,
     /// Sessions being saved now; the end card's button waits meanwhile.
@@ -188,8 +176,7 @@ impl Desk {
             door_shown: false,
             picking: false,
             sheet_before_pick: false,
-            listens: 0,
-            listen_submits: 0,
+            starts: jobs::Starts::default(),
             poller_told_starting: false,
             notices,
             notice_clock: None,
@@ -198,9 +185,6 @@ impl Desk {
             field_focused: false,
             removal: pending::Removal::default(),
             removal_notice: None,
-            resuming: HashSet::new(),
-            starting: HashSet::new(),
-            starts_abandoned: false,
             saved: HashSet::new(),
             saving: HashSet::new(),
             respawning: HashMap::new(),
@@ -766,8 +750,7 @@ impl Desk {
     /// shelf item, from the press until its job reports back. With nothing
     /// loaded yet, the player shows it as getting ready.
     fn start_in_flight(&self) -> bool {
-        let any = self.listen_submits > 0 || self.listens > 0 || !self.starting.is_empty() || !self.resuming.is_empty();
-        any && !self.starts_abandoned
+        self.starts.in_flight()
     }
 
     /// Voices are usable: the poller found them, or a download this desk
@@ -831,7 +814,8 @@ fn notice_step(clock: &mut Option<f64>, now: f64, covered: bool) -> Option<f32> 
     Some((now - then).max(0.0) as f32)
 }
 
-/// How long closing the desk waits for the player to save the place and stop.
+/// How long closing the desk waits for an Undo under way, and then for the
+/// player to save the place and stop.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// A shelf item with sound but no paragraph text, while the player holds
@@ -862,7 +846,15 @@ impl eframe::App for Desk {
     /// place is saved and the player stops, whatever started it. Shelf
     /// renders run in processes of their own and carry on.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(step) = self.removal.finish() {
+        // An Undo just pressed is let through first: the next start would
+        // delete what it has not put back yet.
+        if self.removal.undoing() {
+            match jobs::await_step(&self.bg_rx, CLOSE_WAIT) {
+                Some(pending::Ended::Undone(_, Ok(()))) => {}
+                Some(e) => eprintln!("ear: could not undo the removal: {e:?}"),
+                None => eprintln!("ear: undoing the removal did not end in time"),
+            }
+        } else if let Some(step) = self.removal.finish() {
             if let pending::Ended::Quietly(Err(e)) = step.run(&self.base) {
                 eprintln!("ear: could not finish removing: {e}");
             }
@@ -939,7 +931,8 @@ impl Desk {
         let door = self.world.phase == Phase::Nothing;
         if door {
             self.composer.sheet_open = false;
-            if !self.door_shown {
+            // Unless the keyboard just removed a row and stays in the panel.
+            if !self.door_shown && !self.shelf.keeps_focus(ctx) {
                 self.composer.focus_box();
             }
         }
