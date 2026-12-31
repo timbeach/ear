@@ -648,7 +648,7 @@ pub fn seek_to_paragraph(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::engine::FakeSynth;
+    use crate::engine::{FakeSynth, Picky};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
@@ -827,6 +827,51 @@ pub(crate) mod tests {
         let mut fake = FakeSynth { fail_on: Some(1), ..FakeSynth::new() };
         let paras = vec!["a".to_string(), "b".to_string()];
         assert!(run_session(dir.path(), &mpv, &mut fake, &paras, &[], "T", "t").is_err());
+    }
+
+    #[test]
+    fn a_listen_carries_on_past_paragraphs_the_voice_cannot_speak() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let hash = "f".repeat(60);
+        let long = "a long paragraph with nothing in it to stop at anywhere";
+        // Four in a row: a list of hashes must not end the item either.
+        let paras: Vec<String> = ["first", long, &hash, &hash, &hash, &hash, "last"].map(String::from).to_vec();
+        let mut eng = Picky { budget: 40, refuses: "\0", spoke: vec![] };
+        let id = run_session(dir.path(), &Mpv::at(sock), &mut eng, &paras, &[], "T", "t").unwrap();
+        assert_eq!(eng.spoke.last().map(String::as_str), Some("last"));
+        let m = session::load_manifest(dir.path(), &id).unwrap();
+        assert_eq!(m.chunks, paras, "the text is untouched");
+        let secs: Vec<f64> = session::load_durations(dir.path(), &m).into_iter().map(Option::unwrap).collect();
+        let want = [0.05, 0.1, 0.4, 0.4, 0.4, 0.4, 0.05];
+        assert!(secs.iter().zip(want).all(|(s, w)| (s - w).abs() < 0.002), "{secs:?}");
+        assert_eq!(rx.try_iter().filter(|c| c.contains("loadfile")).count(), 7, "one file for each paragraph");
+    }
+
+    #[test]
+    fn a_resume_carries_on_past_a_paragraph_the_voice_cannot_speak() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let _rx = fake_mpv(&sock);
+        let mpv = Mpv::at(sock);
+        let m = session_with_resume(dir.path(), &[0, 1, 2], 1);
+        let r = resume_session_at(dir.path(), &Config::default(), &mpv, &m.id).unwrap();
+        let mut eng = Picky { budget: 40, refuses: "p3", spoke: vec![] };
+        continue_session_at(dir.path(), &mpv, &mut eng, &m, r.missing_from.unwrap(), r.activation).unwrap();
+        assert_eq!(eng.spoke.last().map(String::as_str), Some("p4"));
+        assert!((crate::wav::wav_duration_secs(&m.chunk_path(dir.path(), 3)).unwrap() - 0.4).abs() < 0.002);
+    }
+
+    #[test]
+    fn a_voice_that_can_speak_nothing_still_stops_the_listen() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        let mut eng = Picky { budget: 0, refuses: "\0", spoke: vec![] };
+        let paras = vec!["a".to_string(), "b".to_string()];
+        assert!(run_session(dir.path(), &Mpv::at(sock), &mut eng, &paras, &[], "T", "t").is_err());
+        assert!(rx.try_recv().is_err(), "no silence was handed to the player");
     }
 
     /// Retires whatever is active, as `speak` does, returning the activation.

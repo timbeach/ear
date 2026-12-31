@@ -1,5 +1,6 @@
 use crate::config::{self, Config};
 use crate::level;
+use crate::wav;
 use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,20 @@ pub fn pick_tier(total_chars: usize, threshold: usize, force: Option<Tier>) -> T
     }
 }
 
+/// The error for text the voice took and could not speak, as against a voice
+/// that cannot run at all. Only this one makes `synth_into_place` try the
+/// text again in pieces.
+#[derive(Debug)]
+pub struct CannotSpeak(pub String);
+
+impl std::fmt::Display for CannotSpeak {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CannotSpeak {}
+
 pub trait Synth {
     fn name(&self) -> &'static str;
     fn voice(&self) -> &str;
@@ -40,6 +55,8 @@ pub trait Synth {
 /// so a chunk cut short by a kill never sits at `wav` looking finished. Every
 /// chunk anyone hears is made here, for the player and for the shelf alike.
 ///
+/// Text the voice cannot speak is no error: see `speak_what_it_can`.
+///
 /// The temporary file keeps its `.wav` name because the kokoro helper picks
 /// the audio format from the extension; being in a subfolder is what keeps it
 /// from counting as a chunk. Its name is this call's own, so a loop that was
@@ -53,14 +70,88 @@ pub fn synth_into_place(engine: &mut dyn Synth, text: &str, wav: &Path) -> Resul
     let partial_dir = dir.join(".partial");
     std::fs::create_dir_all(&partial_dir)?;
     let partial = partial_dir.join(format!("{}-{}-{name}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    let made = engine
-        .synth_chunk(text, &partial)
+    let made = speak_what_it_can(engine, text, &partial)
         .and_then(|()| level::level_wav(&partial, engine.gain_db()));
     if let Err(e) = made {
         let _ = std::fs::remove_file(&partial);
         return Err(e);
     }
     std::fs::rename(&partial, wav).with_context(|| format!("moving {}", partial.display()))
+}
+
+/// Text any working voice can speak.
+const KNOWN_GOOD: &str = "Hello.";
+/// What stands in for words the voice cannot speak.
+const SILENCE_SECS: f64 = 0.4;
+/// A word longer than this is taken for the likely trouble (a hash, a key, a
+/// long address) and set apart, so the words around it stay together.
+const LONG_WORD_CHARS: usize = 40;
+
+/// Speak `text` into `out`. If the voice cannot (`CannotSpeak`: kokoro stops
+/// at 510 phonemes without punctuation), speak it in smaller pieces, split
+/// between words, and join them; a word it cannot speak even alone becomes a
+/// short silence. An item must never stop for good at one odd paragraph.
+///
+/// First the voice has to speak a word it surely can. If that fails too, the
+/// voice is at fault and not the text, and the error stands: a broken voice
+/// must not turn a whole item into silence. Any other error stands as well.
+fn speak_what_it_can(engine: &mut dyn Synth, text: &str, out: &Path) -> Result<()> {
+    let Err(e) = engine.synth_chunk(text, out) else { return Ok(()) };
+    if !e.is::<CannotSpeak>() || engine.synth_chunk(KNOWN_GOOD, out).is_err() {
+        return Err(e);
+    }
+    // The known word also shows the format this voice writes, for the silences.
+    let sample = std::fs::read(out)?;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut pieces = Vec::new();
+    speak_pieces(engine, &words, out, &mut pieces)?;
+    pieces.dedup_by(|a, b| a.is_none() && b.is_none());
+    let joined = wav::join(&sample, &pieces, SILENCE_SECS)?;
+    std::fs::write(out, joined).with_context(|| format!("writing {}", out.display()))
+}
+
+/// Speak `words` as one piece, or split them and try each part. Each piece is
+/// a whole wav, or `None` where the voice could not speak. `out` is where the
+/// engine writes each in turn.
+fn speak_pieces(engine: &mut dyn Synth, words: &[&str], out: &Path, pieces: &mut Vec<Option<Vec<u8>>>) -> Result<()> {
+    if words.is_empty() {
+        return Ok(());
+    }
+    // An engine that writes nothing must not be credited with the last piece.
+    let _ = std::fs::remove_file(out);
+    match engine.synth_chunk(&words.join(" "), out) {
+        Ok(()) => pieces.push(Some(std::fs::read(out)?)),
+        Err(e) if !e.is::<CannotSpeak>() => return Err(e),
+        Err(_) if words.len() == 1 => pieces.push(None),
+        Err(_) => {
+            for part in split_words(words) {
+                speak_pieces(engine, part, out, pieces)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two or more words in smaller parts: around the longest word if it is a
+/// very long one, or else in two near the middle, after punctuation if there
+/// is some thereabouts.
+fn split_words<'a, 'b>(words: &'a [&'b str]) -> Vec<&'a [&'b str]> {
+    let len = |w: &str| w.chars().count();
+    let longest = (0..words.len()).max_by_key(|i| len(words[*i])).unwrap_or(0);
+    if len(words[longest]) > LONG_WORD_CHARS {
+        return vec![&words[..longest], &words[longest..=longest], &words[longest + 1..]];
+    }
+    let total: usize = words.iter().map(|w| len(w)).sum();
+    let mut before = 0;
+    let cut = (1..words.len())
+        .min_by_key(|i| {
+            let last = words[i - 1];
+            before += len(last);
+            let bonus = if last.ends_with(['.', '!', '?', ',', ';', ':']) { total / 4 } else { 0 };
+            (before.abs_diff(total / 2) + total / 4) - bonus
+        })
+        .unwrap_or(1);
+    vec![&words[..cut], &words[cut..]]
 }
 
 /// pipx installs the binary as `piper`; the AUR piper-tts-bin package
@@ -187,13 +278,19 @@ impl Synth for Piper {
             .context("writing text to piper")?;
         let status = child.wait().context("waiting for piper")?;
         if !status.success() {
-            bail!(
+            let why = format!(
                 "piper exited with {status}; is the voice model at {} (run: ear-cli setup)?",
                 self.model.display()
             );
+            // Piper exits with an error on text it finds no sounds in, such as
+            // a row of dashes. Killed by a signal is not about the text.
+            if status.code().is_some() {
+                return Err(CannotSpeak(why).into());
+            }
+            bail!(why);
         }
         if !out_wav.exists() {
-            bail!("piper produced no output for chunk");
+            return Err(CannotSpeak("piper produced no output for chunk".into()).into());
         }
         Ok(())
     }
@@ -253,6 +350,34 @@ impl Synth for FakeSynth {
         }
         self.texts.push(text.to_string());
         write_silence_wav(out_wav, 0.05)
+    }
+}
+
+/// Test double for a voice with limits: it cannot speak text longer than
+/// `budget` characters or containing `refuses`. What it does speak is a
+/// steady 1000, 0.05 s for each call, and it asks for 6 dB on top.
+#[cfg(test)]
+pub(crate) struct Picky {
+    pub budget: usize,
+    pub refuses: &'static str,
+    /// Every text it spoke, in order.
+    pub spoke: Vec<String>,
+}
+
+#[cfg(test)]
+impl Synth for Picky {
+    fn name(&self) -> &'static str { "kokoro" }
+    fn voice(&self) -> &str { "v" }
+    fn gain_db(&self) -> f64 { 6.0 }
+    fn synth_chunk(&mut self, text: &str, out: &Path) -> Result<()> {
+        if text.chars().count() > self.budget || text.contains(self.refuses) {
+            return Err(CannotSpeak("index 510 is out of bounds".into()).into());
+        }
+        self.spoke.push(text.to_string());
+        write_silence_wav(out, 0.05)?;
+        let mut b = std::fs::read(out)?;
+        b[44..].chunks_exact_mut(2).for_each(|s| s.copy_from_slice(&1000i16.to_le_bytes()));
+        Ok(std::fs::write(out, b)?)
     }
 }
 
@@ -367,7 +492,7 @@ impl Synth for Kokoro {
         let reply: serde_json::Value =
             serde_json::from_str(&line).context("parsing kokoro helper reply")?;
         if let Some(err) = reply.get("err") {
-            bail!("kokoro synth failed: {err}");
+            return Err(CannotSpeak(format!("kokoro synth failed: {err}")).into());
         }
         if !out_wav.exists() {
             bail!("kokoro helper reported ok but wrote no file");
@@ -483,6 +608,98 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path().join(".partial")).unwrap().count(), 0, "nothing left behind");
     }
 
+    /// The chunk's samples as runs of one value: (value, seconds).
+    fn runs(wav: &Path) -> Vec<(i16, f64)> {
+        let b = std::fs::read(wav).unwrap();
+        let w = crate::wav::layout(&b).unwrap();
+        let mut out: Vec<(i16, f64)> = Vec::new();
+        for s in b[w.data].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])) {
+            match out.last_mut() {
+                Some((v, secs)) if *v == s => *secs += 1.0 / w.rate as f64,
+                _ => out.push((s, 1.0 / w.rate as f64)),
+            }
+        }
+        out
+    }
+
+    fn assert_runs(wav: &Path, want: &[(i16, f64)]) {
+        let got = runs(wav);
+        assert!(
+            got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 0.002),
+            "got {got:?}, want {want:?}"
+        );
+    }
+
+    #[test]
+    fn text_over_the_voices_limit_is_spoken_in_pieces_as_one_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("chunk-0000.wav");
+        let mut eng = Picky { budget: 20, refuses: "\0", spoke: vec![] };
+        synth_into_place(&mut eng, "one two three four, five six seven", &p).unwrap();
+        assert_eq!(eng.spoke[1..], ["one two three four,", "five six seven"]);
+        // 1000 raised by 6 dB once, not twice, and the length of both pieces.
+        assert_runs(&p, &[(1995, 0.1)]);
+        assert!((crate::wav::wav_duration_secs(&p).unwrap() - 0.1).abs() < 0.002, "the header agrees");
+        assert_eq!(std::fs::read_dir(dir.path().join(".partial")).unwrap().count(), 0, "nothing left behind");
+    }
+
+    #[test]
+    fn a_long_token_is_set_apart_and_the_words_around_it_stay_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("chunk-0000.wav");
+        let token = "f".repeat(60);
+        let mut eng = Picky { budget: 50, refuses: "\0", spoke: vec![] };
+        synth_into_place(&mut eng, &format!("the key it used was {token} and nobody knew it"), &p).unwrap();
+        assert_eq!(eng.spoke[1..], ["the key it used was", "and nobody knew it"]);
+        assert_runs(&p, &[(1995, 0.05), (0, 0.4), (1995, 0.05)]);
+    }
+
+    #[test]
+    fn neighbouring_unspeakable_words_share_one_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("chunk-0000.wav");
+        let mut eng = Picky { budget: 99, refuses: "#", spoke: vec![] };
+        synth_into_place(&mut eng, "# # # # #", &p).unwrap();
+        assert_runs(&p, &[(0, 0.4)]);
+    }
+
+    #[test]
+    fn a_voice_that_can_speak_nothing_is_an_error_and_not_a_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("chunk-0000.wav");
+        let mut eng = Picky { budget: 0, refuses: "\0", spoke: vec![] };
+        let e = synth_into_place(&mut eng, "hello there", &p).unwrap_err();
+        assert_eq!(e.to_string(), "index 510 is out of bounds");
+        assert!(!p.exists());
+        assert_eq!(std::fs::read_dir(dir.path().join(".partial")).unwrap().count(), 0);
+    }
+
+    /// Cannot speak the first text, and is gone by the third.
+    struct DiesOnAPiece(usize);
+    impl Synth for DiesOnAPiece {
+        fn name(&self) -> &'static str { "kokoro" }
+        fn voice(&self) -> &str { "v" }
+        fn synth_chunk(&mut self, _t: &str, out: &Path) -> Result<()> {
+            self.0 += 1;
+            match self.0 {
+                1 => Err(CannotSpeak("too long".into()).into()),
+                2 => write_silence_wav(out, 0.05),
+                _ => bail!("the helper is gone"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_voice_that_dies_between_pieces_stops_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("chunk-0000.wav");
+        let mut eng = DiesOnAPiece(0);
+        let e = synth_into_place(&mut eng, "one two three four", &p).unwrap_err();
+        assert_eq!(e.to_string(), "the helper is gone");
+        assert_eq!(eng.0, 3, "no more pieces were tried");
+        assert!(!p.exists());
+    }
+
     #[test]
     fn the_configured_gain_is_added_to_each_engines_own() {
         let cfg = Config { speech_gain_db: -3.0, ..Config::default() };
@@ -499,6 +716,30 @@ mod tests {
         f.synth_chunk("hello", &p).unwrap();
         assert_eq!(f.texts, vec!["hello"]);
         assert!(p.exists());
+    }
+
+    #[test]
+    fn a_kokoro_error_reply_is_about_the_text_and_a_dead_helper_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("stub.py");
+        std::fs::write(
+            &stub,
+            r#"
+import json, sys
+print(json.dumps({"ready": True}), flush=True)
+sys.stdin.readline()
+print(json.dumps({"err": "index 510 is out of bounds"}), flush=True)
+sys.stdin.readline()
+"#,
+        )
+        .unwrap();
+        let mut k = Kokoro::with_paths("/usr/bin/python3".into(), stub, dir.path().to_path_buf(), "bm_lewis");
+        let out = dir.path().join("chunk-0000.wav");
+        let e = k.synth_chunk("a long hash", &out).unwrap_err();
+        assert!(e.is::<CannotSpeak>(), "{e}");
+        assert!(e.to_string().starts_with("kokoro synth failed: "), "{e}");
+        let e = k.synth_chunk("anything", &out).unwrap_err();
+        assert!(!e.is::<CannotSpeak>(), "{e}");
     }
 
     #[test]

@@ -55,6 +55,33 @@ pub fn wav_duration_secs(path: &Path) -> Result<f64> {
     Ok(w.data_len as f64 / w.byte_rate as f64)
 }
 
+/// One wav of `pieces` in order, each a whole wav, or `None` for `silence_secs`
+/// of silence. `sample` is any wav in the same format; its header is used.
+pub(crate) fn join(sample: &[u8], pieces: &[Option<Vec<u8>>], silence_secs: f64) -> Result<Vec<u8>> {
+    let format = |w: &Layout| (w.format, w.channels, w.rate, w.bits);
+    let head = layout(sample)?;
+    let frame = head.channels as usize * (head.bits as usize / 8);
+    let start = head.data.start;
+    let mut out = sample[..start].to_vec();
+    for p in pieces {
+        match p {
+            Some(bytes) => {
+                let w = layout(bytes)?;
+                if format(&w) != format(&head) {
+                    bail!("the pieces of a chunk are in different formats");
+                }
+                out.extend_from_slice(&bytes[w.data]);
+            }
+            None => out.resize(out.len() + (silence_secs * head.rate as f64) as usize * frame, 0),
+        }
+    }
+    let data_len = (out.len() - start) as u32;
+    out[start - 4..start].copy_from_slice(&data_len.to_le_bytes());
+    let riff_len = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&riff_len.to_le_bytes());
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -846,6 +846,22 @@ mod tests {
     }
 
     #[test]
+    fn a_shelf_render_carries_on_past_a_paragraph_the_voice_cannot_speak() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let paras = ["one".to_string(), "f".repeat(60), "three".to_string()];
+        let m = session::new_session(base, "T", "s", "kokoro", "v", &paras).unwrap();
+        let mut eng = crate::engine::Picky { budget: 40, refuses: "\0", spoke: vec![] };
+        render_chunks(base, &m, &[0, 1, 2], &mut eng).unwrap();
+        let sc = build_sidecar(base, &m).unwrap();
+        assert!((sc["duration"].as_f64().unwrap() - 0.5).abs() < 0.005, "{}", sc["duration"]);
+        assert_eq!(sc["paragraphs"][1]["text"], paras[1], "the text is untouched");
+
+        let mut dead = crate::engine::Picky { budget: 0, refuses: "\0", spoke: vec![] };
+        assert!(render_chunks(base, &m, &[0], &mut dead).is_err(), "a dead voice still fails the render");
+    }
+
+    #[test]
     fn remove_item_deletes_files_and_state() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
