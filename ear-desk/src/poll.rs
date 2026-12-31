@@ -9,6 +9,7 @@ use crate::data::{
 use ear::mpv::Mpv;
 use ear::session::{self, Manifest, State};
 use eframe::egui;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -271,6 +272,8 @@ struct Shared {
     listen_in_flight: AtomicBool,
     /// Any start the desk made (a listen, a continue, a shelf item) is under way.
     start_in_flight: AtomicBool,
+    /// The row key of an item just removed; the next look lets go of it.
+    let_go: Mutex<Option<String>>,
     /// What the desk says about the voices; the looker holds it too.
     voices: Arc<VoicesFlags>,
     /// The desk is closing: write nothing more to the state.
@@ -309,11 +312,12 @@ impl Poller {
     pub fn spawn(base: PathBuf, ctx: egui::Context, framelog: bool) -> Poller {
         let voices = Arc::new(VoicesFlags::default());
         let mut looker = Looker::new(base, Arc::clone(&voices));
-        let first = looker.look(&World::empty(), false);
+        let first = looker.look(&World::empty(), false, None);
         let shared = Arc::new(Shared {
             world: Mutex::new(Arc::new(first)),
             listen_in_flight: AtomicBool::new(false),
             start_in_flight: AtomicBool::new(false),
+            let_go: Mutex::new(None),
             voices,
             writes_off: AtomicBool::new(false),
             wake: Mutex::new(Wake { nudged: false, stop: false }),
@@ -345,6 +349,13 @@ impl Poller {
     /// it looks often until the player has the item.
     pub fn set_start_in_flight(&self, on: bool) {
         self.shared.start_in_flight.store(on, Ordering::Relaxed);
+    }
+
+    /// The item with this row key was removed. An item heard to its end
+    /// stays on screen after the state has let go of it; this takes it off.
+    pub fn let_go(&self, key: String) {
+        *lock(&self.shared.let_go) = Some(key);
+        self.nudge();
     }
 
     /// Tells the poller the voices are being downloaded (or no longer are).
@@ -444,7 +455,7 @@ fn run(shared: Arc<Shared>, mut looker: Looker, ctx: egui::Context) {
             }
         }
         let started = Instant::now();
-        let next = looker.look(&prev, shared.listen_in_flight.load(Ordering::Relaxed));
+        let next = looker.look(&prev, shared.listen_in_flight.load(Ordering::Relaxed), lock(&shared.let_go).take());
         // Once the desk is closing, the poller writes nothing more: closing
         // stops the player and clears the active item itself.
         let may_write = !shared.writes_off.load(Ordering::SeqCst);
@@ -523,6 +534,10 @@ struct Looker {
     /// The active session's manifest, kept so its durations can be reread
     /// without reading the whole manifest again.
     manifest: Option<Manifest>,
+    /// The session manifest whose title the document last took: whose it is,
+    /// which file, and when that was written. A rename replaces the file, so
+    /// it is noticed for the cost of a stat.
+    titled: Option<(String, u64, SystemTime)>,
     /// The item the last look was about, as `session:<id>` or
     /// `shelf:<slug>`. Kept while an ended item stays on screen after the
     /// state has let go of it.
@@ -546,6 +561,7 @@ impl Looker {
             library_due: false,
             sidecars: SidecarCache::default(),
             manifest: None,
+            titled: None,
             key: None,
             grew_at: None,
             voices_ok: false,
@@ -564,7 +580,7 @@ impl Looker {
         }
     }
 
-    fn look(&mut self, prev: &World, listen_in_flight: bool) -> World {
+    fn look(&mut self, prev: &World, listen_in_flight: bool, let_go: Option<String>) -> World {
         let base = self.base.clone();
         let snap = snapshot(&base);
         let lib = match self.last_library {
@@ -581,7 +597,7 @@ impl Looker {
         let prev_key = self.key.clone();
         let before = Before {
             key: prev_key.as_deref(),
-            phase: prev.phase,
+            phase: phase_before(prev.phase, prev_key.as_deref(), key.as_deref(), let_go.as_deref()),
             current: prev.current,
             paragraphs: prev.doc.as_ref().map_or(0, |d| d.texts.len()),
             near_end: near_end(&prev.snap),
@@ -594,7 +610,7 @@ impl Looker {
         } else {
             None
         };
-        doc = retitled(doc, &lib);
+        doc = self.session_retitled(retitled(doc, &lib));
         if !keep_ended {
             if !same_item {
                 self.grew_at = None;
@@ -685,6 +701,33 @@ impl Looker {
         }
     }
 
+    /// A session's document under the title its manifest now has, as
+    /// `retitled` does for a shelf item. Not every session has a saved place
+    /// in the library, so the manifest itself is asked, when it has changed.
+    fn session_retitled(&mut self, doc: Option<Arc<ReaderDoc>>) -> Option<Arc<ReaderDoc>> {
+        let d = doc?;
+        if !d.session {
+            return Some(d);
+        }
+        let path = self.base.join("sessions").join(&d.key).join("manifest.json");
+        let Ok((file, written)) = std::fs::metadata(&path).and_then(|m| Ok((m.ino(), m.modified()?))) else {
+            return Some(d);
+        };
+        let stamp = Some((d.key.clone(), file, written));
+        if self.titled == stamp {
+            return Some(d);
+        }
+        self.titled = stamp;
+        match session::load_manifest(&self.base, &d.key) {
+            Ok(m) if m.title != d.title => {
+                let mut renamed = ReaderDoc::clone(&d);
+                renamed.title = m.title;
+                Some(Arc::new(renamed))
+            }
+            _ => Some(d),
+        }
+    }
+
     /// Loads the active item's document; for a session, keeps its manifest.
     fn load(&mut self, base: &Path, snap: &Snapshot) -> Option<Arc<ReaderDoc>> {
         self.manifest = None;
@@ -719,6 +762,17 @@ fn item_key(st: &State) -> Option<String> {
         .as_ref()
         .map(|id| format!("session:{id}"))
         .or_else(|| st.active_shelf.as_ref().map(|s| format!("shelf:{s}")))
+}
+
+/// The previous look's phase, as far as this look may lean on it: an item
+/// the desk removed (`let_go`) and the state no longer names leaves nothing
+/// behind, not even its end card.
+fn phase_before(was: Phase, prev_key: Option<&str>, key: Option<&str>, let_go: Option<&str>) -> Phase {
+    if let_go.is_some() && let_go == prev_key && key != prev_key {
+        Phase::Nothing
+    } else {
+        was
+    }
 }
 
 /// What the previous look knew, in plain values.
@@ -1106,6 +1160,34 @@ mod tests {
         let s = doc("book", "Book", true);
         assert_eq!(retitled(Some(s), &lib).unwrap().title, "Book");
         assert!(retitled(None, &lib).is_none());
+    }
+
+    #[test]
+    fn a_rename_of_the_loaded_session_reaches_its_document() {
+        crate::testing::no_real_player();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        // A quick session never has a saved place while it plays.
+        let m = session::new_session(base, "Old", "s", "piper", "v", &["a".into()]).unwrap();
+        let mut looker = Looker::new(base.to_path_buf(), Arc::new(VoicesFlags::default()));
+        let d = looker.session_retitled(Some(Arc::new(session_doc(base, &m)))).unwrap();
+        assert_eq!(d.title, "Old");
+        assert!(Arc::ptr_eq(&looker.session_retitled(Some(Arc::clone(&d))).unwrap(), &d), "nothing redraws");
+        session::rename_session(base, &m.id, "New").unwrap();
+        assert_eq!(looker.session_retitled(Some(d)).unwrap().title, "New");
+    }
+
+    #[test]
+    fn a_removed_item_leaves_no_end_card() {
+        use Phase::*;
+        let k = Some("session:a");
+        // Heard to its end, let go by the state, then removed.
+        assert_eq!(phase_before(Ended, k, None, k), Nothing);
+        let before = Before { key: k, phase: Nothing, current: None, paragraphs: 3, near_end: false };
+        assert_eq!(follow_item(&before, None), (false, false));
+        assert_eq!(phase_before(Ended, k, None, None), Ended, "not removed: the end card stays");
+        assert_eq!(phase_before(Playing, Some("session:b"), Some("session:b"), k), Playing, "another item");
+        assert_eq!(phase_before(Playing, k, k, k), Playing, "started again since");
     }
 
     #[test]

@@ -24,7 +24,9 @@ use notices::{plain_error, Notice, NoticeAction, NoticeId, Notices};
 use player::PlayerEvent;
 use poll::{Phase, Poller, World};
 use prefs::Prefs;
-use shelf_panel::{Pending, ShelfEvent};
+use ear::continued::{Item, Place};
+use pending::Ask;
+use shelf_panel::{Gone, ShelfEvent};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -128,11 +130,13 @@ struct Desk {
     /// one of them is ignored until it reports back, so a second press while
     /// the player starts up cannot start it twice.
     starting: HashSet<String>,
-    /// The session the end card saved to the shelf, once the save worked:
-    /// Save to shelf is not offered for it again.
-    saved_from_end: Option<String>,
-    /// The session the end card is saving now; the button waits meanwhile.
-    saving_from_end: Option<String>,
+    /// The item those starts were for was removed: what they have yet to
+    /// report no longer counts as something getting ready.
+    starts_abandoned: bool,
+    /// Sessions saved to the shelf: the end card does not offer it again.
+    saved: HashSet<String>,
+    /// Sessions being saved now; the end card's button waits meanwhile.
+    saving: HashSet<String>,
     /// Failed renders being started again, by slug: since when the start
     /// reported back, or `None` while it has not. Another Try again for one
     /// of them is ignored until the shelf shows it running again.
@@ -168,17 +172,13 @@ impl Desk {
     fn new(prefs: Prefs, first_run: bool, wayland: bool, ctx: egui::Context) -> Self {
         let base = config::data_dir();
         let (bg_tx, bg_rx) = mpsc::channel();
-        // A removal left pending by a desk that did not quit cleanly is final now.
-        if let Err(e) = pending::clear_leftovers(&base) {
-            eprintln!("ear: could not empty the shelf's trash: {e:#}");
-        }
         let framelog = std::env::var_os("EAR_DESK_FRAMELOG").map(|_| Instant::now());
         let poller = Poller::spawn(base.clone(), ctx.clone(), framelog.is_some());
         let mut notices = Notices::default();
         if let Some((_, words)) = test_build_warning() {
             notices.push(Notice::error(words));
         }
-        Desk {
+        let mut desk = Desk {
             wayland,
             world: poller.world(),
             poller,
@@ -200,8 +200,9 @@ impl Desk {
             removal_notice: None,
             resuming: HashSet::new(),
             starting: HashSet::new(),
-            saved_from_end: None,
-            saving_from_end: None,
+            starts_abandoned: false,
+            saved: HashSet::new(),
+            saving: HashSet::new(),
             respawning: HashMap::new(),
             setup: Setup::Needed,
             voices_notice_shown: false,
@@ -217,7 +218,12 @@ impl Desk {
             speed_asked: None,
             framelog,
             repaint_causes: (HashMap::new(), None),
-        }
+        };
+        // A removal left pending by a desk that did not quit cleanly is final
+        // now, and what nobody touched for some days leaves Continue.
+        let step = desk.removal.start(desk.cfg.continue_days);
+        desk.run_step(step);
+        desk
     }
 
     /// On a first launch, choose a zoom once the viewport reports its monitor.
@@ -269,22 +275,9 @@ impl Desk {
         match a {
             NoticeAction::Undo => {
                 self.removal_notice = None;
-                if let Err(e) = self.removal.undo(&self.base) {
-                    // Still pending, nothing deleted: say so in one notice
-                    // that offers Undo again for a fresh 8 seconds.
-                    let pending = self.removal.notice_text().is_some();
-                    let n = Notice {
-                        detail: Some(format!("{e:#}")),
-                        action: pending.then_some(NoticeAction::Undo),
-                        secs: pending.then_some(8.0),
-                        ..Notice::error("Couldn't bring that back. Nothing was deleted.")
-                    };
-                    let id = self.notices.push(n);
-                    if pending {
-                        self.removal_notice = Some(id);
-                    }
+                if let Some(step) = self.removal.undo() {
+                    self.run_step(step);
                 }
-                self.poller.nudge();
             }
             NoticeAction::TryAgain => {
                 if let Some(job) = job {
@@ -319,56 +312,41 @@ impl Desk {
         if let Some(id) = self.removal_notice.take() {
             self.notices.retire(id);
         }
-        if let Err(e) = self.removal.finish(&self.base) {
-            self.fail(&e);
+        if let Some(step) = self.removal.finish() {
+            self.run_step(step);
         }
     }
 
-    /// Removes the row `key`, finishing any removal still pending first.
-    /// Nothing is deleted until the Undo notice has gone. A shelf item is
-    /// moved to the trash on a background thread, since it may stop the
-    /// player; a session's saved place is set aside at once.
-    fn remove(&mut self, key: &str) {
-        let point = key
-            .strip_prefix("session:")
-            .and_then(|id| self.world.lib.resume.iter().find(|r| r.session == id))
-            .map(|r| r.point.clone());
-        let slug = key.strip_prefix("shelf:").map(String::from);
-        if point.is_none() && slug.is_none() {
+    /// Asks for a removal, on a background thread. The one before it can no
+    /// longer be undone, and its notice goes. Nothing is deleted until the
+    /// Undo notice has gone.
+    fn remove(&mut self, ask: Ask) {
+        if self.removal.has(&ask) {
             return;
         }
         if let Some(id) = self.removal_notice.take() {
             self.notices.retire(id);
         }
-        match self.removal.begin(&self.base) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(e) => return self.fail(&e),
-        }
-        if let Some(point) = point {
-            match pending::forget(&self.base, point) {
-                Ok(p) => self.removed(p),
-                Err(e) => {
-                    self.removal.failed();
-                    self.fail(&e);
-                }
-            }
-        } else if let Some(slug) = slug {
-            let (base, tx, ctx) = (self.base.clone(), self.bg_tx.clone(), self.ctx.clone());
-            std::thread::spawn(move || {
-                let r = pending::trash(&base, &slug).map_err(|e| format!("{e:#}"));
-                let _ = tx.send(Report::Removed(r));
-                ctx.request_repaint();
-            });
+        if let Some(step) = self.removal.ask(ask) {
+            self.run_step(step);
         }
     }
 
-    /// A removal was made: its row hides and a notice offers Undo.
-    fn removed(&mut self, p: Pending) {
-        let text = p.notice_text();
-        self.removal.done(p);
-        self.removal_notice = Some(self.notices.push(Notice::with_undo(text)));
-        self.poller.nudge();
+    /// The row key of the loaded item, if there is one.
+    fn loaded_key(&self) -> Option<String> {
+        self.world.doc.as_deref().filter(|_| self.world.phase != Phase::Nothing).map(shelf_panel::doc_key)
+    }
+
+    /// Takes the row `key` out of Continue; the loaded item stops first.
+    fn leave_continue(&mut self, key: &str) {
+        let Some(item) = shelf_panel::item_of(key) else { return };
+        let world = &self.world;
+        let title = match &item {
+            Item::Shelf(slug) => world.lib.shelf.iter().find(|s| &s.slug == slug).map(|s| s.title.clone()),
+            Item::Session(_) => None,
+        };
+        let seen = (self.loaded_key().as_deref() == Some(key)).then(|| seen_place(world, jobs::now_epoch())).flatten();
+        self.remove(Ask::Leave { item, title: title.unwrap_or_default(), seen });
     }
 
     /// Carries out what the shelf panel asked for.
@@ -376,21 +354,32 @@ impl Desk {
         match ev {
             ShelfEvent::New => self.show_composer(),
             ShelfEvent::Play(key) => self.play_row(&key),
-            ShelfEvent::Rename { slug, title } => {
+            ShelfEvent::Rename { key, title } => {
                 if title.trim().is_empty() {
                     self.shelf.rename_failed();
                     self.notices.push(Notice::info("A title can't be empty. It keeps its old one."));
                 } else {
-                    self.rename(slug, title);
+                    self.rename(key, title);
                 }
             }
-            ShelfEvent::Remove(key) => self.remove(&key),
+            ShelfEvent::Remove(key) => match shelf_panel::item_of(&key) {
+                Some(Item::Shelf(slug)) => self.remove(Ask::Trash { slug }),
+                _ => self.leave_continue(&key),
+            },
+            ShelfEvent::Leave(key) => self.leave_continue(&key),
+            ShelfEvent::ClearContinue => {
+                let rows = shelf_panel::groups(&self.world, &self.removal.gone()).cont;
+                let items = rows.iter().filter(|r| !r.now).filter_map(|r| shelf_panel::item_of(&r.key)).collect();
+                self.remove(Ask::Clear { items, activation: self.world.snap.state.activation });
+            }
+            ShelfEvent::SaveToShelf(key) => {
+                let rows = shelf_panel::groups(&self.world, &self.removal.gone()).cont;
+                if let (Some(Item::Session(id)), Some(row)) = (shelf_panel::item_of(&key), rows.into_iter().find(|r| r.key == key)) {
+                    self.save_session(id, row.title);
+                }
+            }
             ShelfEvent::TryAgain(slug) => self.respawn_render(slug),
-            ShelfEvent::RemoveRender(slug) => {
-                if let Err(e) = ear::shelf::dismiss_render(&self.base, &slug) {
-                    self.fail(&e);
-                }
-            }
+            ShelfEvent::RemoveRender(slug) => self.dismiss_render(slug),
         }
         self.poller.nudge();
         self.ctx.request_repaint();
@@ -624,8 +613,7 @@ impl Desk {
     /// The first row of the Continue group that is not the loaded item: what
     /// play continues with nothing loaded, and what is up next at the end.
     fn continue_row(&self) -> Option<shelf_panel::Row> {
-        let hidden = self.removal.hidden();
-        shelf_panel::groups(&self.world, hidden.as_deref()).cont.into_iter().find(|r| !r.now)
+        shelf_panel::groups(&self.world, &self.removal.gone()).cont.into_iter().find(|r| !r.now)
     }
 
     /// Puts pasted text in the box, after anything already typed there, and
@@ -765,7 +753,7 @@ impl Desk {
             ComposerEvent::PickFile => self.pick_file(),
             ComposerEvent::Close => self.close_sheet(),
             ComposerEvent::DownloadVoices => self.start_setup(),
-            ComposerEvent::ContinueLast => match last_continue(&self.world, self.removal.hidden().as_deref()) {
+            ComposerEvent::ContinueLast => match last_continue(&self.world, &self.removal.gone()) {
                 Some(Last { target: Target::Session(sid), title, .. }) => self.spawn_resume(sid, title, false),
                 Some(Last { target: Target::Shelf(slug), .. }) => self.play_shelf(slug),
                 None => {}
@@ -778,7 +766,8 @@ impl Desk {
     /// shelf item, from the press until its job reports back. With nothing
     /// loaded yet, the player shows it as getting ready.
     fn start_in_flight(&self) -> bool {
-        self.listen_submits > 0 || self.listens > 0 || !self.starting.is_empty() || !self.resuming.is_empty()
+        let any = self.listen_submits > 0 || self.listens > 0 || !self.starting.is_empty() || !self.resuming.is_empty();
+        any && !self.starts_abandoned
     }
 
     /// Voices are usable: the poller found them, or a download this desk
@@ -813,6 +802,21 @@ impl Desk {
             None => {}
         }
     }
+}
+
+/// The place the desk shows the loaded item at, for when neither the player
+/// nor the state can say: an item heard to its end is at its end.
+fn seen_place(world: &World, saved_at: u64) -> Option<Place> {
+    let d = world.doc.as_deref()?;
+    let ended = world.phase == Phase::Ended;
+    if d.session {
+        let last = d.texts.len().saturating_sub(1);
+        let chunk_idx = if ended { last } else { world.current.unwrap_or(0) };
+        let point = ear::session::ResumePoint { session: d.key.clone(), chunk_idx, secs: 0.0, title: d.title.clone(), saved_at };
+        return Some(Place::Session(point));
+    }
+    let secs = if ended { d.total_secs? } else { world.snap.time_pos };
+    Some(Place::Shelf { slug: d.key.clone(), secs, saved_at })
 }
 
 /// How much older the notices are at frame time `now`, in seconds; `clock`
@@ -858,8 +862,10 @@ impl eframe::App for Desk {
     /// place is saved and the player stops, whatever started it. Shelf
     /// renders run in processes of their own and carry on.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Err(e) = self.removal.finish(&self.base) {
-            eprintln!("ear: could not finish removing: {e:#}");
+        if let Some(step) = self.removal.finish() {
+            if let pending::Ended::Quietly(Err(e)) = step.run(&self.base) {
+                eprintln!("ear: could not finish removing: {e}");
+            }
         }
         // The poller writes nothing more, so no autosave can put back the
         // item that stopping clears.
@@ -975,8 +981,7 @@ impl Desk {
         for ev in player_out.inner {
             self.perform(ev);
         }
-        let hidden = self.removal.hidden();
-        let groups = shelf_panel::groups(&world, hidden.as_deref());
+        let groups = shelf_panel::groups(&world, &self.removal.gone());
         let playing = world.phase == Phase::Playing;
         let mut strip_top = None;
         if docked {
@@ -1019,7 +1024,7 @@ impl Desk {
             .frame(egui::Frame::new().fill(tokens.page))
             .show(ui, |ui| {
                 if door {
-                    let last = last_continue(&self.world, self.removal.hidden().as_deref());
+                    let last = last_continue(&self.world, &self.removal.gone());
                     let last = last.as_ref().map(|l| (l.title.as_str(), l.meta.as_str()));
                     composer_ev =
                         composer::show_front_door(ui, &mut self.composer, last, voices_ok, &self.setup, &tokens, &self.prefs);
@@ -1028,11 +1033,11 @@ impl Desk {
                     reader::show_no_text(ui, &title, frac, &tokens, &self.prefs);
                     None
                 } else {
-                    let ended_key = world.doc.as_ref().map(|d| d.key.as_str());
                     let end = (world.phase == Phase::Ended).then(|| reader::EndOffer {
-                        can_save: world.doc.as_ref().is_some_and(|d| d.session)
-                            && self.saved_from_end.as_deref() != ended_key
-                            && self.saving_from_end.as_deref() != ended_key,
+                        can_save: world
+                            .doc
+                            .as_ref()
+                            .is_some_and(|d| d.session && !self.saved.contains(&d.key) && !self.saving.contains(&d.key)),
                         next: next.as_ref(),
                     });
                     reader::show(ui, &mut self.reader, &world, end, &tokens, &self.prefs)
@@ -1116,10 +1121,10 @@ struct Last {
 
 /// The item saved most recently with a place to pick up from: a session's
 /// resume point or a shelf item's saved position. The same item heads the
-/// shelf panel's Continue group; one being removed (`hidden`) is skipped.
-fn last_continue(world: &World, hidden: Option<&str>) -> Option<Last> {
+/// shelf panel's Continue group; what was removed (`gone`) is skipped.
+fn last_continue(world: &World, gone: &Gone) -> Option<Last> {
     let lib = &world.lib;
-    let groups = shelf_panel::groups(world, hidden);
+    let groups = shelf_panel::groups(world, gone);
     let row = groups.cont.iter().find(|r| !r.now)?;
     if let Some(id) = row.key.strip_prefix("session:") {
         let r = lib.resume.iter().find(|r| r.session == id)?;
@@ -1175,6 +1180,28 @@ mod tests {
                 "This build was made for tests and cannot play. Rebuild it to listen.",
             ))
         );
+    }
+
+    #[test]
+    fn the_place_of_an_item_heard_to_its_end_is_its_end() {
+        let doc = |session| data::ReaderDoc {
+            key: "k".into(), title: "T".into(), session,
+            texts: vec!["a".to_string(), "b".into(), "c".into()].into(), times: Vec::new(),
+            kinds: Vec::new(), chars: Vec::new(), durations: Vec::new(),
+            total_secs: Some(90.0), source: String::new(),
+        };
+        let world = |session, phase| World {
+            snap: data::Snapshot::player_down(Default::default()), lib: Default::default(),
+            doc: Some(Arc::new(doc(session))), current: Some(1), phase, voices_ok: true,
+        };
+        let at = |w: &World| match seen_place(w, 5) {
+            Some(Place::Session(p)) => p.chunk_idx as f64,
+            Some(Place::Shelf { secs, .. }) => secs,
+            None => panic!("no place"),
+        };
+        assert_eq!(at(&world(true, Phase::Playing)), 1.0);
+        assert_eq!(at(&world(true, Phase::Ended)), 2.0);
+        assert_eq!(at(&world(false, Phase::Ended)), 90.0);
     }
 
     #[test]

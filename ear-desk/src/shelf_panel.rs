@@ -2,12 +2,13 @@
 //! continue and what is on the shelf, as two-line rows.
 
 use crate::composer;
-use crate::data::{display_title, notice_title, ReaderDoc};
+use crate::data::{display_title, ReaderDoc};
 use crate::icons;
 use crate::notices::plain_error;
 use crate::poll::{Phase, World};
 use crate::prefs::{Motion, Prefs};
 use crate::theme::{self, Tokens, BOLD, ROW_MIN};
+use ear::continued::Item;
 use eframe::egui::{
     self, text::LayoutJob, text::TextWrapping, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Galley,
     Id, Margin, Popup, PopupCloseBehavior, Pos2, Rect, RectAlign, Role, ScrollArea, Sense, Stroke, StrokeKind,
@@ -49,6 +50,15 @@ pub struct Groups {
     /// The loaded item has been heard to the end: its row keeps its place
     /// and tint but no longer shows it playing.
     pub now_ended: bool,
+}
+
+/// The item a row's key names, if it is one that can be played.
+pub fn item_of(key: &str) -> Option<Item> {
+    match key.split_once(':')? {
+        ("session", id) => Some(Item::Session(id.to_string())),
+        ("shelf", slug) => Some(Item::Shelf(slug.to_string())),
+        _ => None,
+    }
 }
 
 /// A length in words: "under a minute", "12 min", "1 h", "6 h 20 min".
@@ -94,7 +104,7 @@ fn loaded(world: &World) -> Option<&ReaderDoc> {
     world.doc.as_deref().filter(|_| world.phase != Phase::Nothing)
 }
 
-fn doc_key(d: &ReaderDoc) -> String {
+pub fn doc_key(d: &ReaderDoc) -> String {
     if d.session {
         format!("session:{}", d.key)
     } else {
@@ -150,11 +160,11 @@ fn sort_rows(rows: &mut [(u64, Row)]) {
     });
 }
 
-/// The panel's rows from one look at the world, leaving out the row whose
-/// key is `hidden` (one being removed).
-pub fn groups(world: &World, hidden: Option<&str>) -> Groups {
+/// The panel's rows from one look at the world, leaving out what is `gone`.
+/// A shelf item out of Continue is back among the shelf's rows.
+pub fn groups(world: &World, gone: &Gone) -> Groups {
     let lib = &world.lib;
-    let shown = |r: &Row| hidden != Some(r.key.as_str());
+    let shown = |r: &Row| !gone.trashed.contains(&r.key);
 
     let getting_ready = lib
         .rendering
@@ -180,14 +190,14 @@ pub fn groups(world: &World, hidden: Option<&str>) -> Groups {
         .filter(shown)
         .collect();
 
-    let now = loaded(world);
+    let now = loaded(world).filter(|d| !d.session || !gone.left.iter().any(|(k, _)| *k == doc_key(d)));
     let now_key = now.map(doc_key);
     let not_now = |key: &str| now_key.as_deref() != Some(key);
 
     let mut saved: Vec<(u64, Row)> = Vec::new();
     for r in &lib.resume {
         let key = format!("session:{}", r.session);
-        if not_now(&key) {
+        if not_now(&key) && !gone.place(&key, r.saved_at) {
             let (meta, progress) = session_meta(r.chunk_idx, r.total);
             let row = Row { key, title: display_title(&r.title), meta, progress, now: false, kind: RowKind::Session };
             saved.push((r.saved_at, row));
@@ -200,7 +210,7 @@ pub fn groups(world: &World, hidden: Option<&str>) -> Groups {
             continue;
         }
         let title = display_title(&s.title);
-        match s.resume_secs {
+        match s.resume_secs.filter(|_| !gone.place(&key, s.resume_at)) {
             Some(pos) => {
                 let meta = shelf_meta(s.duration, Some(pos));
                 let progress = Some(fraction(pos, s.duration).unwrap_or(0.0));
@@ -226,30 +236,21 @@ pub fn groups(world: &World, hidden: Option<&str>) -> Groups {
     Groups { getting_ready, cont, shelf, now_ended }
 }
 
-/// A removal waiting for its Undo notice to go.
-#[derive(Clone, PartialEq, Debug)]
-pub enum Pending {
-    /// A shelf item, moved into the shelf's trash.
-    Shelf { slug: String, title: String },
-    /// A session's saved place, taken out of Continue.
-    Session { point: ear::session::ResumePoint },
+/// What removals leave out of the rows until the library, which is read
+/// once a second, no longer has it.
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct Gone {
+    /// Rows of items taken off the shelf.
+    pub trashed: Vec<String>,
+    /// Rows taken out of Continue, and the epoch second each left. A place
+    /// saved after that is a new one, and shows.
+    pub left: Vec<(String, u64)>,
 }
 
-impl Pending {
-    /// The key of the row it hides.
-    pub fn key(&self) -> String {
-        match self {
-            Pending::Shelf { slug, .. } => format!("shelf:{slug}"),
-            Pending::Session { point } => format!("session:{}", point.session),
-        }
-    }
-
-    /// What its notice says.
-    pub fn notice_text(&self) -> String {
-        match self {
-            Pending::Shelf { title, .. } => format!("Removed {}.", notice_title(title)),
-            Pending::Session { point } => format!("Removed {} from Continue.", notice_title(&point.title)),
-        }
+impl Gone {
+    /// Whether the place saved at `saved_at` for the row `key` was removed.
+    fn place(&self, key: &str, saved_at: u64) -> bool {
+        self.left.iter().any(|(k, at)| k == key && saved_at <= *at)
     }
 }
 
@@ -259,9 +260,17 @@ pub enum ShelfEvent {
     New,
     /// Play the row with this key.
     Play(String),
-    Rename { slug: String, title: String },
-    /// Remove the row with this key.
+    /// Give the row with this key a new title.
+    Rename { key: String, title: String },
+    /// Remove the row with this key: a session from Continue, a shelf item
+    /// from the shelf.
     Remove(String),
+    /// Take the row with this key out of Continue; a shelf item stays on the shelf.
+    Leave(String),
+    /// Take every row out of Continue but the loaded one.
+    ClearContinue,
+    /// Save the session with this key to the shelf.
+    SaveToShelf(String),
     /// Start the failed render of this slug again.
     TryAgain(String),
     /// Give up on the failed render of this slug.
@@ -279,6 +288,8 @@ pub struct ShelfState {
     renamed: Option<(String, String)>,
     /// The row whose menu is open, and the rect the menu opens beside.
     menu: Option<(Row, Rect)>,
+    /// The menu was opened from the keyboard: its first line takes the focus.
+    menu_focus: bool,
     /// The order of the rows when a row was last clicked to play.
     order_at_click: Option<Vec<String>>,
 }
@@ -336,6 +347,17 @@ const ROW_RADIUS: u8 = 8;
 const MORE_W: f32 = 32.0;
 const MORE_H: f32 = 36.0;
 const MORE_GAP: f32 = 6.0;
+/// The remove button on a Continue row: a full target round a small mark.
+const REMOVE: f32 = 36.0;
+const REMOVE_ICON: f32 = 12.0;
+/// How far the fill behind a hovered button on a Continue row stays inside
+/// its target, so it never covers a long second line.
+const FILL_INSET: f32 = 5.0;
+/// Between the remove button's target and the row's edge, and the more button's.
+const REMOVE_EDGE: f32 = 2.0;
+const REMOVE_GAP: f32 = 8.0;
+/// Height of the Clear control's target on the Continue heading.
+const CLEAR_H: f32 = 36.0;
 const MORE_ICON: f32 = 18.0;
 const PROG_H: f32 = 3.0;
 const PROG_BOTTOM: f32 = 4.0;
@@ -426,7 +448,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
     // A title the shelf now has needs no echo.
     if let Some((key, title)) = &st.renamed {
         let rows = g.getting_ready.iter().chain(&g.cont).chain(&g.shelf);
-        if rows.clone().any(|r| &r.key == key && &r.title == title) || !rows.clone().any(|r| &r.key == key) {
+        if rows.clone().any(|r| &r.key == key && r.title == display_title(title)) || !rows.clone().any(|r| &r.key == key) {
             st.renamed = None;
         }
     }
@@ -443,11 +465,15 @@ pub fn show(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, playing: bool, t
                 if rows.is_empty() {
                     continue;
                 }
-                group_name(ui, name, if any { GROUP_TOP } else { GROUP_TOP - SCROLL_TOP }, t);
+                let in_continue = name == "Continue";
+                let above = if any { GROUP_TOP } else { GROUP_TOP - SCROLL_TOP };
+                if group_name(ui, name, above, in_continue && clear_offered(rows), t) {
+                    event = Some(ShelfEvent::ClearContinue);
+                }
                 any = true;
                 for row in rows {
                     let level = if g.now_ended { None } else { Some(moving) };
-                    if let Some(ev) = row_ui(ui, st, row, level, &order, t) {
+                    if let Some(ev) = row_ui(ui, st, row, in_continue, level, &order, t) {
                         event = Some(ev);
                     }
                 }
@@ -569,16 +595,45 @@ pub fn slide_in(
         .inner
 }
 
-/// A group's name, in the dim colour, sentence case.
-fn group_name(ui: &mut egui::Ui, name: &str, above: f32, t: &Tokens) {
+/// Clear is offered when it would remove two rows or more; one has its own
+/// button. The loaded row stays, so it does not count.
+fn clear_offered(rows: &[Row]) -> bool {
+    rows.iter().filter(|r| !r.now).count() >= 2
+}
+
+/// A group's name, in the dim colour, sentence case; with `clear`, the Clear
+/// control at its right. True when that was pressed.
+fn group_name(ui: &mut egui::Ui, name: &str, above: f32, clear: bool, t: &Tokens) -> bool {
     ui.add_space(above - ROW_GAP);
     let g = ui.painter().layout_no_wrap(name.to_string(), bold(GROUP_PT), t.dim);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), g.size().y), Sense::hover());
     ui.painter().galley(rect.min + Vec2::new(6.0, 0.0), g, t.dim);
+    let pressed = clear && clear_button(ui, rect, t);
     ui.add_space(GROUP_BOTTOM - ROW_GAP);
+    pressed
 }
 
-/// One row: title, second line, progress, and the more button.
+/// Clear, a quiet word on the heading's line `line`. Its target reaches up
+/// into the space above, where there is nothing else to press.
+fn clear_button(ui: &mut egui::Ui, line: Rect, t: &Tokens) -> bool {
+    let word = |c: Color32| ui.painter().layout_no_wrap("Clear".to_string(), regular(GROUP_PT), c);
+    let w = word(t.dim).size().x + 2.0 * BTN_PAD;
+    let hit = Rect::from_min_max(Pos2::new(line.right() - w, line.bottom() + 4.0 - CLEAR_H), Pos2::new(line.right(), line.bottom() + 4.0));
+    let resp = ui.interact(hit, Id::unique("ear_shelf_clear"), Sense::click());
+    let ink = if resp.hovered() || resp.has_focus() { t.text } else { t.dim };
+    let g = word(ink);
+    let at = Pos2::new(hit.right() - BTN_PAD - g.size().x, line.top());
+    if resp.has_focus() {
+        let ring = Rect::from_min_size(at, g.size()).expand2(Vec2::new(6.0, 3.0));
+        ui.painter().rect_stroke(ring, CornerRadius::same(6), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    ui.painter().galley(at, g, ink);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Clear Continue"));
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Clear Continue").clicked()
+}
+
+/// One row: title, second line, progress, and the more button; under
+/// Continue (`in_continue`) the remove button too.
 /// `level` is the loaded row's level glyph: moving, still, or none at all
 /// once the item has been heard to the end. `order` is every row's key, top
 /// to bottom.
@@ -586,6 +641,7 @@ fn row_ui(
     ui: &mut egui::Ui,
     st: &mut ShelfState,
     row: &Row,
+    in_continue: bool,
     level: Option<bool>,
     order: &[String],
     t: &Tokens,
@@ -593,7 +649,9 @@ fn row_ui(
     let mut event = None;
     let id = Id::unique(("ear_shelf_row", &row.key));
     let w = ui.available_width();
-    let text_w = w - PAD_L - PAD_R - MORE_W - MORE_GAP;
+    // What stands to the right of the more button.
+    let more_inset = if in_continue { REMOVE_EDGE + REMOVE + REMOVE_GAP } else { PAD_R };
+    let text_w = w - PAD_L - more_inset - MORE_W - MORE_GAP;
     let failed = match &row.kind {
         RowKind::Render { failed } => failed.as_deref(),
         _ => None,
@@ -603,10 +661,10 @@ fn row_ui(
     let menu_here = st.menu.as_ref().is_some_and(|(r, _)| r.key == row.key);
 
     let shown_title = match &st.renamed {
-        Some((k, title)) if k == &row.key => title.as_str(),
-        _ => row.title.as_str(),
+        Some((k, title)) if k == &row.key => display_title(title),
+        _ => row.title.clone(),
     };
-    let title = wrapped(ui, shown_title, regular(TITLE_PT), t.text, text_w, 2, Some(TITLE_LINE));
+    let title = wrapped(ui, &shown_title, regular(TITLE_PT), t.text, text_w, 2, Some(TITLE_LINE));
     // The field takes no less room than the title, so nothing below moves.
     let title_h = if renaming { title.size().y.max(RENAME_H) } else { title.size().y };
     let meta_h = ui.fonts_mut(|f| f.row_height(&regular(META_PT)));
@@ -640,7 +698,10 @@ fn row_ui(
     // Line one: the title, or the field to rename it.
     let title_pos = Pos2::new(rect.left() + PAD_L, rect.top() + PAD_T);
     if renaming {
-        if let Some(ev) = rename_field(ui, st, row, Rect::from_min_size(title_pos, Vec2::new(text_w, RENAME_H)), t) {
+        // No buttons show meanwhile: under Continue, where they take the most,
+        // the field has their room.
+        let field_w = if in_continue { w - PAD_L - PAD_R } else { text_w };
+        if let Some(ev) = rename_field(ui, st, row, Rect::from_min_size(title_pos, Vec2::new(field_w, RENAME_H)), t) {
             event = Some(ev);
         }
     } else {
@@ -648,7 +709,8 @@ fn row_ui(
     }
 
     // Line two: the level bars on the loaded row, then the words.
-    let meta_color = if failed.is_some() { t.danger } else { meta_color(t, on_panel) };
+    let quiet = meta_color(t, on_panel);
+    let meta_ink = if failed.is_some() { t.danger } else { quiet };
     let mut x = rect.left() + PAD_L;
     let meta_y = title_pos.y + title_h + META_GAP;
     let mid = meta_y + meta_h / 2.0;
@@ -665,7 +727,7 @@ fn row_ui(
         icons::warning(&painter, Rect::from_center_size(Pos2::new(x + WARN / 2.0, mid), Vec2::splat(WARN)), t.danger);
         x += WARN + 6.0;
     }
-    theme::paint_tabular(&painter, Pos2::new(x, meta_y), &row.meta, regular(META_PT), meta_color);
+    theme::paint_tabular(&painter, Pos2::new(x, meta_y), &row.meta, regular(META_PT), meta_ink);
 
     // A failed render: its reason, then what can be done.
     if let (Some(r), RowKind::Render { .. }) = (reason, &row.kind) {
@@ -707,16 +769,15 @@ fn row_ui(
 
     // The more button, its room always kept; shown on hover or focus.
     if playable && !renaming {
-        let more = Rect::from_min_size(
-            Pos2::new(rect.right() - PAD_R - MORE_W, rect.top() + (PAD_T - 4.0).max(2.0)),
-            Vec2::new(MORE_W, MORE_H),
-        );
+        let btn_top = rect.top() + (PAD_T - 4.0).max(2.0);
+        let more = Rect::from_min_size(Pos2::new(rect.right() - more_inset - MORE_W, btn_top), Vec2::new(MORE_W, MORE_H));
         let mresp = ui.interact(more, id.with("more"), Sense::click());
         let more_focus = mresp.has_focus();
         if hovered || resp.has_focus() || more_focus || menu_here {
             let hot = mresp.hovered() || menu_here;
             if hot {
-                painter.rect_filled(more, CornerRadius::same(6), if row.now { t.raised } else { t.panel });
+                let fill = if in_continue { more.shrink2(Vec2::new(0.0, FILL_INSET)) } else { more };
+                painter.rect_filled(fill, CornerRadius::same(6), if row.now { t.raised } else { t.panel });
             }
             let icon = Rect::from_center_size(more.center(), Vec2::splat(MORE_ICON));
             icons::more(&painter, icon, if hot { t.text } else { t.text2 });
@@ -728,6 +789,15 @@ fn row_ui(
         let mresp = mresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("More");
         if mresp.clicked() {
             open_menu(ui, st, row, more);
+            // A press of the mouse gives a button no focus: this was a key.
+            st.menu_focus = more_focus;
+        }
+        if in_continue {
+            let r = Rect::from_min_size(Pos2::new(rect.right() - REMOVE_EDGE - REMOVE, btn_top), Vec2::splat(REMOVE));
+            let resp = remove_button(ui, r, id.with("remove"), quiet, row.now, t);
+            if resp.clicked() && first_click(st, &resp, order) {
+                event = Some(ShelfEvent::Leave(row.key.clone()));
+            }
         }
     }
 
@@ -738,17 +808,14 @@ fn row_ui(
     if playable && !renaming {
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         if resp.clicked() {
-            // The played row moves to the top of Continue, so the second
-            // click of a double click can land on another row: that click
-            // is let go. Any other click plays its row.
-            let moved = st.order_at_click.as_deref().is_some_and(|o| o != order);
-            if !(resp.double_clicked() && moved) {
+            // The played row moves to the top of Continue. Any click but a
+            // stray second one plays its row.
+            if first_click(st, &resp, order) {
                 event = Some(ShelfEvent::Play(row.key.clone()));
                 // Played from the keyboard, the row lets go of it, so Space
                 // pauses and plays again as it does everywhere else.
                 resp.surrender_focus();
             }
-            st.order_at_click = Some(order.to_vec());
         }
         if resp.secondary_clicked() {
             let at = resp.interact_pointer_pos().unwrap_or(rect.center());
@@ -758,16 +825,44 @@ fn row_ui(
     event
 }
 
+/// Whether a click on a row or its remove button is meant for it. Both make
+/// the rows move, so the second click of a double click can land on another
+/// row than the first: that one is let go.
+fn first_click(st: &mut ShelfState, resp: &egui::Response, order: &[String]) -> bool {
+    let moved = st.order_at_click.as_deref().is_some_and(|o| o != order);
+    st.order_at_click = Some(order.to_vec());
+    !(moved && (resp.double_clicked() || resp.triple_clicked()))
+}
+
+/// The small x at the right edge of a Continue row: `quiet` until the
+/// pointer or the keyboard is on it.
+fn remove_button(ui: &egui::Ui, rect: Rect, id: Id, quiet: Color32, on_now: bool, t: &Tokens) -> egui::Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    let radius = CornerRadius::same(6);
+    let hot = resp.hovered();
+    if hot {
+        ui.painter().rect_filled(rect.shrink(FILL_INSET), radius, if on_now { t.raised } else { t.panel });
+    }
+    let icon = Rect::from_center_size(rect.center(), Vec2::splat(REMOVE_ICON));
+    icons::close(ui.painter(), icon, if hot || resp.has_focus() { t.text } else { quiet });
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, radius, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Remove from Continue"));
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Remove from Continue")
+}
+
 fn menu_id() -> Id {
     Id::unique("ear_shelf_row_menu")
 }
 
 fn open_menu(ui: &egui::Ui, st: &mut ShelfState, row: &Row, anchor: Rect) {
     st.menu = Some((row.clone(), anchor));
+    st.menu_focus = false;
     Popup::open_id(ui.ctx(), menu_id());
 }
 
-/// The open row menu: Play, Rename (shelf items only), Remove.
+/// The open row menu: Play, Save to shelf (sessions), Rename, Remove.
 fn menu(ui: &mut egui::Ui, st: &mut ShelfState, t: &Tokens) -> Option<ShelfEvent> {
     let id = menu_id();
     let Some((row, anchor)) = st.menu.clone() else { return None };
@@ -775,9 +870,6 @@ fn menu(ui: &mut egui::Ui, st: &mut ShelfState, t: &Tokens) -> Option<ShelfEvent
         st.menu = None;
         return None;
     }
-    let shelf = row.kind == RowKind::Shelf;
-    // A session that is loaded has no saved place to take out of Continue.
-    let removable = shelf || !row.now;
     let frame = Frame::new()
         .fill(t.raised)
         .stroke(Stroke::new(1.0, t.edge))
@@ -793,16 +885,19 @@ fn menu(ui: &mut egui::Ui, st: &mut ShelfState, t: &Tokens) -> Option<ShelfEvent
         .width(MENU_W)
         .show(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-            if menu_item(ui, "Play", t) {
+            if menu_item(ui, "Play", std::mem::take(&mut st.menu_focus), t) {
                 chosen = Some(ShelfEvent::Play(row.key.clone()));
             }
-            if shelf && menu_item(ui, "Rename", t) {
+            if row.kind == RowKind::Session && menu_item(ui, "Save to shelf", false, t) {
+                chosen = Some(ShelfEvent::SaveToShelf(row.key.clone()));
+            }
+            if menu_item(ui, "Rename", false, t) {
                 st.renaming = Some((row.key.clone(), row.title.clone()));
                 st.rename_started = true;
                 ui.ctx().request_repaint();
                 Popup::close_id(ui.ctx(), id);
             }
-            if removable && menu_item(ui, "Remove", t) {
+            if menu_item(ui, "Remove", false, t) {
                 chosen = Some(ShelfEvent::Remove(row.key.clone()));
             }
         });
@@ -815,8 +910,12 @@ fn menu(ui: &mut egui::Ui, st: &mut ShelfState, t: &Tokens) -> Option<ShelfEvent
     chosen
 }
 
-fn menu_item(ui: &mut egui::Ui, label: &str, t: &Tokens) -> bool {
+/// One line of the menu; with `take_focus` it takes the keyboard.
+fn menu_item(ui: &mut egui::Ui, label: &str, take_focus: bool, t: &Tokens) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), MENU_ROW), Sense::click());
+    if take_focus {
+        resp.request_focus();
+    }
     if resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(rect, CornerRadius::same(6), t.panel);
     }
@@ -871,11 +970,10 @@ fn rename_field(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, rect: Rect, t
         let (key, title) = st.renaming.take()?;
         let title = title.trim().to_string();
         if enter && title != row.title {
-            let slug = key.trim_start_matches("shelf:").to_string();
             if !title.is_empty() {
-                st.renamed = Some((key, title.clone()));
+                st.renamed = Some((key.clone(), title.clone()));
             }
-            return Some(ShelfEvent::Rename { slug, title });
+            return Some(ShelfEvent::Rename { key, title });
         }
     }
     None
@@ -953,7 +1051,7 @@ mod tests {
     #[test]
     fn groups_sort_stably_and_put_the_loaded_item_first() {
         let w = world();
-        let g = groups(&w, None);
+        let g = groups(&w, &Gone::default());
         assert_eq!(g.getting_ready.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["render:r"]);
         assert_eq!(g.getting_ready[0].meta, "12 of 40 paragraphs");
         assert_eq!(g.cont.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
@@ -962,10 +1060,37 @@ mod tests {
         assert!(g.cont[0].now && g.cont[1..].iter().all(|r| !r.now));
         assert_eq!(g.cont[1].meta, "¶ 3 of 10");
         assert_eq!(g.shelf.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["shelf:a"]);
-        assert_eq!(groups(&w, None), g, "same world, same order");
+        assert_eq!(groups(&w, &Gone::default()), g, "same world, same order");
 
-        let hidden = groups(&w, Some("shelf:c"));
-        assert!(hidden.cont.iter().all(|r| r.key != "shelf:c"));
+        let trashed = Gone { trashed: vec!["shelf:c".into()], ..Gone::default() };
+        let g = groups(&w, &trashed);
+        assert!(g.cont.iter().chain(&g.shelf).all(|r| r.key != "shelf:c"));
+    }
+
+    #[test]
+    fn what_left_continue_is_not_shown_there_again_unless_saved_since() {
+        let w = world();
+        let left = |keys: &[(&str, u64)]| Gone {
+            trashed: Vec::new(),
+            left: keys.iter().map(|(k, at)| (k.to_string(), *at)).collect(),
+        };
+        let g = groups(&w, &left(&[("session:s1", 200), ("shelf:c", 150)]));
+        assert!(g.cont.iter().all(|r| r.key != "session:s1" && r.key != "shelf:c"));
+        let c = g.shelf.iter().find(|r| r.key == "shelf:c").expect("the shelf item is back on the shelf");
+        assert_eq!((c.meta.as_str(), c.progress), ("10 min", None));
+        // s1 was saved again at 200, after it left at 199: that place shows.
+        assert!(groups(&w, &left(&[("session:s1", 199)])).cont.iter().any(|r| r.key == "session:s1"));
+        // A loaded shelf item is drawn as loaded for as long as it is.
+        assert_eq!(groups(&w, &left(&[("shelf:b", 999)])).cont[0].key, "shelf:b");
+    }
+
+    #[test]
+    fn clear_is_offered_for_two_rows_or_more_besides_the_loaded_one() {
+        let w = world();
+        let rows = groups(&w, &Gone::default()).cont;
+        assert!(rows[0].now);
+        assert!(!clear_offered(&rows[..1]) && !clear_offered(&rows[..2]));
+        assert!(clear_offered(&rows[..3]) && clear_offered(&rows[1..3]));
     }
 
     #[test]
@@ -975,7 +1100,7 @@ mod tests {
             RenderJob { slug: "x".into(), title: "x".into(), done: 3, total: 9, stalled: true, error: Some("kokoro died".into()) },
             RenderJob { slug: "y".into(), title: "y".into(), done: 0, total: 0, stalled: true, error: None },
         ];
-        let g = groups(&w, None);
+        let g = groups(&w, &Gone::default());
         assert_eq!(g.getting_ready[0].meta, "Stopped part way.");
         assert_eq!(g.getting_ready[0].kind, RowKind::Render { failed: Some("kokoro died".into()) });
         assert_eq!(g.getting_ready[1].kind, RowKind::Render { failed: Some("It stopped without saying why.".into()) });
@@ -992,26 +1117,26 @@ mod tests {
         };
         w.doc = Some(Arc::new(doc));
         w.current = Some(2);
-        let g = groups(&w, None);
+        let g = groups(&w, &Gone::default());
         assert_eq!(g.cont[0].key, "session:s2");
         assert_eq!(g.cont[0].meta, "\u{b6} 3 of 4");
         assert_eq!(g.cont[0].progress, Some(0.75));
         assert_eq!(g.shelf.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["shelf:b", "shelf:a"]);
         // paused, the same: the row does not move
         w.phase = Phase::Paused;
-        assert_eq!(groups(&w, None).cont[0].key, "session:s2");
-        assert!(!groups(&w, None).now_ended);
+        assert_eq!(groups(&w, &Gone::default()).cont[0].key, "session:s2");
+        assert!(!groups(&w, &Gone::default()).now_ended);
         // heard to the end: the row keeps its place, marked as ended
         w.phase = Phase::Ended;
-        let g = groups(&w, None);
+        let g = groups(&w, &Gone::default());
         assert!(g.now_ended && g.cont[0].key == "session:s2" && g.cont[0].now);
         assert_eq!(g.cont[0].progress, Some(1.0));
         // with the player let go, it reads as on its last paragraph
         w.current = None;
-        assert_eq!(groups(&w, None).cont[0].meta, "\u{b6} 4 of 4");
+        assert_eq!(groups(&w, &Gone::default()).cont[0].meta, "\u{b6} 4 of 4");
         // an old state the player does not hold marks nothing
         w.phase = Phase::Nothing;
-        assert!(groups(&w, None).cont.iter().all(|r| !r.now));
+        assert!(groups(&w, &Gone::default()).cont.iter().all(|r| !r.now));
     }
 
     #[test]
@@ -1050,6 +1175,7 @@ mod tests {
             at_least(t.accent, now, 3.0, "marker and bars on the loaded row");
             at_least(t.danger, t.panel, 4.5, "a failed render's words");
             at_least(t.text2, t.panel, 4.5, "a failed render's reason");
+            at_least(meta_color(&t, false), now, 3.0, "remove mark on the loaded row");
             at_least(t.edge, t.panel, 3.0, "button outline");
             at_least(t.text, t.raised, 4.5, "menu words");
         }

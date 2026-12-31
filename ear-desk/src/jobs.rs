@@ -2,21 +2,26 @@
 //! once more, and what those threads report back to the window.
 
 use crate::composer::{Payload, Setup, SetupEnd, VoicesNews};
-use crate::notices::{self, plain_error, plain_error_at, Notice, NoticeId};
-use crate::shelf_panel::Pending;
-use crate::{data, Desk};
+use crate::notices::{self, plain_error, plain_error_at, Notice, NoticeAction, NoticeId};
+use crate::pending::{Ended, Say, Step};
+use crate::{data, shelf_panel, Desk};
+use ear::continued::Item;
 use eframe::egui;
 use std::sync::mpsc;
 use std::time::Instant;
 
 impl Desk {
-    /// Renames a shelf item on a background thread: its sidecar can hold a
-    /// whole book, read and written again in full.
-    pub(crate) fn rename(&mut self, slug: String, title: String) {
+    /// Renames the item of a row on a background thread: its sidecar or
+    /// manifest can hold a whole book, read and written again in full.
+    pub(crate) fn rename(&mut self, key: String, title: String) {
         let base = self.base.clone();
-        let job = Job::Rename { slug: slug.clone(), title: title.clone() };
+        let job = Job::Rename { key: key.clone(), title: title.clone() };
         self.spawn_job(job, move || {
-            ear::shelf::rename_item(&base, &slug, &title).err().map(|e| plain_error(&format!("{e:#}"), None))
+            let r = match shelf_panel::item_of(&key)? {
+                Item::Session(id) => ear::session::rename_session(&base, &id, &title),
+                Item::Shelf(slug) => ear::shelf::rename_item(&base, &slug, &title),
+            };
+            r.err().map(|e| plain_error(&format!("{e:#}"), None))
         });
     }
 
@@ -34,6 +39,26 @@ impl Desk {
         });
     }
 
+    /// Gives up on a failed render, on a background thread.
+    pub(crate) fn dismiss_render(&mut self, slug: String) {
+        let base = self.base.clone();
+        self.spawn_job(Job::DismissRender { slug: slug.clone() }, move || {
+            ear::shelf::dismiss_render(&base, &slug).err().map(|e| plain_error(&format!("{e:#}"), None))
+        });
+    }
+
+    /// Runs one step of a removal on a background thread: it takes the
+    /// state lock and may stop the player.
+    pub(crate) fn run_step(&mut self, step: Step) {
+        let (base, tx, ctx) = (self.base.clone(), self.bg_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let cut_short = step.cut_short();
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.run(&base))).unwrap_or(cut_short);
+            let _ = tx.send(Report::Removal(ended));
+            ctx.request_repaint();
+        });
+    }
+
     /// Starts a job again, as Try again asks.
     pub(crate) fn run(&mut self, job: Job) {
         match job {
@@ -42,7 +67,8 @@ impl Desk {
             Job::SaveSession { sid, title } => self.save_session(sid, title),
             Job::PlayShelf { slug } => self.play_shelf(slug),
             Job::Respawn { slug } => self.respawn_render(slug),
-            Job::Rename { slug, title } => self.rename(slug, title),
+            Job::Rename { key, title } => self.rename(key, title),
+            Job::DismissRender { slug } => self.dismiss_render(slug),
         }
     }
 
@@ -79,6 +105,7 @@ impl Desk {
         if !self.resuming.insert(sid.clone()) {
             return;
         }
+        self.starts_abandoned = false;
         let (base, cfg) = (self.base.clone(), self.cfg.clone());
         let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
         let job = Job::Resume { sid: sid.clone(), title: title.clone(), from_top };
@@ -102,18 +129,28 @@ impl Desk {
     }
 
     /// Saves a session to the shelf, on a background thread: a fresh render
-    /// from its text, which shows under Getting ready.
+    /// from its text, which shows under Getting ready. The session leaves
+    /// Continue, unless it is the loaded item. Once per session.
     pub(crate) fn save_session(&mut self, sid: String, title: String) {
-        if self.saving_from_end.as_deref() == Some(sid.as_str()) {
+        if !self.saving.insert(sid.clone()) {
+            if let Some(why) = ear::shelf::Saved::AlreadyBeingMade.refusal() {
+                self.notices.push(Notice::info(why));
+            }
             return;
         }
-        self.saving_from_end = Some(sid.clone());
+        let loaded = self.loaded_key().as_deref() == Some(format!("session:{sid}").as_str());
         let (base, cfg) = (self.base.clone(), self.cfg.clone());
+        let tx = self.bg_tx.clone();
         let job = Job::SaveSession { sid: sid.clone(), title: title.clone() };
-        self.spawn_job(job, move || match ear::shelf::add_from_session(&base, &cfg, &sid, true) {
+        self.spawn_job(job, move || match ear::shelf::add_from_session(&base, &cfg, &sid, loaded) {
             Ok(saved) => Some(match saved.refusal() {
                 Some(why) => Notice::info(why),
-                None => saving_notice(&data::notice_title(&title)),
+                None => {
+                    if !loaded {
+                        let _ = tx.send(Report::Moved(sid.clone()));
+                    }
+                    saving_notice(&data::notice_title(&title))
+                }
             }),
             Err(e) => Some(plain_error(&format!("{e:#}"), None)),
         });
@@ -125,6 +162,7 @@ impl Desk {
         if !self.starting.insert(slug.clone()) {
             return;
         }
+        self.starts_abandoned = false;
         let base = self.base.clone();
         let job = Job::PlayShelf { slug: slug.clone() };
         self.spawn_job(job, move || {
@@ -145,6 +183,7 @@ impl Desk {
         };
         if !to_shelf {
             self.listen_submits += 1;
+            self.starts_abandoned = false;
         }
         let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
         let job = Job::Submit { payload: payload.clone(), to_shelf };
@@ -271,11 +310,8 @@ impl Desk {
                 self.poller.set_setup_running(false);
                 self.voices_news(VoicesNews::Ended { end, speaks });
             }
-            Report::Removed(Ok(p)) => self.removed(p),
-            Report::Removed(Err(raw)) => {
-                self.removal.failed();
-                self.notify(plain_error(&raw, None), None);
-            }
+            Report::Removal(ended) => self.removal_ended(ended),
+            Report::Moved(sid) => self.removal.moved(&Item::Session(sid)),
             Report::Done { notice, job } => {
                 match &job {
                     Job::Submit { to_shelf: false, .. } => {
@@ -288,11 +324,9 @@ impl Desk {
                         self.starting.remove(slug);
                     }
                     Job::SaveSession { sid, .. } => {
-                        if self.saving_from_end.as_deref() == Some(sid.as_str()) {
-                            self.saving_from_end = None;
-                        }
+                        self.saving.remove(sid);
                         if !notice.as_ref().is_some_and(|n| n.tone == notices::Tone::Error) {
-                            self.saved_from_end = Some(sid.clone());
+                            self.saved.insert(sid.clone());
                         }
                     }
                     Job::Rename { .. } if notice.is_some() => self.shelf.rename_failed(),
@@ -323,6 +357,9 @@ impl Desk {
             Report::Opened(id) => self.notices.retire(id),
             Report::Listening(on) => {
                 self.listens = if on { self.listens + 1 } else { self.listens.saturating_sub(1) };
+                if on {
+                    self.starts_abandoned = false;
+                }
                 self.poller.set_listen_in_flight(self.listens > 0);
             }
             Report::Clipboard(Ok(text)) if text.trim().is_empty() => {
@@ -331,6 +368,41 @@ impl Desk {
             }
             Report::Clipboard(Ok(text)) => self.paste_in(text),
             Report::Clipboard(Err(raw)) => self.notify(plain_error(&raw, None), None),
+        }
+    }
+
+    /// Takes in how a step of a removal ended: says it, and runs the next
+    /// step if something was asked for meanwhile.
+    fn removal_ended(&mut self, ended: Ended) {
+        if let (Ended::Removed(Ok(Some(p))), Some(key)) = (&ended, self.loaded_key()) {
+            if p.removed(&key) {
+                // It was the loaded item: nothing is loaded now, whatever a
+                // job still making its next paragraph has yet to report.
+                self.starts_abandoned = true;
+                self.resuming.clear();
+                self.starting.clear();
+                self.poller.let_go(key);
+            }
+        }
+        let (say, next) = self.removal.ended(ended);
+        match say {
+            Say::Nothing => {}
+            Say::Offer(text) => self.removal_notice = Some(self.notices.push(Notice::with_undo(text))),
+            // Still pending, nothing deleted: one notice that offers Undo
+            // again for a fresh 8 seconds.
+            Say::UndoFailed(raw) => {
+                let n = Notice {
+                    detail: Some(raw),
+                    action: Some(NoticeAction::Undo),
+                    secs: Some(8.0),
+                    ..Notice::error("Couldn't bring that back. Nothing was deleted.")
+                };
+                self.removal_notice = Some(self.notices.push(n));
+            }
+            Say::Failed(raw) => self.notify(plain_error(&raw, None), None),
+        }
+        if let Some(step) = next {
+            self.run_step(step);
         }
     }
 }
@@ -343,7 +415,8 @@ pub(crate) enum Job {
     SaveSession { sid: String, title: String },
     PlayShelf { slug: String },
     Respawn { slug: String },
-    Rename { slug: String, title: String },
+    Rename { key: String, title: String },
+    DismissRender { slug: String },
 }
 
 /// Runs a job's work. If it panics, a plain error comes back in place of
@@ -355,7 +428,7 @@ fn run_caught(work: impl FnOnce() -> Option<Notice>) -> Option<Notice> {
 }
 
 /// Seconds since 1970, for a saved place made by the desk.
-fn now_epoch() -> u64 {
+pub(crate) fn now_epoch() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -390,8 +463,10 @@ pub(crate) enum Report {
     Opened(NoticeId),
     /// The clipboard's text, or the raw error from reading it.
     Clipboard(Result<String, String>),
-    /// A shelf item moved to the trash, or the raw error.
-    Removed(Result<Pending, String>),
+    /// A step of a removal ended.
+    Removal(Ended),
+    /// This session was saved to the shelf and has left Continue.
+    Moved(String),
 }
 
 fn saving_notice(title: &str) -> Notice {
