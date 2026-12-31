@@ -4,8 +4,9 @@ use ear::engine::Tier;
 use ear::ingest::{self, Source};
 use ear::mpv::Mpv;
 use ear::play::{self, SpeakOpts};
-use ear::{config, doctor, shelf, ship, status};
+use ear::{config, continued, doctor, shelf, ship, status};
 use std::io::IsTerminal;
+use std::path::Path;
 
 #[derive(Parser)]
 #[command(
@@ -123,6 +124,14 @@ fn test_build_warning() -> Option<&'static str> {
     )
 }
 
+/// Lets places nobody touched for `continue_days` go, before they are listed
+/// or resumed. That it could not be done is no reason not to go on.
+fn expire(base: &Path, cfg: &config::Config) {
+    if let Err(e) = continued::expire(base, cfg.continue_days) {
+        eprintln!("ear-cli: could not expire old places: {e:#}");
+    }
+}
+
 fn main() -> Result<()> {
     if let Some(w) = test_build_warning() {
         eprintln!("{w}");
@@ -140,7 +149,10 @@ fn main() -> Result<()> {
         Some(Cmd::Prev) => Mpv::connect()?.prev(),
         Some(Cmd::Speed { rate }) => Mpv::connect()?.set_speed(rate),
         Some(Cmd::Stop) => play::stop(&base),
-        Some(Cmd::Resume) => play::resume(&base, &cfg),
+        Some(Cmd::Resume) => {
+            expire(&base, &cfg);
+            play::resume(&base, &cfg)
+        }
         Some(Cmd::Status { short }) => {
             println!("{}", status::status(&base, short));
             Ok(())
@@ -153,6 +165,7 @@ fn main() -> Result<()> {
             shelf::add(&base, ingest_all(&srcs)?, &cfg)
         }
         Some(Cmd::Ls) => {
+            expire(&base, &cfg);
             print!("{}", shelf::ls(&base));
             Ok(())
         }
