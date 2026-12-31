@@ -97,7 +97,12 @@ fn spawn_render_worker(base: &Path, id: &str, slug: &str) -> Result<()> {
 pub fn add(base: &Path, ings: Vec<Ingested>, cfg: &Config) -> Result<()> {
     need_an_engine(base)?;
     for ing in ings {
-        queue(base, &ing, cfg, &|id, slug| spawn_render_worker(base, id, slug))?;
+        let (id, slug) = queue(base, &ing, cfg)?;
+        if let Err(e) = spawn_render_worker(base, &id, &slug) {
+            unqueue(base, &id, &slug);
+            return Err(e);
+        }
+        println!("rendering to shelf: {} ({slug})", ing.title);
     }
     Ok(())
 }
@@ -109,9 +114,10 @@ fn need_an_engine(base: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Queue one item for the shelf and return its slug. `spawn` starts the
-/// worker for a session and slug; if it cannot, nothing is left queued.
-fn queue(base: &Path, ing: &Ingested, cfg: &Config, spawn: &dyn Fn(&str, &str) -> Result<()>) -> Result<String> {
+/// Queue one item for the shelf: make its session and its marker, and return
+/// the session's id and the item's slug. The worker is for the caller to
+/// start, or `unqueue` if that cannot be.
+fn queue(base: &Path, ing: &Ingested, cfg: &Config) -> Result<(String, String)> {
     std::fs::create_dir_all(shelf_dir(base))?;
     // shelf renders are always rich quality (kokoro, piper fallback at render time)
     let m = session::new_session_kinds(
@@ -126,13 +132,13 @@ fn queue(base: &Path, ing: &Ingested, cfg: &Config, spawn: &dyn Fn(&str, &str) -
     let slug = unique_slug(base, &ing.title);
     let marker = shelf_dir(base).join(format!("{slug}.rendering"));
     std::fs::write(&marker, &m.id)?;
-    if let Err(e) = spawn(&m.id, &slug) {
-        let _ = std::fs::remove_file(&marker);
-        let _ = std::fs::remove_dir_all(m.dir(base));
-        return Err(e);
-    }
-    println!("rendering to shelf: {} ({slug})", ing.title);
-    Ok(slug)
+    Ok((m.id, slug))
+}
+
+/// Takes back what `queue` did, while no worker has started on it.
+fn unqueue(base: &Path, id: &str, slug: &str) {
+    let _ = std::fs::remove_file(shelf_dir(base).join(format!("{slug}.rendering")));
+    let _ = std::fs::remove_dir_all(base.join("sessions").join(id));
 }
 
 /// Build the shelf input for a saved session: its text and paragraph kinds.
@@ -182,6 +188,12 @@ pub fn add_from_session(base: &Path, cfg: &Config, session_id: &str, loaded: boo
 
 /// `add_from_session` with the player (asked for only when the session is
 /// loaded) and the worker's start given.
+///
+/// The worker starts last, once the state says where the session went. So a
+/// save that fails has started nothing, and one that says it worked is known
+/// to be saved. Only if the state cannot be put back after a failed start
+/// does the item stay queued: its row then reads as stopped, and Try again
+/// starts it.
 fn add_from_session_with(
     base: &Path,
     cfg: &Config,
@@ -210,19 +222,36 @@ fn add_from_session_with(
     let saved = st.resume.iter().find(|r| r.session == session_id).map(|r| (r.chunk_idx, r.secs));
     let place = live.or(saved).filter(|(idx, secs)| *idx > 0 || *secs > 1.0);
 
-    let slug = queue(base, &ingested_from_session(base, session_id)?, cfg, spawn)?;
+    let (render_id, slug) = queue(base, &ingested_from_session(base, session_id)?, cfg)?;
     let same_voice = m.engine == "kokoro" && m.voice == cfg.kokoro_voice;
     let copy = session::ShelfCopy { slug: slug.clone(), same_voice, in_trash: false };
-    session::update_state(base, |st| {
+    let moved = session::update_state(base, |st| {
         session::forget_shelf_item(st, &slug); // an older item's of that name
         if let Some((idx, secs)) = place {
-            st.shelf_start.insert(slug, copy.start_at(idx, secs));
+            st.shelf_start.insert(slug.clone(), copy.start_at(idx, secs));
         }
         st.on_shelf.insert(session_id.to_string(), copy);
-        if !loaded {
-            st.resume.retain(|r| r.session != session_id);
+        let point = st.resume.iter().position(|r| r.session == session_id).filter(|_| !loaded);
+        point.map(|i| st.resume.remove(i))
+    });
+    let point = match moved {
+        Ok(p) => p,
+        Err(e) => {
+            unqueue(base, &render_id, &slug);
+            return Err(e);
         }
-    })?;
+    };
+    if let Err(e) = spawn(&render_id, &slug) {
+        let put_back = session::update_state(base, |st| {
+            session::forget_shelf_item(st, &slug);
+            st.resume.extend(point);
+        });
+        if put_back.is_ok() {
+            unqueue(base, &render_id, &slug);
+        }
+        return Err(e);
+    }
+    println!("rendering to shelf: {} ({slug})", m.title);
     Ok(Saved::Started)
 }
 
@@ -234,12 +263,43 @@ pub fn respawn_render(base: &Path, slug: &str) -> Result<()> {
     spawn_render_worker(base, id.trim(), slug)
 }
 
-/// Give up on a failed render: drop the marker (the session stays and ages
-/// out via normal pruning).
+/// Give up on a failed render: drop the marker (the render's own session
+/// stays and ages out via normal pruning). An item that was moved here from
+/// Continue goes back there, at the place it brought along, so giving up on
+/// the audio never loses the text.
 pub fn dismiss_render(base: &Path, slug: &str) -> Result<()> {
     let marker = shelf_dir(base).join(format!("{slug}.rendering"));
-    std::fs::remove_file(&marker).with_context(|| format!("no render marker for '{slug}'"))?;
-    session::update_state(base, |st| session::forget_shelf_item(st, slug))
+    let render_id = std::fs::read_to_string(&marker).with_context(|| format!("no render marker for '{slug}'"))?;
+    let source = session::load_state(base).on_shelf.iter().find(|(_, c)| c.slug == slug).map(|(id, _)| id.clone());
+    // Should the session it came from be gone, the render's own has the
+    // same text.
+    let back = source.and_then(|id| {
+        session::load_manifest(base, &id).or_else(|_| session::load_manifest(base, render_id.trim())).ok()
+    });
+    // The place first: whatever fails after it, the item is somewhere.
+    session::update_state(base, |st| {
+        let start = st.shelf_start.get(slug).cloned();
+        session::forget_shelf_item(st, slug);
+        let Some(m) = back.filter(|m| !st.resume.iter().any(|r| r.session == m.id)) else { return };
+        let (chunk_idx, secs) = start.map_or((0, 0.0), |s| (s.chunk_idx, s.secs));
+        let saved_at = session::now_epoch();
+        st.resume.push(session::ResumePoint { session: m.id, chunk_idx, secs, title: m.title, saved_at });
+    })?;
+    std::fs::remove_file(&marker).with_context(|| format!("removing {}", marker.display()))
+}
+
+/// The sessions renders still depend on, finished or failed: each render's
+/// own, and the one each was saved from.
+pub(crate) fn sessions_being_rendered(base: &Path, st: &session::State) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(shelf_dir(base)) else { return Vec::new() };
+    let markers = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "rendering"));
+    let mut out = Vec::new();
+    for p in markers {
+        out.extend(std::fs::read_to_string(&p).ok().map(|id| id.trim().to_string()));
+        let slug = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        out.extend(st.on_shelf.iter().filter(|(_, c)| c.slug == slug).map(|(id, _)| id.clone()));
+    }
+    out
 }
 
 pub fn build_sidecar(base: &Path, m: &session::Manifest) -> Result<serde_json::Value> {
@@ -972,6 +1032,87 @@ mod tests {
         assert_eq!(session::load_state(base), before);
         assert_eq!(std::fs::read_dir(shelf_dir(base)).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(base.join("sessions")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn giving_up_on_a_render_puts_what_came_from_continue_back_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = talk(base, &Config::default().kokoro_voice);
+        save(base, &m.id, false, None).unwrap();
+        dismiss_render(base, "talk").unwrap();
+        let st = session::load_state(base);
+        assert_eq!(st.resume.len(), 1, "back in Continue");
+        let r = &st.resume[0];
+        assert_eq!((r.session.as_str(), r.chunk_idx, r.secs, r.title.as_str()), (m.id.as_str(), 3, 1.5, "Talk"));
+        assert!(r.saved_at > 9, "stamped now, so it does not expire at once");
+        assert!(st.on_shelf.is_empty() && st.shelf_start.is_empty());
+        assert_eq!(save(base, &m.id, false, None).unwrap(), Saved::Started, "and can be saved again");
+
+        // Its own session gone: the render's has the same text.
+        let render_id = std::fs::read_to_string(shelf_dir(base).join("talk.rendering")).unwrap();
+        std::fs::remove_dir_all(m.dir(base)).unwrap();
+        dismiss_render(base, "talk").unwrap();
+        let st = session::load_state(base);
+        assert_eq!((st.resume.len(), &st.resume[0].session, st.resume[0].chunk_idx), (1, &render_id, 3));
+        assert!(dismiss_render(base, "talk").is_err());
+    }
+
+    #[test]
+    fn giving_up_on_a_render_after_the_loaded_session_was_let_go_brings_it_back_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = talk(base, &Config::default().kokoro_voice);
+        session::update_state(base, |st| session::activate(st, Some(m.id.clone()), None)).unwrap();
+        save(base, &m.id, true, None).unwrap();
+        session::update_state(base, |st| session::activate(st, None, None)).unwrap(); // the desk closes
+        assert!(session::load_state(base).resume.is_empty());
+        purge_trash(base).unwrap(); // and starts again
+        dismiss_render(base, "talk").unwrap();
+        assert_eq!(session::load_state(base).resume[0].chunk_idx, 3);
+
+        // With a place of its own it keeps that one.
+        save(base, &m.id, true, None).unwrap();
+        session::update_state(base, |st| st.resume[0].chunk_idx = 4).unwrap();
+        dismiss_render(base, "talk").unwrap();
+        let st = session::load_state(base);
+        assert_eq!((st.resume.len(), st.resume[0].chunk_idx), (1, 4));
+    }
+
+    #[test]
+    fn a_render_and_the_session_it_came_from_survive_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = talk(base, "v");
+        save(base, &m.id, false, None).unwrap();
+        let render_id = std::fs::read_to_string(shelf_dir(base).join("talk.rendering")).unwrap();
+        for i in 0..3 {
+            std::fs::create_dir_all(base.join(format!("sessions/9999999999-{i}"))).unwrap();
+        }
+        session::prune_sessions(base, 2).unwrap();
+        let has = |id: &str| base.join("sessions").join(id).exists();
+        assert!(has(&render_id), "Try again needs it");
+        assert!(has(&m.id), "giving up needs it");
+        assert!(!has("9999999999-0"));
+        finish_render(base, "talk");
+        session::prune_sessions(base, 2).unwrap();
+        assert!(!has(&m.id) && !has(&render_id), "done with");
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_written_down_starts_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let m = talk(base, "v");
+        std::fs::create_dir_all(shelf_dir(base)).unwrap();
+        let before = session::load_state(base);
+        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = add_from_session_with(base, &Config::default(), &m.id, false, || None, &|_, _| panic!("a worker was started"));
+        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err());
+        assert_eq!(session::load_state(base), before);
+        assert_eq!(std::fs::read_dir(shelf_dir(base)).unwrap().count(), 0, "nothing queued");
     }
 
     #[test]

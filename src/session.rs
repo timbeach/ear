@@ -479,6 +479,7 @@ pub fn prune_sessions(base: &Path, keep: usize) -> Result<()> {
         protected.push(a.clone());
     }
     protected.extend(st.undoable.iter().cloned());
+    protected.extend(crate::shelf::sessions_being_rendered(base, &st));
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&sessions_dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
