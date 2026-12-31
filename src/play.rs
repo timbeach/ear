@@ -362,7 +362,8 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
         .join(", ");
     let total: usize = paras.iter().map(|p| p.chars().count()).sum();
     let wanted = pick_tier(total, cfg.threshold_chars, opts.force);
-    let tier = engine::effective_tier(wanted, engine::piper_usable(cfg), engine::kokoro_usable(base));
+    let piper_ok = engine::piper_usable(cfg);
+    let tier = engine::effective_tier(wanted, piper_ok, engine::kokoro_usable(base));
     let voice = engine::voice_for(wanted, tier, opts.voice.as_deref());
 
     let mpv = Mpv::connect_or_spawn()?;
@@ -385,7 +386,10 @@ pub fn speak(base: &Path, ings: Vec<Ingested>, opts: &SpeakOpts, cfg: &Config) -
         Tier::Rich => {
             let mut kokoro = engine::kokoro_engine(cfg, voice);
             let mut piper = engine::piper_engine(cfg, None);
-            speak_on(base, &mpv, &mut kokoro, Some(&mut piper), &paras, &kinds, &title, &source, ours)
+            // A fallback that cannot speak would only start an item that never
+            // makes a sound, and hide the error that matters.
+            let fallback = if piper_ok { Some(&mut piper as &mut dyn Synth) } else { None };
+            speak_on(base, &mpv, &mut kokoro, fallback, &paras, &kinds, &title, &source, ours)
         }
     };
     let _ = session::prune_sessions(base, cfg.max_sessions);
@@ -529,7 +533,8 @@ fn resume_session_at(
         mpv.loadfile(&m.chunk_path(base, next), mode)?;
         next += 1;
     }
-    if next > rp.chunk_idx && rp.secs > 1.0 {
+    // The place is this session's: an item that took over is not moved to it.
+    if next > rp.chunk_idx && rp.secs > 1.0 && still_current(base, &rp.session, activation) {
         let _ = mpv.seek_absolute(rp.secs);
     }
     // Once audio is playing, the point is redundant. With nothing loaded yet,
@@ -1498,6 +1503,27 @@ mod tests {
         resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
         let loads = rx.try_iter().filter(|c| c.contains("loadfile")).count();
         assert_eq!(loads, 1, "nothing more goes to the playlist of the item that took over");
+    }
+
+    #[test]
+    fn a_resume_overtaken_while_loading_does_not_seek_the_new_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = session_with_resume(dir.path(), &[0, 1], 0);
+        session::update_state(dir.path(), |st| st.resume[0].secs = 30.0).unwrap();
+        // Undisturbed, it seeks to the saved seconds.
+        let sock = dir.path().join("mpv.sock");
+        let rx = fake_mpv(&sock);
+        resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
+        assert!(rx.try_iter().any(|c| c.contains("\"seek\"")));
+        session::update_state(dir.path(), |st| {
+            st.resume = vec![ResumePoint { session: m.id.clone(), chunk_idx: 0, secs: 30.0, title: "Book".into(), saved_at: 0 }];
+        })
+        .unwrap();
+        let sock = dir.path().join("mpv2.sock");
+        let (base, id) = (dir.path().to_path_buf(), m.id.clone());
+        let rx = fake_mpv_on(&sock, "loadfile", move || another_item_starts(&base, &id));
+        resume_session_at(dir.path(), &Config::default(), &Mpv::at(sock), &m.id).unwrap();
+        assert!(!rx.try_iter().any(|c| c.contains("\"seek\"")), "the item that took over keeps its own time");
     }
 
     #[test]
