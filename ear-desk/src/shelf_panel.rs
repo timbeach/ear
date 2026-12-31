@@ -679,6 +679,9 @@ fn clear_button(ui: &mut egui::Ui, line: Rect, t: &Tokens) -> bool {
     let w = word(t.dim).size().x + 2.0 * BTN_PAD;
     let hit = Rect::from_min_max(Pos2::new(line.right() - w, line.bottom() + 4.0 - CLEAR_H), Pos2::new(line.right(), line.bottom() + 4.0));
     let resp = ui.interact(hit, Id::unique("ear_shelf_clear"), Sense::click());
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     let ink = if resp.hovered() || resp.has_focus() { t.text } else { t.dim };
     let g = word(ink);
     let at = Pos2::new(hit.right() - BTN_PAD - g.size().x, line.top());
@@ -869,6 +872,11 @@ fn row_ui(
     if resp.has_focus() {
         painter.rect_stroke(rect, radius, Stroke::new(2.0, t.accent), StrokeKind::Inside);
     }
+    // A row the keyboard reaches, itself or one of its buttons, comes into view.
+    let stops = [id, id.with("more"), id.with("remove"), id.with("Try again"), id.with("Remove")];
+    if ui.memory(|m| stops.iter().any(|s| m.has_focus(*s) && !m.had_focus_last_frame(*s))) {
+        ui.scroll_to_rect(rect, None);
+    }
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, playable, row.title.as_str()));
     if playable && !renaming {
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -967,19 +975,27 @@ fn menu(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, t: &Tokens) -> Optio
         .width(MENU_W)
         .show(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-            if menu_item(ui, "Play", std::mem::take(&mut st.menu_focus), t) {
+            let play = menu_item(ui, "Play", std::mem::take(&mut st.menu_focus), t);
+            if play.clicked() {
                 chosen = Some(ShelfEvent::Play(row.key.clone()));
             }
-            if row.kind == RowKind::Session && menu_item(ui, "Save to shelf", false, t) {
-                chosen = Some(ShelfEvent::SaveToShelf(row.key.clone()));
+            let mut lines = vec![play.id];
+            if row.kind == RowKind::Session {
+                let save = menu_item(ui, "Save to shelf", false, t);
+                if save.clicked() {
+                    chosen = Some(ShelfEvent::SaveToShelf(row.key.clone()));
+                }
+                lines.push(save.id);
             }
-            if menu_item(ui, "Rename", false, t) {
+            let rename = menu_item(ui, "Rename", false, t);
+            lines.push(rename.id);
+            if rename.clicked() {
                 st.renaming = Some((row.key.clone(), row.title.clone()));
                 st.rename_started = true;
                 ui.ctx().request_repaint();
                 Popup::close_id(ui.ctx(), id);
             }
-            let remove = menu_item_ui(ui, remove_label(&row.kind, in_continue), false, t);
+            let remove = menu_item(ui, remove_label(&row.kind, in_continue), false, t);
             if remove.clicked() {
                 if remove.has_focus() {
                     let group = if in_continue { &g.cont } else { &g.shelf };
@@ -987,6 +1003,8 @@ fn menu(ui: &mut egui::Ui, st: &mut ShelfState, g: &Groups, t: &Tokens) -> Optio
                 }
                 chosen = Some(ShelfEvent::Remove(row.key.clone()));
             }
+            lines.push(remove.id);
+            keep_focus_in_menu(ui, &lines);
         });
     if chosen.is_some() {
         Popup::close_id(ui.ctx(), id);
@@ -1003,12 +1021,28 @@ fn remove_label(kind: &RowKind, in_continue: bool) -> &'static str {
     if in_continue && *kind == RowKind::Shelf { "Remove from shelf" } else { "Remove" }
 }
 
-/// One line of the menu; with `take_focus` it takes the keyboard. True when chosen.
-fn menu_item(ui: &mut egui::Ui, label: &str, take_focus: bool, t: &Tokens) -> bool {
-    menu_item_ui(ui, label, take_focus, t).clicked()
+/// While a line of the menu has the keyboard, Up, Down and Tab go round the
+/// menu's `lines` only, so they cannot reach the rows behind it.
+fn keep_focus_in_menu(ui: &egui::Ui, lines: &[Id]) {
+    use egui::{Key, Modifiers};
+    let Some(at) = ui.memory(|m| m.focused()).and_then(|f| lines.iter().position(|id| *id == f)) else { return };
+    let keys = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
+    ui.memory_mut(|m| m.set_focus_lock_filter(lines[at], keys));
+    let (back, on) = ui.input_mut(|i| {
+        let mut n = |modifiers, key| i.count_and_consume_key(modifiers, key);
+        // With Shift first: a plain Tab also matches one pressed with Shift.
+        let back = n(Modifiers::SHIFT, Key::Tab) + n(Modifiers::NONE, Key::ArrowUp);
+        (back, n(Modifiers::NONE, Key::Tab) + n(Modifiers::NONE, Key::ArrowDown))
+    });
+    let n = lines.len();
+    let to = (at + on + n * back - back) % n;
+    if to != at {
+        ui.memory_mut(|m| m.request_focus(lines[to]));
+    }
 }
 
-fn menu_item_ui(ui: &mut egui::Ui, label: &str, take_focus: bool, t: &Tokens) -> egui::Response {
+/// One line of the menu; with `take_focus` it takes the keyboard.
+fn menu_item(ui: &mut egui::Ui, label: &str, take_focus: bool, t: &Tokens) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), MENU_ROW), Sense::click());
     if take_focus {
         resp.request_focus();
@@ -1058,6 +1092,7 @@ fn rename_field(ui: &mut egui::Ui, st: &mut ShelfState, row: &Row, rect: Rect, t
         .font(regular(TITLE_PT))
         .text_color(t.text)
         .margin(Margin::symmetric(6, 4))
+        .vertical_align(egui::Align::Center)
         .min_size(rect.size())
         .desired_width(rect.width());
     // A child that takes no room in `ui`: the row's rect is already taken.
@@ -1130,6 +1165,101 @@ mod tests {
             durations: vec![Some(300.0), Some(300.0)], total_secs: Some(600.0), source: String::new(),
         };
         World { snap, lib, doc: Some(Arc::new(doc)), current: Some(0), phase: Phase::Playing, voices_ok: true }
+    }
+
+    #[test]
+    fn arrows_and_tab_stay_inside_an_open_menu() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let t = Tokens::of(theme::Look::Night);
+        let row = Row {
+            key: "session:s".into(), title: "S".into(), meta: String::new(), progress: None, now: false,
+            kind: RowKind::Session,
+        };
+        let mut st = ShelfState::default();
+        let mut opened = false;
+        let mut behind = None;
+        let mut time = 0.0;
+        // One press, then a few frames for the focus to settle. True while
+        // the button behind the menu does not have the focus.
+        let mut press = |key: Option<egui::Key>, modifiers: egui::Modifiers| {
+            for n in 0..4 {
+                time += 0.1;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0))),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                if let Some(key) = key.filter(|_| n == 0) {
+                    input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+                }
+                ctx.run_ui(input, |ui| {
+                    behind = Some(ui.button("behind").id);
+                    if !opened {
+                        open_menu(ui, &mut st, &row, Rect::from_min_size(Pos2::new(200.0, 60.0), Vec2::splat(30.0)), true);
+                        st.menu_focus = true;
+                        opened = true;
+                    }
+                    menu(ui, &mut st, &Groups::default(), &t);
+                })
+                .textures_delta
+                .clear();
+            }
+            ctx.memory(|m| m.focused()).expect("something keeps the focus")
+        };
+        use egui::{Key, Modifiers};
+        let play = press(None, Modifiers::NONE);
+        let remove = press(Some(Key::ArrowUp), Modifiers::NONE);
+        assert_ne!(remove, play, "up from the first line goes to the last");
+        assert_eq!(press(Some(Key::ArrowDown), Modifiers::NONE), play, "and down from the last to the first");
+        assert_eq!(press(Some(Key::Tab), Modifiers::SHIFT), remove);
+        assert_eq!(press(Some(Key::Tab), Modifiers::NONE), play);
+        assert_eq!(press(Some(Key::ArrowLeft), Modifiers::NONE), play);
+        let save = press(Some(Key::ArrowDown), Modifiers::NONE);
+        let rename = press(Some(Key::ArrowDown), Modifiers::NONE);
+        assert_eq!(press(Some(Key::ArrowDown), Modifiers::NONE), remove);
+        let behind = behind.unwrap();
+        assert!([play, save, rename, remove].iter().all(|id| *id != behind));
+    }
+
+    #[test]
+    fn a_row_the_keyboard_reaches_scrolls_into_view() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let t = Tokens::of(theme::Look::Night);
+        let prefs = Prefs::default();
+        let row = |i: usize| Row {
+            key: format!("session:{i}"), title: format!("Row {i}"), meta: String::new(), progress: None, now: false,
+            kind: RowKind::Session,
+        };
+        let g = Groups { cont: (0..20).map(row).collect(), ..Default::default() };
+        let mut st = ShelfState::default();
+        let mut time = 0.0;
+        let mut shown_at = |focus: Id| {
+            for n in 0..30 {
+                time += 0.1;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 400.0))),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    if n == 1 {
+                        ui.memory_mut(|m| m.request_focus(focus));
+                    }
+                    show(ui, &mut st, &g, false, &t, &prefs);
+                })
+                .textures_delta
+                .clear();
+            }
+            ctx.read_response(focus).expect("the row is drawn").rect
+        };
+        let last = shown_at(row_id("session:19"));
+        assert!(last.bottom() <= 400.0, "the last row is in view: {last:?}");
+        let top = shown_at(row_id("session:0").with("remove"));
+        assert!(top.top() >= 50.0, "back up to the first row, below New: {top:?}");
+        let clear = shown_at(Id::unique("ear_shelf_clear"));
+        assert!(clear.top() >= 50.0, "and Clear with it: {clear:?}");
     }
 
     #[test]
